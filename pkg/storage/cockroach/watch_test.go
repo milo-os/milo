@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -348,7 +349,7 @@ func (failingHandler) write(*feedRow, *feedRow, hlc) error { return errors.New("
 func TestFeedStopsPromptlyOnHandlerFailure(t *testing.T) {
 	b := testBackend(t)
 	ctx := t.Context()
-	f := &feed{pool: b.pool, balancer: newFeedBalancer(b.pool, b.pool.Config().ConnConfig), handler: failingHandler{}}
+	f := &feed{pool: b.pool, source: sinkless{balancer: newFeedBalancer(b.pool, b.pool.Config().ConnConfig)}, handler: failingHandler{}}
 	done := make(chan feedFailure, 1)
 	go func() {
 		_, kind, _ := f.follow(ctx, hlc{}, 0)
@@ -371,11 +372,43 @@ func TestWatchNotReadyUntilTheFeedDelivers(t *testing.T) {
 	broken := b.pool.Config().ConnConfig.Copy()
 	broken.Database = "missing"
 	h := memoryHubWith(defaultHubConfig())
-	other := &Backend{hub: h, feed: &feed{pool: b.pool, balancer: newFeedBalancer(b.pool, broken), handler: h}}
+	other := &Backend{hub: h, feed: &feed{pool: b.pool, source: sinkless{balancer: newFeedBalancer(b.pool, broken)}, handler: h}}
 	_, kind, err := other.feed.follow(ctx, hlc{}, 0)
 	require.Error(t, err)
 	require.NotEqual(t, feedReset, kind)
 	require.ErrorContains(t, other.WatchReady(), "hasn't caught up")
+}
+
+// A node that turns the feed's connection away, as a draining one does, drops
+// the feed, which resumes from its cursor. Only an error from the changefeed
+// itself counts toward starting over.
+func TestFeedCountsOnlyChangefeedErrorsAsRefused(t *testing.T) {
+	b := testBackend(t)
+	cases := []struct {
+		name   string
+		config func(*pgx.ConnConfig)
+		want   feedFailure
+	}{{
+		name:   "connection refused by the node",
+		config: func(c *pgx.ConnConfig) { c.User = "nobody" },
+		want:   feedDropped,
+	}, {
+		name:   "changefeed refused",
+		config: func(c *pgx.ConnConfig) { c.Database = "missing" },
+		want:   feedRefused,
+	}}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			config := b.pool.Config().ConnConfig.Copy()
+			c.config(config)
+			h := memoryHubWith(defaultHubConfig())
+			f := &feed{pool: b.pool, source: sinkless{balancer: newFeedBalancer(b.pool, config)}, handler: h}
+			_, kind, err := f.follow(t.Context(), hlc{}, 0)
+			_, isDB := errors.AsType[*pgconn.PgError](err)
+			require.True(t, isDB, "want a database error, got %v", err)
+			require.Equal(t, c.want, kind, "%v", err)
+		})
+	}
 }
 
 // Only the changefeed's resolved messages show progress, so a fresh baseline
@@ -383,7 +416,7 @@ func TestWatchNotReadyUntilTheFeedDelivers(t *testing.T) {
 func TestBaselineKeepsTheFeedsLag(t *testing.T) {
 	b := testBackend(t)
 	h := memoryHubWith(defaultHubConfig())
-	f := &feed{pool: b.pool, balancer: newFeedBalancer(b.pool, b.pool.Config().ConnConfig), handler: h}
+	f := &feed{pool: b.pool, source: sinkless{balancer: newFeedBalancer(b.pool, b.pool.Config().ConnConfig)}, handler: h}
 	f.resolved.Store(time.Now().Add(-time.Hour).UnixNano())
 	_, err := f.loadBaseline(t.Context(), 0)
 	require.NoError(t, err)
