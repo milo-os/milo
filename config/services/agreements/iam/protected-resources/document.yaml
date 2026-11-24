@@ -1,0 +1,29 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: ProtectedResource
+metadata:
+  name: agreements.miloapis.com-document
+spec:
+  serviceRef:
+    name: "agreements.miloapis.com"
+  kind: Document
+  plural: documents
+  singular: document
+  subresources:
+    - name: status
+      permissions:
+        - get
+        - update
+        - patch
+    # Not served. Milo's hidden-field access rule asks whether the caller may
+    # get it before showing a restricted Document.
+    - name: hidden
+      permissions:
+        - get
+  permissions:
+    - list
+    - get
+    - create
+    - update
+    - delete
+    - patch
+    - watch

@@ -94,6 +94,7 @@ import (
 	"go.miloapis.com/milo/internal/emaildomain"
 	infracluster "go.miloapis.com/milo/internal/infra-cluster"
 	quotacontroller "go.miloapis.com/milo/internal/quota/controllers"
+	agreementsv1alpha1 "go.miloapis.com/milo/pkg/apis/agreements/v1alpha1"
 	crmv1alpha1 "go.miloapis.com/milo/pkg/apis/crm/v1alpha1"
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	identityv1alpha1 "go.miloapis.com/milo/pkg/apis/identity/v1alpha1"
@@ -218,6 +219,7 @@ func init() {
 
 	// Add Milo API types to the global scheme
 	utilruntime.Must(resourcemanagerv1alpha1.AddToScheme(Scheme))
+	utilruntime.Must(agreementsv1alpha1.AddToScheme(Scheme))
 	utilruntime.Must(infrastructurev1alpha1.AddToScheme(Scheme))
 	utilruntime.Must(iamv1alpha1.AddToScheme(Scheme))
 	utilruntime.Must(identityv1alpha1.AddToScheme(Scheme))
