@@ -288,6 +288,14 @@ func TestDocumentAcceptanceRules(t *testing.T) {
 	badSubject.Spec.SubjectRef.Kind = "Organization"
 	v.expect(t, "subject kind in the wrong group", badSubject, nil, "subject must be")
 
+	forOther := acceptance()
+	forOther.Spec.SubjectRef.Name = "u2"
+	v.expect(t, "accept for another user", forOther, nil, "a user can accept only on their own behalf")
+
+	forOrg := acceptance()
+	forOrg.Spec.SubjectRef = agreementsv1alpha1.SubjectReference{APIGroup: "resourcemanager.miloapis.com", Kind: "Organization", Name: "acme"}
+	v.expect(t, "accept for an organization", forOrg, nil, "")
+
 	// The server fills these in before the schema is checked, so a stored
 	// acceptance without them means a webhook didn't run.
 	missing := map[string]func(*agreementsv1alpha1.DocumentAcceptanceSpec){

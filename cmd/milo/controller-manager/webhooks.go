@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
 
+	agreementsv1alpha1webhook "go.miloapis.com/milo/internal/webhooks/agreements/v1alpha1"
 	iamv1alpha1webhook "go.miloapis.com/milo/internal/webhooks/iam/v1alpha1"
 	identityv1alpha1webhook "go.miloapis.com/milo/internal/webhooks/identity/v1alpha1"
 	notesv1alpha1webhook "go.miloapis.com/milo/internal/webhooks/notes/v1alpha1"
@@ -138,6 +139,15 @@ func registerCoreControlPlaneWebhooksWithoutNotes(mgr controllerruntime.Manager)
 	}
 	if err := iamv1alpha1webhook.SetupPolicyBindingWebhooksWithManager(mgr, AssignableRolesNamespace); err != nil {
 		return fmt.Errorf("setting up policybinding webhook: %w", err)
+	}
+	if err := agreementsv1alpha1webhook.SetupDocumentWebhooksWithManager(mgr); err != nil {
+		return fmt.Errorf("setting up document webhook: %w", err)
+	}
+	if err := agreementsv1alpha1webhook.SetupDocumentRevisionWebhooksWithManager(mgr); err != nil {
+		return fmt.Errorf("setting up documentrevision webhook: %w", err)
+	}
+	if err := agreementsv1alpha1webhook.SetupDocumentAcceptanceWebhooksWithManager(mgr); err != nil {
+		return fmt.Errorf("setting up documentacceptance webhook: %w", err)
 	}
 	return nil
 }

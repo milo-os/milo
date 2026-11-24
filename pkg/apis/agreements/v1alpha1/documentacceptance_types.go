@@ -64,6 +64,7 @@ type DocumentAcceptance struct {
 // +kubebuilder:validation:XValidation:rule="has(self.accepterRef)",message="accepterRef is required"
 // +kubebuilder:validation:XValidation:rule="has(self.acceptedAt)",message="acceptedAt is required"
 // +kubebuilder:validation:XValidation:rule="has(self.documentRevisionRef.contentHash)",message="documentRevisionRef.contentHash is required"
+// +kubebuilder:validation:XValidation:rule="!has(self.accepterRef) || self.subjectRef.kind != 'User' || self.subjectRef.name == self.accepterRef.name",message="a user can accept only on their own behalf: when subjectRef is a User, it must name the accepter"
 type DocumentAcceptanceSpec struct {
 	// DocumentRevisionRef identifies the revision accepted, down to the hash
 	// of its text.

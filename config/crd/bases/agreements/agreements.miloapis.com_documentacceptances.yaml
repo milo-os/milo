@@ -217,6 +217,10 @@ spec:
               rule: has(self.acceptedAt)
             - message: documentRevisionRef.contentHash is required
               rule: has(self.documentRevisionRef.contentHash)
+            - message: 'a user can accept only on their own behalf: when subjectRef
+                is a User, it must name the accepter'
+              rule: '!has(self.accepterRef) || self.subjectRef.kind != ''User'' ||
+                self.subjectRef.name == self.accepterRef.name'
         type: object
     selectableFields:
     - jsonPath: .spec.documentRevisionRef.name

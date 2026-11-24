@@ -68,7 +68,7 @@ accepterRef, acceptedAt, and documentRevisionRef.contentHash are optional
 in requests because the server fills them in, but every stored acceptance
 has them.<br/>
           <br/>
-            <i>Validations</i>:<li>self == oldSelf: spec is immutable</li><li>has(self.accepterRef): accepterRef is required</li><li>has(self.acceptedAt): acceptedAt is required</li><li>has(self.documentRevisionRef.contentHash): documentRevisionRef.contentHash is required</li>
+            <i>Validations</i>:<li>self == oldSelf: spec is immutable</li><li>has(self.accepterRef): accepterRef is required</li><li>has(self.acceptedAt): acceptedAt is required</li><li>has(self.documentRevisionRef.contentHash): documentRevisionRef.contentHash is required</li><li>!has(self.accepterRef) || self.subjectRef.kind != 'User' || self.subjectRef.name == self.accepterRef.name: a user can accept only on their own behalf: when subjectRef is a User, it must name the accepter</li>
         </td>
         <td>false</td>
       </tr></tbody>
