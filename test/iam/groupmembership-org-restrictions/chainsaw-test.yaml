@@ -225,11 +225,28 @@ spec:
 
     - name: deny-project-context
       description: A GroupMembership created through a project control plane is denied
-      cluster: projectAUser
       try:
-        - create:
-            file: test-data/membership-project-scope.yaml
-            expect:
-            - check:
-                ($error != null): true
-                (contains($error, 'group memberships are not supported in project "gm-project-a"')): true
+        # Project control planes do not list GroupMembership in discovery,
+        # because the type is offered only in organization context. Depending
+        # on the environment, a typed client then fails with "no matches for
+        # kind" before sending anything. A raw POST skips discovery, so the
+        # request always reaches the API server and its admission webhook.
+        # --raw resolves the path from the server's host and ignores the
+        # kubeconfig's path, so the path must carry the project control plane
+        # prefix itself; without it the request lands in platform scope.
+        - script:
+            content: |
+              set -u
+              if OUT=$(kubectl --kubeconfig=kubeconfig-project-a-user create \
+                  --raw /apis/resourcemanager.miloapis.com/v1alpha1/projects/gm-project-a/control-plane/apis/iam.miloapis.com/v1alpha1/namespaces/default/groupmemberships \
+                  -f test-data/membership-project-scope.json 2>&1); then
+                echo "expected the project-context create to be refused, but it succeeded:"
+                echo "$OUT"
+                exit 1
+              fi
+              echo "$OUT"
+              if ! echo "$OUT" | grep -q 'group memberships are not supported in project' \
+                  || ! echo "$OUT" | grep -q 'gm-project-a'; then
+                echo "the create was refused, but not by the project-context safeguard"
+                exit 1
+              fi

@@ -201,7 +201,7 @@ A GroupMembership created through a project control plane is denied
 
 | # | Operation | Bindings | Outputs | Description |
 |:-:|---|:-:|:-:|---|
-| 1 | `create` | 0 | 0 | *No description* |
+| 1 | `script` | 0 | 0 | *No description* |
 
 ---
 
