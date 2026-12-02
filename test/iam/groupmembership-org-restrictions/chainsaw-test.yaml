@@ -1,0 +1,254 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: groupmembership-org-restrictions
+spec:
+  description: |
+    Tests the GroupMembership validating webhook's parent-context restrictions.
+
+    The authorizer checks only the request namespace, not the references inside
+    the object. A GroupMembership created in the organization's namespace could
+    otherwise point spec.groupRef at a group in another organization or in a
+    platform namespace (such as the staff-users group in milo-system), and the
+    OpenFGA controller would then add the user to that group.
+
+    In an organization context the webhook enforces:
+
+    - spec.groupRef must name a group in the organization's namespace.
+    - spec.userRef must name a member of the organization.
+
+    In a project context the webhook rejects every create, because
+    project-scoped memberships are not supported yet.
+
+    In the platform context (no parent) neither rule applies, so platform
+    operators can still manage platform groups.
+
+    This test verifies:
+    - A member joining a group in the organization is accepted.
+    - A group in another organization is denied.
+    - A group in a platform namespace is denied.
+    - A user who is not a member of the organization is denied.
+    - A request that breaks both rules reports both errors.
+    - A cross-namespace membership created in the platform context is accepted.
+    - A membership created through a project control plane is denied.
+
+    The organization and project steps run as test-user (system:authenticated),
+    who is granted RBAC to create GroupMemberships by the setup, mirroring an
+    organization owner. They cannot run as the admin user: the webhook treats
+    system:masters as having no parent context (matching the policybinding,
+    organization, and user webhooks), so a superuser would see every denied
+    membership allowed.
+
+  clusters:
+    main:
+      kubeconfig: kubeconfig-main
+    orgA:
+      kubeconfig: kubeconfig-org-a
+    orgAUser:
+      kubeconfig: kubeconfig-org-a-user
+    projectAUser:
+      kubeconfig: kubeconfig-project-a-user
+
+  steps:
+    - name: setup-organizations
+      description: Create the two test organizations and wait for their namespaces
+      cluster: main
+      try:
+        - apply:
+            file: 01-organization-a.yaml
+        - apply:
+            file: 02-organization-b.yaml
+        - wait:
+            apiVersion: v1
+            kind: Namespace
+            name: organization-gm-org-a
+            timeout: 30s
+            for:
+              jsonPath:
+                path: '{.status.phase}'
+                value: Active
+        - wait:
+            apiVersion: v1
+            kind: Namespace
+            name: organization-gm-org-b
+            timeout: 30s
+            for:
+              jsonPath:
+                path: '{.status.phase}'
+                value: Active
+
+    - name: setup-platform-namespace
+      description: Create a platform namespace that belongs to no organization
+      cluster: main
+      try:
+        - apply:
+            file: 03-platform-namespace.yaml
+
+    - name: setup-users
+      description: Create a member of Organization A and a user outside it
+      cluster: main
+      try:
+        - apply:
+            file: 04-users.yaml
+        - wait:
+            apiVersion: iam.miloapis.com/v1alpha1
+            kind: User
+            name: gm-member
+            timeout: 30s
+            for:
+              condition:
+                name: Ready
+                value: 'True'
+        - apply:
+            file: 05-membership-a.yaml
+
+    - name: setup-groups
+      description: Create a group in each organization and one in the platform namespace
+      cluster: main
+      try:
+        - apply:
+            file: 06-groups.yaml
+
+    - name: grant-groupmembership-rbac
+      description: Authorize test-user to create GroupMemberships in Organization A's namespace
+      cluster: main
+      try:
+        - apply:
+            file: 07-rbac-groupmembership-creator.yaml
+
+    - name: allow-member-in-org-group
+      description: A member of the organization joining a group in the organization is accepted
+      cluster: orgAUser
+      try:
+        - create:
+            file: test-data/membership-valid.yaml
+        - assert:
+            timeout: 30s
+            resource:
+              apiVersion: iam.miloapis.com/v1alpha1
+              kind: GroupMembership
+              metadata:
+                name: gm-member-group-a
+                namespace: organization-gm-org-a
+              spec:
+                userRef:
+                  name: gm-member
+                groupRef:
+                  name: gm-group-a
+                  namespace: organization-gm-org-a
+
+    - name: deny-group-in-another-organization
+      description: A group in another organization's namespace is denied
+      cluster: orgAUser
+      try:
+        - create:
+            file: test-data/membership-cross-org-group.yaml
+            expect:
+            - check:
+                ($error != null): true
+                (contains($error, 'spec.groupRef.namespace')): true
+                (contains($error, 'organization-gm-org-b')): true
+
+    - name: deny-group-in-platform-namespace
+      description: A group in a platform namespace, such as the staff group, is denied
+      cluster: orgAUser
+      try:
+        - create:
+            file: test-data/membership-platform-group.yaml
+            expect:
+            - check:
+                ($error != null): true
+                (contains($error, 'spec.groupRef.namespace')): true
+                (contains($error, 'gm-platform')): true
+
+    - name: deny-user-outside-organization
+      description: A user who is not a member of the organization is denied
+      cluster: orgAUser
+      try:
+        - create:
+            file: test-data/membership-outsider.yaml
+            expect:
+            - check:
+                ($error != null): true
+                (contains($error, 'spec.userRef.name')): true
+                (contains($error, 'not a member of the organization')): true
+
+    - name: deny-both-rules-reported
+      description: A membership that breaks both rules reports both errors
+      cluster: orgAUser
+      try:
+        - create:
+            file: test-data/membership-outsider-platform-group.yaml
+            expect:
+            - check:
+                ($error != null): true
+                (contains($error, 'spec.groupRef.namespace')): true
+                (contains($error, 'spec.userRef.name')): true
+
+    - name: allow-cross-namespace-in-platform-context
+      description: Platform operators can still add any user to a platform group
+      cluster: main
+      try:
+        - create:
+            file: test-data/membership-platform-scope.yaml
+        - assert:
+            timeout: 30s
+            resource:
+              apiVersion: iam.miloapis.com/v1alpha1
+              kind: GroupMembership
+              metadata:
+                name: gm-outsider-staff
+                namespace: gm-platform
+
+    - name: create-project-a
+      description: Create a Project in Organization A and wait for its control plane
+      cluster: orgA
+      try:
+        - apply:
+            file: 08-project-a.yaml
+        - wait:
+            apiVersion: resourcemanager.miloapis.com/v1alpha1
+            kind: Project
+            name: gm-project-a
+            timeout: 60s
+            for:
+              condition:
+                name: Ready
+                value: 'True'
+
+    - name: grant-project-groupmembership-rbac
+      description: Authorize test-user to create GroupMemberships through a project control plane
+      cluster: main
+      try:
+        - apply:
+            file: 09-rbac-project-groupmembership-creator.yaml
+
+    - name: deny-project-context
+      description: A GroupMembership created through a project control plane is denied
+      try:
+        # Project control planes do not list GroupMembership in discovery,
+        # because the type is offered only in organization context. Depending
+        # on the environment, a typed client then fails with "no matches for
+        # kind" before sending anything. A raw POST skips discovery, so the
+        # request always reaches the API server and its admission webhook.
+        # kubectl versions disagree on whether --raw keeps the path in the
+        # kubeconfig's server URL (v1.32 drops it, newer versions keep it).
+        # --server sets a URL with no path, so every version sends the same
+        # request, and the raw path carries the project control plane prefix.
+        - script:
+            content: |
+              set -u
+              if OUT=$(kubectl --kubeconfig=kubeconfig-project-a-user \
+                  --server=https://localhost:30443 create \
+                  --raw /apis/resourcemanager.miloapis.com/v1alpha1/projects/gm-project-a/control-plane/apis/iam.miloapis.com/v1alpha1/namespaces/default/groupmemberships \
+                  -f test-data/membership-project-scope.json 2>&1); then
+                echo "expected the project-context create to be refused, but it succeeded:"
+                echo "$OUT"
+                exit 1
+              fi
+              echo "$OUT"
+              if ! echo "$OUT" | grep -q 'group memberships are not supported in project' \
+                  || ! echo "$OUT" | grep -q 'gm-project-a'; then
+                echo "the create was refused, but not by the project-context safeguard"
+                exit 1
+              fi
