@@ -97,9 +97,6 @@ func registerCoreControlPlaneWebhooksWithoutNotes(mgr controllerruntime.Manager)
 	if err := iamv1alpha1webhook.SetupUserWebhooksWithManager(mgr, SystemNamespace, "iam-user-self-manage"); err != nil {
 		return fmt.Errorf("setting up user webhook: %w", err)
 	}
-	if err := iamv1alpha1webhook.SetupUserDeactivationWebhooksWithManager(mgr, SystemNamespace); err != nil {
-		return fmt.Errorf("setting up userdeactivation webhook: %w", err)
-	}
 	if err := iamv1alpha1webhook.SetupGroupMembershipWebhooksWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up groupmembership webhook: %w", err)
 	}
