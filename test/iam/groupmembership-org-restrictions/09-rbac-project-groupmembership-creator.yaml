@@ -1,0 +1,27 @@
+# Grants test-user (system:authenticated, NOT system:masters) the permissions to
+# create GroupMemberships through a project control plane. The webhook treats
+# system:masters as having no parent context, so the project-context safeguard
+# must be exercised by a non-superuser. Root-cluster RBAC also authorizes
+# project control plane requests, so a ClusterRole is used. The names are
+# unique to this test so parallel tests don't delete each other's grants.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: groupmembership-org-restrictions-project-creator
+rules:
+  - apiGroups: ["iam.miloapis.com"]
+    resources: ["groupmemberships"]
+    verbs: ["create", "get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: groupmembership-org-restrictions-project-creator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: groupmembership-org-restrictions-project-creator
+subjects:
+  - kind: User
+    name: test-user
+    apiGroup: rbac.authorization.k8s.io

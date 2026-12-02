@@ -1,0 +1,28 @@
+# Grants test-user (system:authenticated, NOT system:masters) the permissions to
+# create GroupMemberships through Organization A's control plane, the way an
+# organization owner holds groupmemberships.create through the
+# iam-organization-editor role. Running as a non-superuser keeps the test close
+# to the customer path the webhook protects.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: groupmembership-creator
+  namespace: organization-gm-org-a
+rules:
+  - apiGroups: ["iam.miloapis.com"]
+    resources: ["groupmemberships"]
+    verbs: ["create", "get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: groupmembership-creator
+  namespace: organization-gm-org-a
+subjects:
+  - kind: User
+    name: test-user
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: groupmembership-creator
+  apiGroup: rbac.authorization.k8s.io
