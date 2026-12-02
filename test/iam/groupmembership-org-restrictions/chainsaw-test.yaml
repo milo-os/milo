@@ -231,13 +231,15 @@ spec:
         # on the environment, a typed client then fails with "no matches for
         # kind" before sending anything. A raw POST skips discovery, so the
         # request always reaches the API server and its admission webhook.
-        # --raw resolves the path from the server's host and ignores the
-        # kubeconfig's path, so the path must carry the project control plane
-        # prefix itself; without it the request lands in platform scope.
+        # kubectl versions disagree on whether --raw keeps the path in the
+        # kubeconfig's server URL (v1.32 drops it, newer versions keep it).
+        # --server sets a URL with no path, so every version sends the same
+        # request, and the raw path carries the project control plane prefix.
         - script:
             content: |
               set -u
-              if OUT=$(kubectl --kubeconfig=kubeconfig-project-a-user create \
+              if OUT=$(kubectl --kubeconfig=kubeconfig-project-a-user \
+                  --server=https://localhost:30443 create \
                   --raw /apis/resourcemanager.miloapis.com/v1alpha1/projects/gm-project-a/control-plane/apis/iam.miloapis.com/v1alpha1/namespaces/default/groupmemberships \
                   -f test-data/membership-project-scope.json 2>&1); then
                 echo "expected the project-context create to be refused, but it succeeded:"
