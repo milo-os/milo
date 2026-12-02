@@ -14,13 +14,15 @@ request user. In that context the webhook enforces:
 - The bound role (roleRef) must be an assignable role in the assignable-roles
   namespace (the controller-manager --assignable-roles-namespace flag,
   "datum-cloud") and must actually exist there.
-- Subjects are unrestricted: an org holder may grant a role to a User,
-  Group, or ServiceAccount. What keeps those grants inside the organization
-  is the namespace and target containment above, not a subject-kind
-  restriction. A ServiceAccount also need not live in the target Project's
-  control plane — an organization admin can grant a ServiceAccount access
-  outside of its own project (for example, IAM admin access across the
-  whole org).
+- A non-system Group subject must live in the organization's namespace. A
+  Group in another namespace is refused before its uid is resolved, with the
+  same error as a Group that does not exist.
+- A User subject must be a member of the organization. A User that does
+  not exist, or is not a member, is refused with the same error.
+- A ServiceAccount subject must carry its uid; its name is never looked up.
+  A ServiceAccount need not live in the target Project's control plane: an
+  organization admin can grant a ServiceAccount access outside of its own
+  project (for example, IAM admin access across the whole org).
 
 This test verifies:
 - A ServiceAccount bound to a Project within the same organization and
@@ -29,7 +31,11 @@ This test verifies:
   targeting a Project in the organization.
 - An organization-wide grant (targeting the request organization) is
   accepted; one targeting another organization is denied.
-- User and system-group subjects are accepted.
+- Member User and system-group subjects are accepted.
+- A User subject that is not a member, or does not exist, is denied, and
+  the denial reads the same in both cases.
+- A Group subject in another organization is denied, and the denial reads
+  the same whether or not that Group exists.
 - Binding a Project that belongs to another organization is denied.
 - Kind-level (resourceKind) targets are denied.
 - A binding created in a namespace other than the organization's namespace
@@ -55,21 +61,26 @@ and user webhooks), which would let every denied binding through.
 | 1 | [setup-organizations](#step-setup-organizations) | 0 | 4 | 0 | 0 | 0 |
 | 2 | [grant-policybinding-rbac](#step-grant-policybinding-rbac) | 0 | 1 | 0 | 0 | 0 |
 | 3 | [create-assignable-role](#step-create-assignable-role) | 0 | 2 | 0 | 0 | 0 |
-| 4 | [create-user](#step-create-user) | 0 | 2 | 0 | 0 | 0 |
+| 4 | [create-user](#step-create-user) | 0 | 4 | 0 | 0 | 0 |
 | 5 | [create-project-a](#step-create-project-a) | 0 | 2 | 0 | 0 | 0 |
 | 6 | [create-project-b](#step-create-project-b) | 0 | 2 | 0 | 0 | 0 |
 | 7 | [create-service-account-a](#step-create-service-account-a) | 0 | 2 | 0 | 0 | 0 |
 | 8 | [create-service-account-b](#step-create-service-account-b) | 0 | 2 | 0 | 0 | 0 |
-| 9 | [allow-serviceaccount-bound-to-in-project](#step-allow-serviceaccount-bound-to-in-project) | 0 | 2 | 0 | 0 | 0 |
-| 10 | [deny-project-from-another-organization](#step-deny-project-from-another-organization) | 0 | 1 | 0 | 0 | 0 |
-| 11 | [allow-serviceaccount-from-another-project](#step-allow-serviceaccount-from-another-project) | 0 | 2 | 0 | 0 | 0 |
-| 12 | [deny-resourcekind-target](#step-deny-resourcekind-target) | 0 | 1 | 0 | 0 | 0 |
-| 13 | [deny-role-outside-assignable-namespace](#step-deny-role-outside-assignable-namespace) | 0 | 1 | 0 | 0 | 0 |
-| 14 | [allow-org-wide-grant](#step-allow-org-wide-grant) | 0 | 2 | 0 | 0 | 0 |
-| 15 | [deny-cross-org-wide-grant](#step-deny-cross-org-wide-grant) | 0 | 1 | 0 | 0 | 0 |
-| 16 | [allow-user-subject](#step-allow-user-subject) | 0 | 2 | 0 | 0 | 0 |
-| 17 | [allow-system-group-subject](#step-allow-system-group-subject) | 0 | 2 | 0 | 0 | 0 |
-| 18 | [deny-binding-outside-org-namespace](#step-deny-binding-outside-org-namespace) | 0 | 1 | 0 | 0 | 0 |
+| 9 | [create-group-b](#step-create-group-b) | 0 | 1 | 0 | 0 | 0 |
+| 10 | [allow-serviceaccount-bound-to-in-project](#step-allow-serviceaccount-bound-to-in-project) | 0 | 2 | 0 | 0 | 0 |
+| 11 | [deny-project-from-another-organization](#step-deny-project-from-another-organization) | 0 | 1 | 0 | 0 | 0 |
+| 12 | [allow-serviceaccount-from-another-project](#step-allow-serviceaccount-from-another-project) | 0 | 2 | 0 | 0 | 0 |
+| 13 | [deny-resourcekind-target](#step-deny-resourcekind-target) | 0 | 1 | 0 | 0 | 0 |
+| 14 | [deny-role-outside-assignable-namespace](#step-deny-role-outside-assignable-namespace) | 0 | 1 | 0 | 0 | 0 |
+| 15 | [allow-org-wide-grant](#step-allow-org-wide-grant) | 0 | 2 | 0 | 0 | 0 |
+| 16 | [deny-cross-org-wide-grant](#step-deny-cross-org-wide-grant) | 0 | 1 | 0 | 0 | 0 |
+| 17 | [allow-user-subject](#step-allow-user-subject) | 0 | 2 | 0 | 0 | 0 |
+| 18 | [allow-system-group-subject](#step-allow-system-group-subject) | 0 | 2 | 0 | 0 | 0 |
+| 19 | [deny-group-from-another-organization](#step-deny-group-from-another-organization) | 0 | 1 | 0 | 0 | 0 |
+| 20 | [deny-missing-group-in-another-organization](#step-deny-missing-group-in-another-organization) | 0 | 1 | 0 | 0 | 0 |
+| 21 | [deny-user-who-is-not-a-member](#step-deny-user-who-is-not-a-member) | 0 | 1 | 0 | 0 | 0 |
+| 22 | [deny-missing-user](#step-deny-missing-user) | 0 | 1 | 0 | 0 | 0 |
+| 23 | [deny-binding-outside-org-namespace](#step-deny-binding-outside-org-namespace) | 0 | 1 | 0 | 0 | 0 |
 
 ### Step: `setup-organizations`
 
@@ -107,14 +118,16 @@ Create the datum-cloud assignable-roles namespace and the some-role the test bin
 
 ### Step: `create-user`
 
-Create the User used by the denied User-subject binding
+Create a User who is a member of Organization A, and one who is not
 
 #### Try
 
 | # | Operation | Bindings | Outputs | Description |
 |:-:|---|:-:|:-:|---|
 | 1 | `apply` | 0 | 0 | *No description* |
-| 2 | `wait` | 0 | 0 | *No description* |
+| 2 | `apply` | 0 | 0 | *No description* |
+| 3 | `wait` | 0 | 0 | *No description* |
+| 4 | `apply` | 0 | 0 | *No description* |
 
 ### Step: `create-project-a`
 
@@ -159,6 +172,16 @@ Create a ServiceAccount in Project B's control plane
 |:-:|---|:-:|:-:|---|
 | 1 | `apply` | 0 | 0 | *No description* |
 | 2 | `assert` | 0 | 0 | *No description* |
+
+### Step: `create-group-b`
+
+Create a Group in Organization B's namespace
+
+#### Try
+
+| # | Operation | Bindings | Outputs | Description |
+|:-:|---|:-:|:-:|---|
+| 1 | `apply` | 0 | 0 | *No description* |
 
 ### Step: `allow-serviceaccount-bound-to-in-project`
 
@@ -254,6 +277,46 @@ A system group subject binding targeting a Project in the organization is accept
 |:-:|---|:-:|:-:|---|
 | 1 | `apply` | 0 | 0 | *No description* |
 | 2 | `assert` | 0 | 0 | *No description* |
+
+### Step: `deny-group-from-another-organization`
+
+A Group subject in another organization is denied without resolving its uid
+
+#### Try
+
+| # | Operation | Bindings | Outputs | Description |
+|:-:|---|:-:|:-:|---|
+| 1 | `create` | 0 | 0 | *No description* |
+
+### Step: `deny-missing-group-in-another-organization`
+
+A missing Group in another organization is denied with the same error as an existing one
+
+#### Try
+
+| # | Operation | Bindings | Outputs | Description |
+|:-:|---|:-:|:-:|---|
+| 1 | `create` | 0 | 0 | *No description* |
+
+### Step: `deny-user-who-is-not-a-member`
+
+A User subject who is not a member of the organization is denied
+
+#### Try
+
+| # | Operation | Bindings | Outputs | Description |
+|:-:|---|:-:|:-:|---|
+| 1 | `create` | 0 | 0 | *No description* |
+
+### Step: `deny-missing-user`
+
+A User subject that does not exist is denied with the same error as a non-member
+
+#### Try
+
+| # | Operation | Bindings | Outputs | Description |
+|:-:|---|:-:|:-:|---|
+| 1 | `create` | 0 | 0 | *No description* |
 
 ### Step: `deny-binding-outside-org-namespace`
 

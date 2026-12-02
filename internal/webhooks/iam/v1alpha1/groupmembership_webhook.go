@@ -13,6 +13,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
+	resourcemanagerv1alpha1 "go.miloapis.com/milo/pkg/apis/resourcemanager/v1alpha1"
+	"go.miloapis.com/milo/pkg/webhook"
 )
 
 // groupmembershiplog is for logging in this package.
@@ -29,6 +31,7 @@ func buildGroupMembershipCompositeKey(userRef iamv1alpha1.UserReference, groupRe
 // +kubebuilder:rbac:groups=iam.miloapis.com,resources=groupmemberships,verbs=list
 // +kubebuilder:rbac:groups=iam.miloapis.com,resources=users,verbs=get
 // +kubebuilder:rbac:groups=iam.miloapis.com,resources=groups,verbs=get
+// +kubebuilder:rbac:groups=resourcemanager.miloapis.com,resources=organizationmemberships,verbs=list
 
 // SetupGroupMembershipWebhooksWithManager sets up the groupmembership webhook.
 func SetupGroupMembershipWebhooksWithManager(mgr ctrl.Manager) error {
@@ -56,6 +59,15 @@ func SetupGroupMembershipWebhooksWithManager(mgr ctrl.Manager) error {
 //   - The referenced Group must exist.
 //   - A user may be a member of a given group at most once within a namespace.
 //
+// When the request comes from an organization context, it also enforces:
+//   - The referenced Group is in the organization's namespace, so a membership
+//     cannot join a user to another organization's group or a platform group
+//     such as staff-users.
+//   - The referenced User is a member of the organization.
+//
+// Requests from a project context are rejected: project-scoped memberships are
+// not supported yet.
+//
 // The spec is immutable: a GroupMembership is a pure (user, group) link, so
 // changing it is rejected and the membership must be deleted and recreated to
 // change which user belongs to which group. Metadata-only updates are allowed.
@@ -65,6 +77,33 @@ type GroupMembershipValidator struct {
 
 func (v *GroupMembershipValidator) ValidateCreate(ctx context.Context, membership *iamv1alpha1.GroupMembership) (admission.Warnings, error) {
 	groupmembershiplog.Info("Validating GroupMembership create", "name", membership.Name, "namespace", membership.Namespace)
+
+	orgID, isOrgContext, err := webhook.OrgContextFromRequest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !isOrgContext {
+		// Not an organization context. GroupMemberships are not served in
+		// project control planes yet, so fail closed: reject any
+		// project-context request until this webhook is extended to scope
+		// memberships to the project.
+		projectName, isProjectContext, err := webhook.ProjectContextFromRequest(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if isProjectContext {
+			return nil, errors.NewForbidden(
+				iamv1alpha1.SchemeGroupVersion.WithResource("groupmemberships").GroupResource(),
+				membership.Name,
+				fmt.Errorf("group memberships are not supported in project %q; create the membership in the organization instead", projectName),
+			)
+		}
+	}
+	if isOrgContext {
+		if errs := v.validateOrgScope(ctx, membership, resourcemanagerv1alpha1.OrganizationNamespace(orgID)); len(errs) > 0 {
+			return nil, errors.NewInvalid(iamv1alpha1.SchemeGroupVersion.WithKind("GroupMembership").GroupKind(), membership.Name, errs)
+		}
+	}
 
 	var errs field.ErrorList
 
@@ -114,6 +153,35 @@ func (v *GroupMembershipValidator) ValidateCreate(ctx context.Context, membershi
 	}
 
 	return nil, nil
+}
+
+// validateOrgScope checks that a membership created in an organization context
+// stays inside that organization: the group must be in the organization's
+// namespace and the user must be a member of the organization.
+func (v *GroupMembershipValidator) validateOrgScope(ctx context.Context, membership *iamv1alpha1.GroupMembership, orgNamespace string) field.ErrorList {
+	var errs field.ErrorList
+
+	if membership.Spec.GroupRef.Namespace != orgNamespace {
+		errs = append(errs, field.Invalid(
+			field.NewPath("spec", "groupRef", "namespace"),
+			membership.Spec.GroupRef.Namespace,
+			fmt.Sprintf("a group membership can only reference a group in the organization's namespace %q", orgNamespace),
+		))
+	}
+
+	user, err := orgMemberUser(ctx, v.client, orgNamespace, membership.Spec.UserRef.Name)
+	if err != nil {
+		return append(errs, field.InternalError(field.NewPath("spec", "userRef", "name"), err))
+	}
+	if user == nil {
+		errs = append(errs, field.Invalid(
+			field.NewPath("spec", "userRef", "name"),
+			membership.Spec.UserRef.Name,
+			"the user is not a member of the organization; invite the user to the organization before adding them to a group",
+		))
+	}
+
+	return errs
 }
 
 func (v *GroupMembershipValidator) ValidateUpdate(ctx context.Context, oldMembership, newMembership *iamv1alpha1.GroupMembership) (admission.Warnings, error) {

@@ -5,3 +5,5 @@ components:
   - ./resources-manager
   - ./controller-manager
   - ./iam
+  - ./quota
+  - ./access-rules

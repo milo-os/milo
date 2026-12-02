@@ -1,0 +1,23 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Group
+metadata:
+  name: gm-group-a
+  namespace: organization-gm-org-a
+  labels:
+    test.miloapis.com/scenario: "groupmembership-org-restrictions"
+---
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Group
+metadata:
+  name: gm-group-b
+  namespace: organization-gm-org-b
+  labels:
+    test.miloapis.com/scenario: "groupmembership-org-restrictions"
+---
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Group
+metadata:
+  name: gm-staff
+  namespace: gm-platform
+  labels:
+    test.miloapis.com/scenario: "groupmembership-org-restrictions"

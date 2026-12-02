@@ -92,6 +92,12 @@ spec:
           # Number of pooled etcd connections per transport for the shared
           # watch-cache client; tune per environment via SHARED_ETCD_CLIENT_POOL_SIZE
           - --shared-etcd-client-pool-size=$(SHARED_ETCD_CLIENT_POOL_SIZE)
+          # Hold a starting server out of traffic until every Project's
+          # ResourceClaim storage serves; turn off via QUOTA_CLAIM_CACHE_READINESS
+          - --quota-claim-cache-readiness=$(QUOTA_CLAIM_CACHE_READINESS)
+          # Free a project's storage of one resource after it had no request
+          # and no watch for this long; tune via PROJECT_STORAGE_IDLE_TIMEOUT
+          - --project-storage-idle-timeout=$(PROJECT_STORAGE_IDLE_TIMEOUT)
         env:
           # Feature gates configuration
           # Sessions and UserIdentities are GA (enabled by default)
@@ -102,6 +108,15 @@ spec:
           # client. Override per environment to tune watch progress spread.
           - name: SHARED_ETCD_CLIENT_POOL_SIZE
             value: "32"
+          # Wait for every Project's ResourceClaim cache before the server goes
+          # ready. "false" is the rollback: the server goes ready with them cold.
+          - name: QUOTA_CLAIM_CACHE_READINESS
+            value: "true"
+          # How long a project's storage of one resource is kept with no
+          # request and no watch. "0s" is the rollback: every storage is kept
+          # until its Project is gone.
+          - name: PROJECT_STORAGE_IDLE_TIMEOUT
+            value: "15m"
           - name: LOG_LEVEL
             value: "4"
           - name: LOGGING_FORMAT
@@ -214,8 +229,10 @@ spec:
                 containerName: milo-apiserver
                 resource: limits.memory
                 divisor: "1"
+        # kube-apiserver's liveness values from kubeadm: a busy API server
+        # answers slowly, and a kill starts it again with empty caches.
         livenessProbe:
-          failureThreshold: 3
+          failureThreshold: 8
           httpGet:
             path: /livez
             port: https

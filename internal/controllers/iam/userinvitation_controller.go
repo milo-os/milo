@@ -4,13 +4,19 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
+	"go.miloapis.com/milo/internal/emaildomain"
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	notificationv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
 	resourcemanagerv1alpha1 "go.miloapis.com/milo/pkg/apis/resourcemanager/v1alpha1"
+	"go.miloapis.com/milo/pkg/features"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -32,16 +38,38 @@ const (
 
 const (
 	inviteeUserStatusUpdateConditionType = "InviteeUserStatusUpdate"
+
+	// invitationExpiredEventReason is the reason on the Event recorded when an
+	// invitation runs out. The UserInvitation ActivityPolicy matches on it.
+	invitationExpiredEventReason = "InvitationExpired"
+
+	// invitationExpiredEventWindow bounds how long after its expiration an
+	// invitation still gets an InvitationExpired event. The controller requeues
+	// at the expiration time, so a live invitation is flagged within seconds;
+	// this keeps invitations that expired long ago, before the controller
+	// requeued at expiry, from all reporting as expiring now.
+	invitationExpiredEventWindow = 24 * time.Hour
 )
 
 type UserInvitationController struct {
-	Client                          client.Client
+	Client client.Client
+	// EventRecorder records an InvitationExpired event when an invitation runs
+	// out, which the activity service turns into an activity. SetupWithManager
+	// fills it in when it is left empty.
+	EventRecorder                   record.EventRecorder
 	finalizer                       finalizer.Finalizers
 	SystemNamespace                 string
 	GetInvitationRoleName           string
 	AcceptInvitationRoleName        string
 	UserInvitationEmailTemplateName string
-	uiRelatedRoles                  []iamv1alpha1.RoleReference
+	// MemberJoinedEmailTemplateName is the template used to tell organization
+	// owners that someone joined. Leave empty to send no member joined emails.
+	MemberJoinedEmailTemplateName string
+	// OrganizationOwnerRoleName and OrganizationOwnerRoleNamespace identify the
+	// role whose holders receive member joined emails.
+	OrganizationOwnerRoleName      string
+	OrganizationOwnerRoleNamespace string
+	uiRelatedRoles                 []iamv1alpha1.RoleReference
 }
 
 type userInvitationFinalizer struct {
@@ -137,11 +165,9 @@ func (r *UserInvitationController) Reconcile(ctx context.Context, req ctrl.Reque
 
 	log.Info("reconciling UserInvitation", "name", ui.Name, "email", ui.Spec.Email)
 
-	// Update the UserInvitation status with the invitee user information
-	// Done here for migration purposes, to ensure that the UserInvitation status is updated with the invitee user information.
-	if err := r.updateUserInvitationInviteeUserStatus(ctx, ui); err != nil {
-		log.Error(err, "Failed to update UserInvitation status with invitee user information")
-		return ctrl.Result{}, fmt.Errorf("failed to update UserInvitation status with invitee user information: %w", err)
+	if err := r.updateUserInvitationInviteeStatus(ctx, ui); err != nil {
+		log.Error(err, "Failed to update UserInvitation invitee status")
+		return ctrl.Result{}, fmt.Errorf("failed to update UserInvitation invitee status: %w", err)
 	}
 
 	// Honor an accepted invitation, but only while it is still live. The
@@ -176,6 +202,14 @@ func (r *UserInvitationController) Reconcile(ctx context.Context, req ctrl.Reque
 		if err := r.createOrganizationMembership(ctx, user, ui); err != nil {
 			log.Error(err, "Failed to create OrganizationMembership for userInvitation")
 			return ctrl.Result{}, fmt.Errorf("failed to create OrganizationMembership for userInvitation: %w", err)
+		}
+
+		// Tell the organization owners before deleting the invitation, which
+		// holds the inviter details the email needs. A failure here retries the
+		// whole branch; membership and email creation are both idempotent.
+		if err := r.createMemberJoinedEmails(ctx, user, ui); err != nil {
+			log.Error(err, "Failed to send member joined emails for userInvitation")
+			return ctrl.Result{}, fmt.Errorf("failed to send member joined emails for userInvitation: %w", err)
 		}
 
 		// Delete the UserInvitation now that it has been fully processed and accepted.
@@ -235,6 +269,7 @@ func (r *UserInvitationController) Reconcile(ctx context.Context, req ctrl.Reque
 			return ctrl.Result{}, fmt.Errorf("failed to update expired UserInvitation status: %w", err)
 		}
 		log.Info("ExpiredUserInvitation status updated", "name", ui.Name)
+		r.recordInvitationExpired(ui, organizationDisplayName)
 		return ctrl.Result{}, nil
 	}
 
@@ -247,14 +282,12 @@ func (r *UserInvitationController) Reconcile(ctx context.Context, req ctrl.Reque
 
 	// Send an email to the invitee user to accept the invitation
 	// It is possible that the invitee User is not created yet, so we send the email anyway.
-	if err := r.createInvitationEmail(ctx, ui.DeepCopy()); err != nil {
+	// Email domain offers are shown in the app instead, since nobody sent them.
+	if isEmailDomainOffer(ui) {
+		log.Info("Email domain offer, skipping invitation email", "userInvitation", ui.GetName())
+	} else if err := r.createInvitationEmail(ctx, ui.DeepCopy()); err != nil {
 		log.Error(err, "Failed to send invitation email to user", "userInvitation", ui.GetName())
 		return ctrl.Result{}, fmt.Errorf("failed to send invitation email to user: %w", err)
-	}
-
-	if user == nil {
-		log.Info("Invitee User not found, skipping reconciliation. Reconciliation will be triggered again when the User is created.")
-		return ctrl.Result{}, nil
 	}
 
 	if isUserInvitationDeclined(ui) {
@@ -282,21 +315,16 @@ func (r *UserInvitationController) Reconcile(ctx context.Context, req ctrl.Reque
 		return ctrl.Result{}, nil
 	}
 
-	// Check if the UserInvitation is pending
-	if meta.IsStatusConditionTrue(ui.Status.Conditions, string(iamv1alpha1.UserInvitationPendingCondition)) {
-		log.Info("UserInvitation is pending, skipping reconciliation")
-		return ctrl.Result{}, nil
-	}
-
-	// Grant permissions to the invitee user so they can accept the invitation
-	for _, role := range r.uiRelatedRoles {
-		err := r.createPolicyBinding(ctx, user, ui, &iamv1alpha1.RoleReference{
-			Name:      role.Name,
-			Namespace: role.Namespace,
-		})
-		if err != nil {
-			log.Error(err, "Failed to create policy binding with %s role", role, "userInvitation", ui.GetName())
-			return ctrl.Result{}, fmt.Errorf("failed to create policy binding with %s role: %w", role, err)
+	if user != nil {
+		for _, role := range r.uiRelatedRoles {
+			err := r.createPolicyBinding(ctx, user, ui, &iamv1alpha1.RoleReference{
+				Name:      role.Name,
+				Namespace: role.Namespace,
+			})
+			if err != nil {
+				log.Error(err, "Failed to create policy binding with %s role", role, "userInvitation", ui.GetName())
+				return ctrl.Result{}, fmt.Errorf("failed to create policy binding with %s role: %w", role, err)
+			}
 		}
 	}
 
@@ -312,7 +340,34 @@ func (r *UserInvitationController) Reconcile(ctx context.Context, req ctrl.Reque
 
 	log.Info("UserInvitation reconciled", "userInvitation", ui.GetName())
 
-	return ctrl.Result{}, nil
+	return requeueAtExpiry(ui), nil
+}
+
+// requeueAtExpiry brings an open invitation back to the controller just after
+// it expires, so it is flagged Expired (and the expiry recorded) on time rather
+// than whenever something else happens to touch it.
+func requeueAtExpiry(ui *iamv1alpha1.UserInvitation) ctrl.Result {
+	if ui.Spec.ExpirationDate == nil {
+		return ctrl.Result{}
+	}
+	return ctrl.Result{RequeueAfter: max(time.Until(ui.Spec.ExpirationDate.Time), 0) + time.Second}
+}
+
+// recordInvitationExpired records the event the activity service shows as
+// "The invitation for <email> to <organization> expired".
+func (r *UserInvitationController) recordInvitationExpired(ui *iamv1alpha1.UserInvitation, organizationDisplayName string) {
+	if r.EventRecorder == nil || ui.Spec.ExpirationDate == nil {
+		return
+	}
+	if time.Since(ui.Spec.ExpirationDate.Time) > invitationExpiredEventWindow {
+		return
+	}
+	organization := organizationDisplayName
+	if organization == "" {
+		organization = ui.Spec.OrganizationRef.Name
+	}
+	r.EventRecorder.Eventf(ui, corev1.EventTypeNormal, invitationExpiredEventReason,
+		"The invitation for %s to %s expired", ui.Spec.Email, organization)
 }
 
 func (r *UserInvitationController) SetupWithManager(mgr ctrl.Manager) error {
@@ -326,6 +381,10 @@ func (r *UserInvitationController) SetupWithManager(mgr ctrl.Manager) error {
 		Name:      r.AcceptInvitationRoleName,
 		Namespace: r.SystemNamespace,
 	})
+
+	if r.EventRecorder == nil {
+		r.EventRecorder = mgr.GetEventRecorderFor("userinvitation-controller")
+	}
 
 	r.finalizer = finalizer.NewFinalizers()
 	if err := r.finalizer.Register(userInvitationFinalizerKey, &userInvitationFinalizer{
@@ -688,6 +747,146 @@ func (r *UserInvitationController) createInvitationEmail(ctx context.Context, ui
 	return nil
 }
 
+// memberJoinedViaInvitation is the JoinMethod variable sent in member joined
+// emails when the new member accepted a UserInvitation an owner sent. An email
+// domain offer sends emaildomain.JoinMethodEmailDomain instead.
+const memberJoinedViaInvitation = "Invitation"
+
+// createMemberJoinedEmails emails every owner of the invitation's organization,
+// other than the new member, that the invitee has joined.
+// This is an idempotent operation.
+func (r *UserInvitationController) createMemberJoinedEmails(ctx context.Context, user *iamv1alpha1.User, ui *iamv1alpha1.UserInvitation) error {
+	log := logf.FromContext(ctx).WithName("userinvitation-create-member-joined-emails")
+
+	if !utilfeature.DefaultFeatureGate.Enabled(features.MemberJoinedEmails) || r.MemberJoinedEmailTemplateName == "" {
+		return nil
+	}
+
+	// The template ships separately from Milo. Skip the emails rather than
+	// leave the accepted invitation retrying until the template is installed.
+	template := &notificationv1alpha1.EmailTemplate{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Name: r.MemberJoinedEmailTemplateName}, template); err != nil {
+		if errors.IsNotFound(err) {
+			log.Info("Member joined email template not found, skipping member joined emails", "template", r.MemberJoinedEmailTemplateName)
+			return nil
+		}
+		return fmt.Errorf("failed to get member joined email template: %w", err)
+	}
+
+	owners, err := r.getOrganizationOwnerUserNames(ctx, ui.Spec.OrganizationRef.Name)
+	if err != nil {
+		return err
+	}
+
+	organizationDisplayName, err := r.getReferencedOrganizationDisplayName(ctx, ui.Spec.OrganizationRef)
+	if err != nil {
+		return fmt.Errorf("failed to get Organization Display Name: %w", err)
+	}
+
+	// The status normally holds the inviter's display name already. Fall back
+	// to the inviter User, which may since have been deleted.
+	inviterDisplayName := ui.Status.InviterUser.DisplayName
+	if inviterDisplayName == "" && ui.Spec.InvitedBy.Name != "" {
+		inviterDisplayName, _, err = r.getReferencedInviterUserInfo(ctx, ui.Spec.InvitedBy)
+		if err != nil && !errors.IsNotFound(err) {
+			return fmt.Errorf("failed to get Inviter Display Name: %w", err)
+		}
+	}
+
+	memberDisplayName := strings.TrimSpace(user.Spec.GivenName + " " + user.Spec.FamilyName)
+	if memberDisplayName == "" {
+		memberDisplayName = user.Spec.Email
+	}
+
+	joinMethod := memberJoinedViaInvitation
+	if isEmailDomainOffer(ui) {
+		joinMethod = emaildomain.JoinMethodEmailDomain
+	}
+
+	// The Email webhook rejects a variable the template doesn't declare, so
+	// send only declared ones. A template that predates EmailDomain still works.
+	declared := make(map[string]bool, len(template.Spec.Variables))
+	for _, v := range template.Spec.Variables {
+		declared[v.Name] = true
+	}
+	var variables []notificationv1alpha1.EmailVariable
+	for _, v := range []notificationv1alpha1.EmailVariable{
+		{Name: "OrganizationName", Value: ui.Spec.OrganizationRef.Name},
+		{Name: "OrganizationDisplayName", Value: organizationDisplayName},
+		{Name: "MemberDisplayName", Value: memberDisplayName},
+		{Name: "MemberEmail", Value: user.Spec.Email},
+		{Name: "JoinMethod", Value: joinMethod},
+		{Name: "InviterDisplayName", Value: inviterDisplayName},
+		{Name: "EmailDomain", Value: ui.Labels[emaildomain.EmailDomainLabel]},
+	} {
+		if declared[v.Name] {
+			variables = append(variables, v)
+		}
+	}
+
+	for _, owner := range owners {
+		if owner == user.Name {
+			continue
+		}
+
+		email := &notificationv1alpha1.Email{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      getDeterministicResourceName("member-joined-"+owner, *ui),
+				Namespace: ui.GetNamespace(),
+			},
+			Spec: notificationv1alpha1.EmailSpec{
+				TemplateRef: notificationv1alpha1.TemplateReference{
+					Name: r.MemberJoinedEmailTemplateName,
+				},
+				Recipient: notificationv1alpha1.EmailRecipient{
+					UserRef: notificationv1alpha1.EmailUserReference{Name: owner},
+				},
+				Variables: variables,
+				Priority:  notificationv1alpha1.EmailPriorityNormal,
+			},
+		}
+
+		if err := r.Client.Create(ctx, email); err != nil {
+			if errors.IsAlreadyExists(err) {
+				continue
+			}
+			return fmt.Errorf("failed to create member joined Email for owner %q: %w", owner, err)
+		}
+		log.Info("Member joined email created", "email", email.GetName(), "owner", owner)
+	}
+
+	return nil
+}
+
+// getOrganizationOwnerUserNames returns the names of the Users whose
+// membership in the organization grants the organization owner role.
+func (r *UserInvitationController) getOrganizationOwnerUserNames(ctx context.Context, organizationName string) ([]string, error) {
+	var memberships resourcemanagerv1alpha1.OrganizationMembershipList
+	if err := r.Client.List(ctx, &memberships, client.InNamespace(fmt.Sprintf("organization-%s", organizationName))); err != nil {
+		return nil, fmt.Errorf("failed to list OrganizationMemberships: %w", err)
+	}
+
+	var owners []string
+	for _, membership := range memberships.Items {
+		if membership.GetDeletionTimestamp() != nil {
+			continue
+		}
+		for _, role := range membership.Spec.Roles {
+			// An empty role namespace means the membership's own namespace.
+			roleNamespace := role.Namespace
+			if roleNamespace == "" {
+				roleNamespace = membership.GetNamespace()
+			}
+			if role.Name == r.OrganizationOwnerRoleName && roleNamespace == r.OrganizationOwnerRoleNamespace {
+				owners = append(owners, membership.Spec.UserRef.Name)
+				break
+			}
+		}
+	}
+
+	return owners, nil
+}
+
 func (r *UserInvitationController) getUsersByEmail(ctx context.Context, email string) (*iamv1alpha1.UserList, error) {
 	log := logf.FromContext(ctx).WithName("userinvitation-get-user-by-email")
 	// Get the User that was invited by the UserInvitation
@@ -720,6 +919,11 @@ func (r *UserInvitationController) getInviteeUser(ctx context.Context, email str
 
 // getReferencedInviterUserInfo gets the display name and email address of the user who invited the user in the invitation.
 func (r *UserInvitationController) getReferencedInviterUserInfo(ctx context.Context, inviterUserRef iamv1alpha1.UserReference) (string, string, error) {
+	// An email domain offer has no inviter.
+	if inviterUserRef.Name == "" {
+		return "", "", nil
+	}
+
 	user := &iamv1alpha1.User{}
 	if err := r.Client.Get(ctx, client.ObjectKey{Name: inviterUserRef.Name}, user); err != nil {
 		return "", "", fmt.Errorf("failed to get inviterUser: %w", err)
@@ -760,6 +964,12 @@ func getDeterministicRoleName(role *iamv1alpha1.RoleReference, ui iamv1alpha1.Us
 }
 
 // isUserInvitationAccepted returns true if the UserInvitation is accepted
+// isEmailDomainOffer reports whether the email domain joining controller
+// created ui.
+func isEmailDomainOffer(ui *iamv1alpha1.UserInvitation) bool {
+	return ui.Labels[emaildomain.JoinMethodLabel] == emaildomain.JoinMethodEmailDomain
+}
+
 func isUserInvitationAccepted(ui *iamv1alpha1.UserInvitation) bool {
 	return ui.Spec.State == iamv1alpha1.UserInvitationStateAccepted
 }
@@ -776,47 +986,18 @@ func isUserInvitationExpired(ui *iamv1alpha1.UserInvitation) bool {
 	return ui.IsExpired()
 }
 
-func (r *UserInvitationController) updateUserInvitationInviteeUserStatus(ctx context.Context, ui *iamv1alpha1.UserInvitation) error {
-	log := logf.FromContext(ctx).WithName("userinvitation-update-invitee-user-status")
-	log.Info("Updating UserInvitationInviteeUserStatus status", "name", ui.GetName())
+func (r *UserInvitationController) updateUserInvitationInviteeStatus(ctx context.Context, ui *iamv1alpha1.UserInvitation) error {
+	original := ui.Status.DeepCopy()
+	ui.Status.InviteeEmailHash = iamv1alpha1.InviteeEmailHash(ui.Spec.Email)
+	ui.Status.InviteeUser = nil
+	meta.RemoveStatusCondition(&ui.Status.Conditions, inviteeUserStatusUpdateConditionType)
 
-	if ui.Status.InviteeUser != nil {
-		log.Info("Invitee User status already set, skipping update", "name", ui.GetName())
+	if equality.Semantic.DeepEqual(&ui.Status, original) {
 		return nil
 	}
 
-	// Attempt to resolve the invitee user
-	user, err := r.getInviteeUser(ctx, ui.Spec.Email)
-	if err != nil {
-		return fmt.Errorf("failed to get Invitee User: %w", err)
-	}
-
-	// Condition to update the UserInvitation status
-	var cond metav1.Condition
-
-	if user == nil {
-		// Invitee user not found yet
-		cond = metav1.Condition{
-			Type:    inviteeUserStatusUpdateConditionType,
-			Status:  metav1.ConditionFalse,
-			Reason:  "InvitedUserNotRegistered",
-			Message: "The invited user has not registered their account yet.",
-		}
-	} else {
-		// Invitee user found – update the Status field on the invitation
-		ui.Status.InviteeUser = &iamv1alpha1.UserInvitationInviteeUserStatus{
-			Name: user.Name,
-		}
-		cond = metav1.Condition{
-			Type:    inviteeUserStatusUpdateConditionType,
-			Status:  metav1.ConditionTrue,
-			Reason:  "InvitedUserRegistered",
-			Message: "Confirmed the invited user has an account registered with the platform.",
-		}
-	}
-
-	if updateErr := r.updateUserInvitationStatus(ctx, ui, cond); updateErr != nil {
-		return fmt.Errorf("failed to update UserInvitation status: %w", updateErr)
+	if err := r.Client.Status().Update(ctx, ui); err != nil {
+		return fmt.Errorf("failed to update UserInvitation status: %w", err)
 	}
 
 	return nil
