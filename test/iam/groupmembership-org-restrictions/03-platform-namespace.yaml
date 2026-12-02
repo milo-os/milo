@@ -1,0 +1,8 @@
+# Stands in for a platform namespace such as milo-system, which holds the
+# staff-users group. It belongs to no organization.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gm-platform
+  labels:
+    test.miloapis.com/scenario: "groupmembership-org-restrictions"

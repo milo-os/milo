@@ -2,9 +2,11 @@ package projectstorage
 
 import (
 	"context"
+	"fmt"
 	"path"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.miloapis.com/milo/internal/apiserver/projectstate"
@@ -13,6 +15,7 @@ import (
 	"golang.org/x/time/rate"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
@@ -25,6 +28,7 @@ import (
 
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/clock"
 )
 
 // -------------------- metrics --------------------
@@ -78,6 +82,36 @@ var (
 		[]string{"resource_group", "resource_kind", "reason"},
 	)
 
+	unknownProjectReadsRefused = k8smetrics.NewCounterVec(
+		&k8smetrics.CounterOpts{
+			Name:           "projectstorage_unknown_project_reads_refused_total",
+			Help:           "Reads and deletes refused because their Project could not be found (NotFound) or read (InternalError)",
+			StabilityLevel: k8smetrics.ALPHA,
+		},
+		[]string{"resource_group", "resource_kind", "reason"},
+	)
+
+	childRemovals = k8smetrics.NewCounterVec(
+		&k8smetrics.CounterOpts{
+			Name: "projectstorage_child_removals_total",
+			Help: "Child storages removed, by resource type and by reason: project_gone when their Project left " +
+				"the API server's view, idle when no request and no watch used them for the idle time; " +
+				"each is destroyed once in-flight requests drain",
+			StabilityLevel: k8smetrics.ALPHA,
+		},
+		[]string{"resource_group", "resource_kind", "reason"},
+	)
+
+	readinessChildren = k8smetrics.NewGaugeVec(
+		&k8smetrics.GaugeOpts{
+			Name: "projectstorage_readiness_children",
+			Help: "Child storages of the Projects in the view, by resource type and by whether they serve, as the " +
+				"readiness check at the server's start last read them",
+			StabilityLevel: k8smetrics.ALPHA,
+		},
+		[]string{"resource_group", "resource_kind", "state"},
+	)
+
 	reinitErrors = k8smetrics.NewCounterVec(
 		&k8smetrics.CounterOpts{
 			Name:           "projectstorage_reinitializing_errors_total",
@@ -90,7 +124,7 @@ var (
 
 func init() {
 	k8slegacy.MustRegister(childCreations, firstReady, childLockHold, namespaceBootstrapDuration,
-		unknownProjectWritesRefused, reinitErrors)
+		unknownProjectWritesRefused, unknownProjectReadsRefused, childRemovals, reinitErrors, readinessChildren)
 }
 
 func isReinitErr(err error) bool {
@@ -104,7 +138,7 @@ func incrReinit(group, kind, verb string) {
 func recordFirstReady(c *child, group, kind string) {
 	c.readyOnce.Do(func() {
 		firstReady.WithLabelValues(group, kind).
-			Observe(time.Since(c.created).Seconds())
+			Observe(c.clock.Since(c.created).Seconds())
 	})
 }
 
@@ -115,6 +149,39 @@ type child struct {
 	destroy   factory.DestroyFunc
 	created   time.Time
 	readyOnce sync.Once
+
+	// lastUsed is when a request last picked the child, or a watch on it last
+	// ended, in Unix nanoseconds by clock. watches counts the child's open
+	// watches. The idle sweep retires a child that has no open watch and that
+	// nothing used for the idle time.
+	lastUsed atomic.Int64
+	watches  atomic.Int32
+	clock    clock.PassiveClock
+}
+
+// touch marks the child used now.
+func (c *child) touch() { c.lastUsed.Store(c.clock.Now().UnixNano()) }
+
+// unusedFor says whether no watch is open on the child and nothing used it for d.
+func (c *child) unusedFor(now time.Time, d time.Duration) bool {
+	return c.watches.Load() == 0 && now.Sub(time.Unix(0, c.lastUsed.Load())) >= d
+}
+
+// countedWatch ends its child's count of open watches once, at Stop. The
+// API server's watch handler stops every watch it serves when the watch ends
+// (k8s.io/apiserver v0.37.1, pkg/endpoints/handlers/get.go line 299).
+type countedWatch struct {
+	watch.Interface
+	child *child
+	once  sync.Once
+}
+
+func (w *countedWatch) Stop() {
+	w.once.Do(func() {
+		w.child.touch()
+		w.child.watches.Add(-1)
+	})
+	w.Interface.Stop()
 }
 
 type decoratorArgs struct {
@@ -172,12 +239,14 @@ func (i *instrumentedStorage) Delete(ctx context.Context, key string, out runtim
 	return nil
 }
 func (i *instrumentedStorage) Watch(ctx context.Context, key string, opts storage.ListOptions) (watch.Interface, error) {
+	i.child.watches.Add(1)
 	w, err := i.inner.Watch(ctx, key, opts)
 	if err != nil {
+		i.child.watches.Add(-1)
 		return nil, i.markReinit("watch", err)
 	}
 	i.markSuccess()
-	return w, nil
+	return &countedWatch{Interface: w, child: i.child}, nil
 }
 func (i *instrumentedStorage) Get(ctx context.Context, key string, opts storage.GetOptions, objPtr runtime.Object) error {
 	if err := i.inner.Get(ctx, key, opts, objPtr); err != nil {
@@ -225,12 +294,49 @@ func (i *instrumentedStorage) CompactRevision() int64 { return i.inner.CompactRe
 // volume. A writer that retries a refused write in a loop would otherwise log at its own rate.
 const refusalLogInterval = 10 * time.Second
 
-// ProjectLookup tells the storage which Project a name refers to now: Lookup
-// reads storage when the view cannot answer, and LiveFromView answers from the
-// view alone.
+// removalReason says why a child storage is removed: the reason label of
+// childRemovals.
+type removalReason string
+
+const (
+	removedProjectGone removalReason = "project_gone"
+	removedIdle        removalReason = "idle"
+)
+
+// DefaultChildIdleTimeout is --project-storage-idle-timeout's default. A
+// client that asks for one Project's resource at an interval a little longer
+// than the idle time pays a rebuild each time: one list from etcd and a cache
+// start. Keep the idle time longer than such a client's interval.
+const DefaultChildIdleTimeout = 15 * time.Minute
+
+// MinChildIdleTimeout is the shortest idle time above 0, and the idle sweep's
+// period. A request marks its storage used and then opens its watch; a sweep
+// between the two sees no watch, and only the idle time keeps the storage, so
+// the idle time must stay far longer than that gap. The sweep runs once in
+// this time: an idle child goes at most this long after its idle time, and a
+// mux takes its lock to sweep at most once in it.
+const MinChildIdleTimeout = time.Minute
+
+// CheckChildIdleTimeout refuses an idle time the project storage cannot keep
+// to: one below 0, or one above 0 and under MinChildIdleTimeout.
+func CheckChildIdleTimeout(d time.Duration) error {
+	if d < 0 {
+		return fmt.Errorf("the project storage idle timeout must not be negative, got %s", d)
+	}
+	if d > 0 && d < MinChildIdleTimeout {
+		return fmt.Errorf("the project storage idle timeout must be 0 or at least %s, got %s", MinChildIdleTimeout, d)
+	}
+	return nil
+}
+
+// ProjectLookup tells the storage about Projects: Lookup says which Project a
+// name refers to now, reading storage when the view cannot answer; Project
+// says whether the view holds a name; AddListener reports Projects that leave
+// the view.
 type ProjectLookup interface {
 	Lookup(ctx context.Context, name string) (projectstate.Project, error)
-	LiveFromView(name string) (projectstate.Project, bool)
+	Project(name string) (projectstate.Project, bool)
+	AddListener(projectstate.Listener) (remove func())
 }
 
 // projectMux implements storage.Interface and routes to a per-project child.
@@ -245,13 +351,29 @@ type projectMux struct {
 	projects     ProjectLookup
 	bootstrapper *NamespaceBootstrapper
 	refusalLog   *rate.Limiter
+
+	// drain is how long a removed child serves the requests that picked it
+	// before its storage stops; removeListener stops the view's reports.
+	drain          time.Duration
+	removeListener func()
+
+	// idleTimeout is how long a child is kept with no request and no open
+	// watch; zero keeps it until its Project goes. clock tells the time of
+	// each use and of each sweep; stopSweep ends the sweep.
+	idleTimeout time.Duration
+	clock       clock.WithTicker
+	stopSweep   chan struct{}
 }
 
 func (m *projectMux) Versioner() storage.Versioner { return m.versioner }
 
+// childForProject returns the project's child, built on the first request.
+// It marks the child used under the mux's lock, so the idle sweep, which
+// holds the lock to remove a child, never retires one a request just picked.
 func (m *projectMux) childForProject(project string) (storage.Interface, error) {
 	m.mu.RLock()
 	if c, ok := m.children[project]; ok {
+		c.touch()
 		m.mu.RUnlock()
 		return c.s, nil
 	}
@@ -260,11 +382,12 @@ func (m *projectMux) childForProject(project string) (storage.Interface, error) 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if c, ok := m.children[project]; ok {
+		c.touch()
 		return c.s, nil
 	}
-	start := time.Now()
+	start := m.clock.Now()
 	defer func() {
-		childLockHold.WithLabelValues(m.args.resourceGroup, m.args.resourceKind).Observe(time.Since(start).Seconds())
+		childLockHold.WithLabelValues(m.args.resourceGroup, m.args.resourceKind).Observe(m.clock.Since(start).Seconds())
 	}()
 
 	cfg2 := m.cfg // copy
@@ -291,7 +414,8 @@ func (m *projectMux) childForProject(project string) (storage.Interface, error) 
 	}
 
 	// Wrap the child once with instrumentation.
-	c := &child{s: s, destroy: destroy, created: time.Now()}
+	c := &child{s: s, destroy: destroy, created: m.clock.Now(), clock: m.clock}
+	c.touch()
 	wrapped := &instrumentedStorage{
 		inner: s,
 		child: c,
@@ -306,7 +430,19 @@ func (m *projectMux) childForProject(project string) (storage.Interface, error) 
 	return c.s, nil
 }
 
+// groupResource names the resource this mux stores.
+func (m *projectMux) groupResource() schema.GroupResource {
+	return schema.GroupResource{Group: m.args.resourceGroup, Resource: m.args.resourceKind}
+}
+
 func (m *projectMux) destroyAll() {
+	forgetMux(m.groupResource(), m)
+	if m.removeListener != nil {
+		m.removeListener()
+	}
+	if m.stopSweep != nil {
+		close(m.stopSweep)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for k, c := range m.children {
@@ -314,6 +450,140 @@ func (m *projectMux) destroyAll() {
 			c.destroy()
 		}
 		delete(m.children, k)
+	}
+}
+
+// buildChildren builds the missing children of the named Projects, at most n
+// of them, as a request into each would. It returns the first build that
+// failed, so the readiness check can say a build failed rather than a cache
+// being slow; the next call tries that Project again.
+func (m *projectMux) buildChildren(names []string, n int) error {
+	var failed error
+	for _, name := range names {
+		if n == 0 {
+			break
+		}
+		if m.hasChild(name) {
+			continue
+		}
+		if _, err := m.childForProject(name); err != nil {
+			if failed == nil {
+				failed = fmt.Errorf("building the storage of project %s: %w", name, err)
+			}
+			continue
+		}
+		n--
+	}
+	return failed
+}
+
+func (m *projectMux) hasChild(name string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.children[name]
+	return ok
+}
+
+// unready returns the named Projects whose child is missing or does not serve:
+// its own ReadinessCheck, the cacher's ready state that a watch is gated on.
+func (m *projectMux) unready(names []string) []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var cold []string
+	for _, name := range names {
+		if c, ok := m.children[name]; !ok || c.s.ReadinessCheck() != nil {
+			cold = append(cold, name)
+		}
+	}
+	return cold
+}
+
+// ProjectGone removes the named Project's child, so the next request into the
+// gone Project builds none, and retires it.
+func (m *projectMux) ProjectGone(name string) {
+	if name == "" {
+		return
+	}
+	m.mu.Lock()
+	c, ok := m.children[name]
+	delete(m.children, name)
+	m.mu.Unlock()
+	if ok {
+		m.retire(c, removedProjectGone)
+	}
+}
+
+// ViewResynced removes and retires the child of every name the view does not
+// hold: a Project created and deleted inside one watch gap, or removed after a
+// lookup found it and before its child was built.
+func (m *projectMux) ViewResynced() {
+	m.mu.Lock()
+	var gone []*child
+	for name, c := range m.children {
+		if _, ok := m.projects.Project(name); !ok && name != "" {
+			gone = append(gone, c)
+			delete(m.children, name)
+		}
+	}
+	m.mu.Unlock()
+	for _, c := range gone {
+		m.retire(c, removedProjectGone)
+	}
+}
+
+// startIdleSweep retires idle children once every MinChildIdleTimeout, by the
+// mux's clock, until destroyAll, when m.idleTimeout is set.
+func (m *projectMux) startIdleSweep() {
+	if m.idleTimeout <= 0 {
+		return
+	}
+	m.stopSweep = make(chan struct{})
+	tick := m.clock.NewTicker(MinChildIdleTimeout)
+	go func() {
+		defer tick.Stop()
+		for {
+			select {
+			case <-m.stopSweep:
+				return
+			case <-tick.C():
+				m.retireIdle()
+			}
+		}
+	}()
+}
+
+// retireIdle removes and retires every Project's child that no request and no
+// watch used for the idle time, as ProjectGone retires a gone Project's; the
+// next request into the Project builds it again. The root plane's child
+// stays, and so does a child whose cache has not served yet: its first list
+// is still running, and a request is waiting for it. A resource that has a
+// readiness check, on or off, keeps every child.
+func (m *projectMux) retireIdle() {
+	if isHeldWarm(m.groupResource()) {
+		return
+	}
+	now := m.clock.Now()
+	m.mu.Lock()
+	var retired []*child
+	for name, c := range m.children {
+		if name != "" && c.unusedFor(now, m.idleTimeout) && c.s.ReadinessCheck() == nil {
+			retired = append(retired, c)
+			delete(m.children, name)
+		}
+	}
+	m.mu.Unlock()
+	for _, c := range retired {
+		m.retire(c, removedIdle)
+	}
+}
+
+// retire destroys a removed child after drain. A request that picked the child
+// before its removal ends within the server's request timeout, and a watch on
+// it ends when its cacher stops.
+func (m *projectMux) retire(c *child, reason removalReason) {
+	childRemovals.WithLabelValues(m.args.resourceGroup, m.args.resourceKind, string(reason)).Inc()
+	if c.destroy != nil {
+		time.AfterFunc(m.drain, c.destroy)
 	}
 }
 
@@ -328,10 +598,12 @@ func (m *projectMux) pick(ctx context.Context) (storage.Interface, error) {
 	return m.childForProject(project)
 }
 
-// admit looks up the Project a write into its plane names. A write into a
-// Project that storage does not hold, or that cannot be read, is refused. A
-// live Project is bootstrapped where this kind bootstraps; a deleting one is
-// not. A read refuses nothing, so it asks the view alone.
+// admit looks up the Project a request into its plane names, whatever its
+// verb. A request into a Project that storage does not hold, or that cannot be
+// read, is refused and builds no child: a child keeps a watch cache until its
+// Project leaves the view, so a read into a missing Project would keep one
+// forever. A live Project is bootstrapped where this kind bootstraps; a
+// deleting one is not, and its children serve the purge until it is gone.
 //
 // Upstream's NamespaceLifecycle refuses only a create into a missing
 // namespace and lets an update through (k8s.io/apiserver v0.37.1,
@@ -345,14 +617,9 @@ func (m *projectMux) pick(ctx context.Context) (storage.Interface, error) {
 // outlive its Project, so an update to one of them in a gone Project is
 // refused, and counted with reason NotFound.
 func (m *projectMux) admit(ctx context.Context, project string) error {
-	verb, writes := projectstate.WriteVerb(ctx)
-	if !writes {
-		m.bootstrapFromView(ctx, project)
-		return nil
-	}
 	p, err := m.projects.Lookup(ctx, project)
 	if err != nil {
-		return m.refuse(ctx, project, verb, err)
+		return m.refuse(ctx, project, err)
 	}
 	if !p.Deleting {
 		m.bootstrapper.Ensure(ctx, project, p.UID)
@@ -360,33 +627,32 @@ func (m *projectMux) admit(ctx context.Context, project string) error {
 	return nil
 }
 
-// bootstrapFromView bootstraps a read's Project only when the view shows it
-// live and its name has no recorded DELETE. A storage read would decide only
-// the bootstrap, and the first write into a Project the view has not seen
-// bootstraps it after its own lookup.
-func (m *projectMux) bootstrapFromView(ctx context.Context, project string) {
-	if m.bootstrapper == nil {
-		return
-	}
-	if p, ok := m.projects.LiveFromView(project); ok {
-		m.bootstrapper.Ensure(ctx, project, p.UID)
-	}
-}
-
-// refuse returns err for a write into project's plane, counted, and logged at
-// most once per refusalLogInterval for this kind.
-func (m *projectMux) refuse(ctx context.Context, project, verb string, err error) error {
+// refuse returns err for a request into project's plane, counted as a write or
+// a read, and logged at most once per refusalLogInterval for this kind.
+func (m *projectMux) refuse(ctx context.Context, project string, err error) error {
 	reason := "InternalError"
 	if apierrors.IsNotFound(err) {
 		reason = "NotFound"
 	}
-	unknownProjectWritesRefused.WithLabelValues(m.args.resourceGroup, m.args.resourceKind, reason).Inc()
+	refused := unknownProjectReadsRefused
+	if _, writes := projectstate.WriteVerb(ctx); writes {
+		refused = unknownProjectWritesRefused
+	}
+	refused.WithLabelValues(m.args.resourceGroup, m.args.resourceKind, reason).Inc()
 	if m.refusalLog.Allow() {
-		klog.InfoS("Refused a write into a project control plane whose Project cannot be found",
+		klog.InfoS("Refused a request into a project control plane whose Project cannot be found",
 			"project", project, "group", m.args.resourceGroup, "resource", m.args.resourceKind,
-			"verb", verb, "user", requestUser(ctx), "reason", reason)
+			"verb", requestVerb(ctx), "user", requestUser(ctx), "reason", reason)
 	}
 	return err
+}
+
+// requestVerb names the request's verb, or "" when the context carries none.
+func requestVerb(ctx context.Context) string {
+	if info, ok := genericapirequest.RequestInfoFrom(ctx); ok {
+		return info.Verb
+	}
+	return ""
 }
 
 // requestUser names the request's user, or "" when the context carries none.

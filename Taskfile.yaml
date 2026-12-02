@@ -4,7 +4,7 @@ vars:
   TOOL_DIR: "{{.USER_WORKING_DIR}}/bin"
   CERTS_DIR: "{{.USER_WORKING_DIR}}/certs"
   # renovate: datasource=go depName=sigs.k8s.io/controller-tools
-  CONTROLLER_TOOLS_VERSION: v0.22.0
+  CONTROLLER_TOOLS_VERSION: v0.23.0
   # renovate: datasource=go depName=fybrik.io/crdoc
   CRDOC_VERSION: v0.6.4
   # renovate: datasource=go depName=github.com/kyverno/chainsaw
@@ -14,13 +14,21 @@ vars:
   MILO_IMAGE_TAG: "dev"
   TEST_INFRA_CLUSTER_NAME: "test-infra"
   # The overlay dev:deploy applies. test-infra-discovery-context-filter is the
-  # same environment with the DiscoveryContextFilter feature gate on.
+  # same environment with the DiscoveryContextFilter feature gate on;
+  # test-infra-cockroachdb keeps the API server's resources in CockroachDB.
+  # Deploying another overlay leaves the previous one's resources in place, so
+  # switch overlays on a fresh cluster.
   TEST_INFRA_OVERLAY: "config/overlays/test-infra/"
   # The Chainsaw label selector test:end-to-end runs. The default leaves out the
   # suites that need another environment.
   E2E_SELECTOR: "requires notin (authorization-provider,discovery-context-filter)"
   # Test infra repository configuration - can be overridden with environment variable
   TEST_INFRA_REPO_REF: 'v0.5.0'
+  # The milo-os/activity release deployed with Milo, so CEL and template
+  # functions match production. Keep in sync with
+  # .github/workflows/test-activity-policies.yaml.
+  # renovate: datasource=docker depName=ghcr.io/milo-os/activitytool
+  ACTIVITYTOOL_VERSION: v0.10.2@sha256:d7fe47a6189f6baa44dcfcddc258887a3051b74d0e009ef121ff60973c1c4234
 
 includes:
   # Must set TASK_X_REMOTE_TASKFILES=1 to use this feature.
@@ -44,6 +52,25 @@ tasks:
     silent: true
     cmds:
       - KUBECONFIG=.milo/kubeconfig kubectl {{.CLI_ARGS}}
+
+  cockroachdb:sql:
+    desc: Open a SQL shell on the test-infra cluster's CockroachDB, from the test-infra-cockroachdb overlay
+    interactive: true
+    silent: true
+    cmds:
+      - |
+        pod=$(task test-infra:kubectl -- get pods -n milo-system -l app=cockroachdb -o name | head -1)
+        task test-infra:kubectl -- exec -it -n milo-system "$pod" -c cockroachdb -- cockroach sql --certs-dir=/cockroach/cockroach-certs --database=milo
+
+  cockroachdb:ui:
+    desc: Serve the test-infra cluster's CockroachDB console on https://localhost:PORT (8090 by default), from the test-infra-cockroachdb overlay
+    interactive: true
+    silent: true
+    vars:
+      PORT: '{{.PORT | default "8090"}}'
+    cmds:
+      - echo "CockroachDB console at https://localhost:{{.PORT}}. Sign in as miloadmin with password miloadmin. Its certificate is self-signed. Ctrl-C stops it."
+      - task test-infra:kubectl -- port-forward -n milo-system svc/cockroachdb-public {{.PORT}}:8080
 
   dev:build:
     desc: Build the Milo container image for development
@@ -95,7 +122,7 @@ tasks:
         echo "Successfully loaded image into kind cluster"
 
   dev:deploy:
-    desc: Deploy complete Milo control plane (etcd + API server + controller manager) to test-infra cluster
+    desc: Deploy complete Milo control plane (storage + API server + controller manager) to test-infra cluster
     silent: true
     deps:
       - generate:code
@@ -104,17 +131,16 @@ tasks:
         set -e
         echo "🚀 Deploying complete Milo control plane to test-infra cluster..."
 
-        echo "📋 Deploying Milo control plane with etcd storage backend..."
+        echo "📋 Deploying Milo control plane from {{.TEST_INFRA_OVERLAY}}..."
         task test-infra:kubectl -- apply -k {{.TEST_INFRA_OVERLAY}}
 
-        echo "⏳ Waiting for etcd Helm release to be ready..."
-        task test-infra:kubectl -- wait --for=condition=Ready helmrelease/etcd -n milo-system --timeout=300s
-
-        echo "⏳ Waiting for etcd pod to be ready..."
-        task test-infra:kubectl -- wait --for=condition=Ready pod -l app.kubernetes.io/component=etcd -n milo-system --timeout=180s
-
+        # The API server is ready only once it can use its storage, whichever
+        # one the overlay deploys. It restarts until that storage is up.
         echo "⏳ Waiting for API server to be ready..."
-        task test-infra:kubectl -- wait --for=condition=Ready pod -l app.kubernetes.io/name=milo-apiserver -n milo-system --timeout=180s
+        if ! task test-infra:kubectl -- rollout status deployment/milo-apiserver -n milo-system --timeout=600s; then
+          task test-infra:kubectl -- get helmrelease,pods -n milo-system
+          exit 1
+        fi
 
         echo "✅ Verifying CRDs were bootstrapped..."
         CRD_COUNT=$(task kubectl -- get crd --no-headers 2>/dev/null | grep miloapis | wc -l || echo "0")
@@ -146,6 +172,7 @@ tasks:
         echo "📨 Installing the user-invitation role and email template in Milo API server..."
         task kubectl -- apply -n milo-system -f config/roles/organization-viewer.yaml
         task kubectl -- apply -f config/overlays/test-infra/resources/userinvitation-emailtemplate.yaml
+        task kubectl -- apply -f config/overlays/test-infra/resources/organization-member-joined-emailtemplate.yaml
 
         echo "⏳ Waiting for controller manager to be ready..."
         task test-infra:kubectl -- wait --for=condition=Ready pod -l app.kubernetes.io/name=milo-controller-manager -n milo-system --timeout=120s
@@ -170,7 +197,13 @@ tasks:
         echo "✅ Milo API server and storage deployed successfully!"
         echo ""
         echo "📊 Status:"
-        echo "  etcd: task test-infra:kubectl -- get pods -n milo-system -l app.kubernetes.io/component=etcd"
+        if task test-infra:kubectl -- get helmrelease/cockroachdb -n milo-system >/dev/null 2>&1; then
+          echo "  CockroachDB: task test-infra:kubectl -- get pods -n milo-system -l app=cockroachdb"
+          echo "  CockroachDB SQL shell: task cockroachdb:sql"
+          echo "  CockroachDB console: task cockroachdb:ui"
+        else
+          echo "  etcd: task test-infra:kubectl -- get pods -n milo-system -l app.kubernetes.io/component=etcd"
+        fi
         echo "  API server: task test-infra:kubectl -- get pods -n milo-system -l app.kubernetes.io/name=milo-apiserver"
         echo "  Controller manager: task test-infra:kubectl -- get pods -n milo-system -l app.kubernetes.io/name=milo-controller-manager"
         echo ""
@@ -459,6 +492,21 @@ tasks:
         echo "✅ Test documentation generated in test directories"
     silent: true
 
+  install-e2e-tools:
+    desc: Install the Go tools that the end-to-end workflow runs, Chainsaw and controller-gen, so that CI can cache them
+    deps:
+      - task: install-go-tool
+        vars:
+          NAME: chainsaw
+          PACKAGE: github.com/kyverno/chainsaw
+          VERSION: "{{.CHAINSAW_VERSION}}"
+      - task: install-go-tool
+        vars:
+          NAME: controller-gen
+          PACKAGE: sigs.k8s.io/controller-tools/cmd/controller-gen
+          VERSION: "{{.CONTROLLER_TOOLS_VERSION}}"
+    silent: true
+
   install-go-tool:
     desc: Install a Go tool to {{.TOOL_DIR}}/{{.NAME}} (symlinked from {{.TOOL_DIR}}/{{.NAME}}-{{.VERSION}})
     silent: true
@@ -614,4 +662,19 @@ tasks:
             echo ""
             echo "🎉 All Prometheus rule tests passed."
           fi
+      silent: false
+
+  test-activity-policies:
+      desc: Validate the ActivityPolicies and run their unit tests in the activitytool image
+      cmds:
+        - |
+          set -eu
+          root=$(git rev-parse --show-toplevel)
+          prefix=$(git rev-parse --show-prefix)
+          docker run --rm --network none --user 65532:65532 --read-only \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --volume "$root:/work:ro" --workdir "/work/$prefix" \
+            "ghcr.io/milo-os/activitytool:{{.ACTIVITYTOOL_VERSION}}" \
+            test --fail-on-untested --fail-on-untested-rules \
+              --policies config/services/activity/policies test/activity-policies
       silent: false

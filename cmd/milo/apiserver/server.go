@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	crd "go.miloapis.com/milo/config/crd"
+	"go.miloapis.com/milo/internal/apiserver/admission/plugin/accessowner"
 	"go.miloapis.com/milo/internal/apiserver/admission/plugin/emailverification"
 	"go.miloapis.com/milo/internal/apiserver/admission/plugin/namespace/lifecycle"
 	"go.miloapis.com/milo/internal/apiserver/admission/plugin/projectsuspension"
@@ -17,7 +19,8 @@ import (
 	projectstorage "go.miloapis.com/milo/internal/apiserver/storage/project"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1" // ← add / keep this
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -28,7 +31,9 @@ import (
 	apiservercompat "k8s.io/apiserver/pkg/util/compatibility"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/apiserver/pkg/util/notfoundhandler"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
 	cliflag "k8s.io/component-base/cli/flag"
 	"k8s.io/component-base/cli/globalflag"
@@ -48,6 +53,7 @@ import (
 	"k8s.io/kubernetes/pkg/controlplane/apiserver/options"
 
 	admissionquota "go.miloapis.com/milo/pkg/quota/admission"
+	"go.miloapis.com/milo/pkg/server/access"
 
 	// Import features package to register Milo feature gates via init()
 	_ "go.miloapis.com/milo/pkg/features"
@@ -59,6 +65,11 @@ func init() {
 	utilfeature.DefaultMutableFeatureGate.Set("RemoteRequestHeaderUID=true")
 	// Adds a goroutine to every etcd watch, one per project watch cache, and only helps with conversion webhooks.
 	utilfeature.DefaultMutableFeatureGate.Set("ConcurrentWatchObjectDecode=false")
+	// Proxies only with --peer-ca-file, which Milo doesn't set, yet still keeps
+	// peer leases in storage built straight from the etcd options, which
+	// CockroachDB mode can't serve. Upstream locks the gate on some releases
+	// after GA; by then Milo needs a way to supply its own lease storage.
+	utilfeature.DefaultMutableFeatureGate.Set("UnknownVersionInteroperabilityProxy=false")
 }
 
 var (
@@ -92,6 +103,9 @@ var (
 	sharedETCDClientPoolSize             int
 	projectNamespaceBootstrapTimeout     time.Duration
 	watchCacheConsistencyCheckPeriod     time.Duration
+	projectStorageIdleTimeout            time.Duration
+	claimCacheReadiness                  bool
+	claimCacheReadinessBatch             int
 )
 
 // defaultWatchCacheConsistencyCheckPeriod is longer than upstream's 5 minutes because Milo keeps one watch cache per
@@ -101,7 +115,13 @@ const defaultWatchCacheConsistencyCheckPeriod = time.Hour
 
 // NewCommand creates a *cobra.Command object with default parameters
 func NewCommand() *cobra.Command {
-	s := NewOptions()
+	return newCommand(NewOptions())
+}
+
+// newCommand builds the apiserver command around s, so tests can parse args
+// through the real flag wiring and inspect the options it fills in.
+func newCommand(s *options.Options) *cobra.Command {
+	storage := newStorageOptions()
 	var namedFlagSets cliflag.NamedFlagSets
 
 	cmd := &cobra.Command{
@@ -123,20 +143,27 @@ func NewCommand() *cobra.Command {
 			}
 			cliflag.PrintFlags(fs)
 			s.SystemNamespaces = []string{metav1.NamespaceSystem, metav1.NamespaceDefault, SystemNamespace}
+			if err := storage.validate(); err != nil {
+				return err
+			}
+			if storage.engine == storageEngineCockroachDB {
+				// Nothing reads etcd when CockroachDB holds every resource.
+				s.Etcd.SkipHealthEndpoints = true
+			}
 
 			completedOptions, err := s.Complete(cmd.Context(), []string{}, []net.IP{})
 			if err != nil {
 				return err
 			}
 
-			if errs := completedOptions.Validate(); len(errs) != 0 {
+			if errs := storage.withoutEtcdServersError(completedOptions.Validate()); len(errs) != 0 {
 				return utilerrors.NewAggregate(errs)
 			}
 
 			utilfeature.DefaultMutableFeatureGate.AddMetrics()
 
 			ctx := genericapiserver.SetupSignalContext()
-			return Run(ctx, completedOptions)
+			return run(ctx, completedOptions, storage)
 		},
 		Args: func(cmd *cobra.Command, args []string) error {
 			for _, arg := range args {
@@ -158,6 +185,7 @@ func NewCommand() *cobra.Command {
 	s.Features.AddFlags(namedFlagSets.FlagSet("features"))
 	s.Authentication.AddFlags(namedFlagSets.FlagSet("authentication"))
 	s.Authorization.AddFlags(namedFlagSets.FlagSet("authorization"))
+	addAdmissionFlags(namedFlagSets.FlagSet("admission"), s)
 	s.Metrics.AddFlags(namedFlagSets.FlagSet("metrics"))
 	logsapi.AddFlags(s.Logs, namedFlagSets.FlagSet("logs"))
 	s.Traces.AddFlags(namedFlagSets.FlagSet("traces"))
@@ -177,6 +205,8 @@ func NewCommand() *cobra.Command {
 		"Private key for the client certificate used to prove the identity of the aggregator or kube-apiserver "+
 			"when it must call out during a request. This includes proxying requests to a user "+
 			"api-server and calling out to webhook admission plugins.")
+
+	storage.addFlags(namedFlagSets.FlagSet("storage"))
 
 	verflag.AddFlags(namedFlagSets.FlagSet("global"))
 	globalflag.AddGlobalFlags(namedFlagSets.FlagSet("global"), cmd.Name(), logs.SkipLoggingConfigurationFlags())
@@ -221,12 +251,29 @@ func NewCommand() *cobra.Command {
 	fs.StringSliceVar(&eventsForwardExtras, "events-forward-extras", []string{"iam.miloapis.com/parent-api-group", "iam.miloapis.com/parent-type", "iam.miloapis.com/parent-name"}, "User extras keys to forward to Activity for events")
 	fs.IntVar(&sharedETCDClientPoolSize, "shared-etcd-client-pool-size", 32, "Number of etcd client connections opened per transport and round-robined across all project control plane watch caches. Higher values spread watch progress traffic across more gRPC streams at the cost of more connections. Minimum 1.")
 	fs.DurationVar(&projectNamespaceBootstrapTimeout, "project-namespace-bootstrap-timeout", projectstorage.DefaultNamespaceBootstrapTimeout, "Maximum time to wait for the milo-system namespace to be ensured in a project control plane on first use. Requests for that project wait at most this long; other projects are never blocked.")
+	fs.BoolVar(&claimCacheReadiness, "quota-claim-cache-readiness", true, "Hold a starting server out of traffic until every Project's ResourceClaim storage serves, within --storage-initialization-timeout. Quota admission waits for a claim on a watch through this server, so a cold claim cache refuses it. Off: the server goes ready with those caches cold.")
+	fs.IntVar(&claimCacheReadinessBatch, "quota-claim-cache-readiness-batch", 50, "Project ResourceClaim storages built per readiness check at the server's start; the check runs every 100 ms. Minimum 1.")
+	fs.DurationVar(&projectStorageIdleTimeout, "project-storage-idle-timeout", projectstorage.DefaultChildIdleTimeout, "How long a project control plane's storage of one resource, a watch cache with its own etcd watch, is kept with no request and no open watch. The next request builds it again; until its cache serves, a watch on it gets 'storage is (re)initializing' with a retry. Storages that a readiness check waits for at start are kept. 0 keeps every storage until its Project is gone; otherwise at least 1m.")
 	fs.DurationVar(&watchCacheConsistencyCheckPeriod, "watch-cache-consistency-check-period", defaultWatchCacheConsistencyCheckPeriod, "How often each watch cache compares itself with etcd when the DetectCacheInconsistency feature gate is on, with up to half again as jitter. Each check lists the cache's resource from etcd. Must be positive.")
 
 	cols, _, _ := term.TerminalSize(cmd.OutOrStdout())
 	cliflag.SetUsageAndHelpFunc(cmd, namedFlagSets, cols)
 
 	return cmd
+}
+
+// addAdmissionFlags registers --admission-control-config-file. The
+// configuration file reaches every plugin in the chain, so the webhook plugins
+// can read a kubeconfig with client credentials for each webhook.
+//
+// Only the file flag is registered. s.Admission.GenericAdmission.AddFlags
+// would also add --enable-admission-plugins and --disable-admission-plugins,
+// and one extra arg could then turn off quota, project suspension or webhook
+// enforcement without failing startup. The plugin set stays fixed by
+// NewOptions.
+func addAdmissionFlags(fs *pflag.FlagSet, s *options.Options) {
+	fs.StringVar(&s.Admission.GenericAdmission.ConfigFile, "admission-control-config-file",
+		s.Admission.GenericAdmission.ConfigFile, "File with admission control configuration.")
 }
 
 func NewOptions() *options.Options {
@@ -241,6 +288,7 @@ func NewOptions() *options.Options {
 	// No AddReadyzChecks counterpart: this plugin holds no cache and makes no
 	// API calls, so it has nothing to be ready for.
 	emailverification.Register(s.Admission.GenericAdmission.Plugins)
+	accessowner.Register(s.Admission.GenericAdmission.Plugins)
 
 	s.Admission.GenericAdmission.RecommendedPluginOrder = GetMiloOrderedPlugins()
 
@@ -275,8 +323,16 @@ func applyStorageFlags() error {
 	return nil
 }
 
-// Run runs the specified APIServer
-func Run(ctx context.Context, opts options.CompletedOptions) error {
+// checkProjectStorageIdleTimeout refuses, at the server's start, an idle time the project storage cannot take.
+func checkProjectStorageIdleTimeout(d time.Duration) error {
+	if err := projectstorage.CheckChildIdleTimeout(d); err != nil {
+		return fmt.Errorf("--project-storage-idle-timeout: %w", err)
+	}
+	return nil
+}
+
+// run runs the API server, keeping its resources where storageConfig says.
+func run(ctx context.Context, opts options.CompletedOptions, storageConfig storageOptions) error {
 	klog.Infof("Version: %+v", version.Get())
 
 	klog.InfoS("Golang settings", "GOGC", os.Getenv("GOGC"), "GOMAXPROCS", os.Getenv("GOMAXPROCS"), "GOTRACEBACK", os.Getenv("GOTRACEBACK"))
@@ -284,10 +340,32 @@ func Run(ctx context.Context, opts options.CompletedOptions) error {
 	if err := applyStorageFlags(); err != nil {
 		return err
 	}
+	if err := checkProjectStorageIdleTimeout(projectStorageIdleTimeout); err != nil {
+		return err
+	}
+	klog.InfoS("Project storage idle timeout configured", "timeout", projectStorageIdleTimeout)
+
+	storage, closeStorage, storageCheck, err := storageConfig.open(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeStorage()
 
 	config, err := NewConfig(opts)
 	if err != nil {
 		return err
+	}
+	if storage != nil {
+		config.Storage = storage
+		// APIServices are the aggregator's own kind and every project shares
+		// them, so no project child is ever built and the drain and idle time go unused.
+		config.Aggregator.GenericConfig.RESTOptionsGetter = projectstorage.WithProjectAwareDecorator(
+			config.Aggregator.GenericConfig.RESTOptionsGetter, config.ProjectStates,
+			2*config.Aggregator.GenericConfig.RequestTimeout, 0, projectstorage.WithStorage(storage))
+		// The aggregator heads the server chain and answers /readyz. Its config
+		// is a copy taken in NewConfig, so a check added to the control plane's
+		// config now would never be served.
+		config.Aggregator.GenericConfig.AddReadyzChecks(storageCheck)
 	}
 
 	config.ExtraConfig.SessionsProvider.URL = sessionsProviderURL
@@ -348,17 +426,41 @@ func Run(ctx context.Context, opts options.CompletedOptions) error {
 	return prepared.Run(ctx)
 }
 
+// childDrain is how long a removed child storage, its Project gone or the storage idle, serves the requests that
+// picked it before its storage stops: twice the request timeout, apiextensions' bound for the requests on a CRD storage it tears down
+// (k8s.io/apiextensions-apiserver v0.37.1, pkg/apiserver/customresource_handler.go lines 565-583).
+func childDrain(config CompletedConfig) time.Duration {
+	return 2 * config.ControlPlane.Generic.RequestTimeout
+}
+
+// childIdleTimeout frees idle etcd caches. Other storages have no cache, so their children stay.
+func childIdleTimeout(config CompletedConfig) time.Duration {
+	if config.Storage != nil {
+		return 0
+	}
+	return projectStorageIdleTimeout
+}
+
+// makeExtensionsProjectAware wraps both of apiextensions' RESTOptions getters with project-aware storage.
+func makeExtensionsProjectAware(config CompletedConfig, bootstrapper *projectstorage.NamespaceBootstrapper, opts ...projectstorage.Option) {
+	ext := config.APIExtensions
+	ext.GenericConfig.RESTOptionsGetter = projectstorage.WithProjectAwareDecoratorAndBootstrapper(
+		ext.GenericConfig.RESTOptionsGetter, config.ProjectStates, bootstrapper, childDrain(config), childIdleTimeout(config), opts...)
+	ext.ExtraConfig.CRDRESTOptionsGetter = projectstorage.WithProjectAwareDecoratorAndBootstrapper(
+		ext.ExtraConfig.CRDRESTOptionsGetter, config.ProjectStates, bootstrapper, childDrain(config), childIdleTimeout(config), opts...)
+}
+
 // CreateServerChain creates the apiservers connected via delegation
 func CreateServerChain(config CompletedConfig) (*aggregatorapiserver.APIAggregator, error) {
 	notFoundHandler := notfoundhandler.New(config.ControlPlane.Generic.Serializer, genericapifilters.NoMuxAndDiscoveryIncompleteKey)
 
 	bootstrapper := projectstorage.NewNamespaceBootstrapper(config.ControlPlane.Generic.LoopbackClientConfig, projectNamespaceBootstrapTimeout)
 
-	config.APIExtensions.GenericConfig.RESTOptionsGetter =
-		projectstorage.WithProjectAwareDecoratorAndBootstrapper(config.APIExtensions.GenericConfig.RESTOptionsGetter, config.ProjectStates, bootstrapper)
-
-	config.APIExtensions.ExtraConfig.CRDRESTOptionsGetter =
-		projectstorage.WithProjectAwareDecoratorAndBootstrapper(config.APIExtensions.ExtraConfig.CRDRESTOptionsGetter, config.ProjectStates, bootstrapper)
+	var storageOpts []projectstorage.Option
+	if config.Storage != nil {
+		storageOpts = append(storageOpts, projectstorage.WithStorage(config.Storage))
+	}
+	makeExtensionsProjectAware(config, bootstrapper, storageOpts...)
 
 	apiExtensionsServer, err := config.APIExtensions.New(genericapiserver.NewEmptyDelegateWithCustomHandler(notFoundHandler))
 	if err != nil {
@@ -371,6 +473,20 @@ func CreateServerChain(config CompletedConfig) (*aggregatorapiserver.APIAggregat
 	// reuse it rather than spinning up a parallel informer.
 	reg := config.DiscoveryRegistry
 	informers := apiExtensionsServer.Informers
+	// Access rules read the same CRD cache the CRD handler serves custom
+	// resources from, and check it keeps up with storage.
+	accessRules := config.AccessRules
+	if err := accessRules.Attach(informers); err != nil {
+		return nil, fmt.Errorf("failed to attach access rules: %w", err)
+	}
+	crdMetadata, err := metadata.NewForConfig(rest.CopyConfig(config.ControlPlane.Generic.LoopbackClientConfig))
+	if err != nil {
+		return nil, fmt.Errorf("failed to create access rule staleness client: %w", err)
+	}
+	apiExtensionsServer.GenericAPIServer.AddPostStartHookOrDie("milo-access-rules", func(hookCtx genericapiserver.PostStartHookContext) error {
+		go accessRules.Run(hookCtx, crdVersions(crdMetadata), accessRulesCheckInterval, accessRulesCheckGrace)
+		return nil
+	})
 	apiExtensionsServer.GenericAPIServer.AddPostStartHookOrDie("milo-discovery-context-registry", func(hookCtx genericapiserver.PostStartHookContext) error {
 		go func() {
 			if err := reg.Run(hookCtx, informers); err != nil {
@@ -384,6 +500,7 @@ func CreateServerChain(config CompletedConfig) (*aggregatorapiserver.APIAggregat
 	if err != nil {
 		return nil, fmt.Errorf("failed to create datum controlplane apiserver: %w", err)
 	}
+	registerClaimCacheReadiness(nativeAPIs.GenericAPIServer.StorageReadinessHook, config)
 
 	nativeAPIs.GenericAPIServer.AddPostStartHookOrDie("milo-discovery-policy-registry", func(hookCtx genericapiserver.PostStartHookContext) error {
 		go func() {
@@ -405,7 +522,7 @@ func CreateServerChain(config CompletedConfig) (*aggregatorapiserver.APIAggregat
 
 	wrapped := make([]controlplaneapiserver.RESTStorageProvider, 0, len(storageProviders))
 	for _, p := range storageProviders {
-		wrapped = append(wrapped, projectstorage.WrapProvider(p, config.ProjectStates))
+		wrapped = append(wrapped, projectstorage.WrapProvider(p, config.ProjectStates, childDrain(config), childIdleTimeout(config), storageOpts...))
 	}
 
 	if err := nativeAPIs.InstallAPIs(wrapped...); err != nil {
@@ -452,4 +569,63 @@ func bootstrapCRDsHook(hookCtx genericapiserver.PostStartHookContext, loopbackCo
 
 	logger.Info("CRD bootstrap completed successfully")
 	return nil
+}
+
+// claimsGVR is the resource quota admission waits on, through loopback.
+var claimsGVR = schema.GroupVersionResource{Group: "quota.miloapis.com", Version: "v1alpha1", Resource: "resourceclaims"}
+
+// registerClaimCacheReadiness holds the starting server out of traffic, through
+// the server's storage readiness hook, until every Project's claim storage
+// serves: a claim wait watches its claim through this server, so a cold claim
+// cache refuses it.
+func registerClaimCacheReadiness(hook projectstorage.ReadinessRegistrar, config CompletedConfig) {
+	check := projectstorage.NewChildrenReadiness(claimsGVR.GroupResource(), config.ProjectStates,
+		rootList(config.ControlPlane.Generic.LoopbackClientConfig, claimsGVR), max(1, claimCacheReadinessBatch))
+	projectstorage.RegisterChildrenReadiness(hook, claimCacheReadiness,
+		metav1.GroupVersionResource{Group: claimsGVR.Group, Version: claimsGVR.Version, Resource: claimsGVR.Resource}, check)
+}
+
+// rootListTimeout bounds the root list: the readiness check runs under the
+// storage readiness hook's lock, and a list that hung there would hold every
+// registered check. The check asks again at most once a second.
+const rootListTimeout = 5 * time.Second
+
+// rootList lists gvr on the root through loopback: the request that makes
+// apiextensions build a definition's storage. It answers 404 until the
+// definition is served.
+func rootList(cfg *rest.Config, gvr schema.GroupVersionResource) func() error {
+	return func() error {
+		client, err := dynamic.NewForConfig(cfg)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), rootListTimeout)
+		defer cancel()
+		_, err = client.Resource(gvr).List(ctx, metav1.ListOptions{Limit: 1})
+		return err
+	}
+}
+
+// How often the access rules compare the CRD cache with storage, and how long
+// a difference may last before the rules count as stale. A CRD change
+// normally reaches the cache within a second.
+const (
+	accessRulesCheckInterval = 30 * time.Second
+	accessRulesCheckGrace    = 10 * time.Second
+)
+
+// crdVersions lists the resource version of every CRD in storage.
+func crdVersions(client metadata.Interface) access.ListCRDVersions {
+	return func(ctx context.Context) (map[string]string, error) {
+		list, err := client.Resource(apiextensionsv1.SchemeGroupVersion.WithResource("customresourcedefinitions")).
+			List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return nil, err
+		}
+		versions := make(map[string]string, len(list.Items))
+		for _, item := range list.Items {
+			versions[item.Name] = item.ResourceVersion
+		}
+		return versions, nil
+	}
 }

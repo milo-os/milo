@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
@@ -118,7 +120,7 @@ func TestPolicyBindingMutator_Default(t *testing.T) {
 			mutator := &PolicyBindingMutator{client: cl}
 
 			pb := policyBinding(tc.subjects...)
-			err := mutator.Default(context.Background(), pb)
+			err := mutator.Default(platformContextRequest(), pb)
 
 			if tc.expectError {
 				require.Error(t, err)
@@ -132,6 +134,176 @@ func TestPolicyBindingMutator_Default(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPolicyBindingMutator_DefaultGroupSubjectScope(t *testing.T) {
+	ownGroup := &iamv1alpha1.Group{
+		ObjectMeta: metav1.ObjectMeta{Name: "loaders", Namespace: "organization-acme", UID: types.UID("own-group-uid")},
+	}
+	foreignGroup := &iamv1alpha1.Group{
+		ObjectMeta: metav1.ObjectMeta{Name: "admins", Namespace: "organization-globex", UID: types.UID("foreign-group-uid")},
+	}
+	platformGroup := &iamv1alpha1.Group{
+		ObjectMeta: metav1.ObjectMeta{Name: "staff-users", Namespace: "milo-system", UID: types.UID("platform-group-uid")},
+	}
+
+	newMutator := func(t *testing.T, refuseForeignGets bool) *PolicyBindingMutator {
+		builder := fake.NewClientBuilder().WithScheme(runtimeScheme).WithObjects(ownGroup, foreignGroup, platformGroup)
+		if refuseForeignGets {
+			builder = builder.WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*iamv1alpha1.Group); ok && key.Namespace != "organization-acme" {
+						t.Errorf("unexpected Group lookup in namespace %q", key.Namespace)
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+		}
+		return &PolicyBindingMutator{client: builder.Build()}
+	}
+
+	defaultErr := func(t *testing.T, ctx context.Context, subject iamv1alpha1.Subject) (string, *iamv1alpha1.PolicyBinding) {
+		pb := policyBinding(subject)
+		err := newMutator(t, true).Default(ctx, pb)
+		require.Error(t, err)
+		return err.Error(), pb
+	}
+
+	t.Run("org context does not resolve a group in another organization", func(t *testing.T) {
+		msg, pb := defaultErr(t, orgContextRequest("acme"), iamv1alpha1.Subject{Kind: "Group", Name: "admins", Namespace: "organization-globex"})
+		assert.Empty(t, pb.Spec.Subjects[0].UID)
+		assert.NotContains(t, msg, "foreign-group-uid")
+		assert.Contains(t, msg, `Group "admins" does not exist in the organization's namespace "organization-acme"`)
+	})
+
+	t.Run("org context does not resolve a platform group", func(t *testing.T) {
+		msg, pb := defaultErr(t, orgContextRequest("acme"), iamv1alpha1.Subject{Kind: "Group", Name: "staff-users", Namespace: "milo-system"})
+		assert.Empty(t, pb.Spec.Subjects[0].UID)
+		assert.NotContains(t, msg, "platform-group-uid")
+	})
+
+	t.Run("org context reports a foreign group and a missing group identically", func(t *testing.T) {
+		existing, _ := defaultErr(t, orgContextRequest("acme"), iamv1alpha1.Subject{Kind: "Group", Name: "admins", Namespace: "organization-globex"})
+		missingForeign, _ := defaultErr(t, orgContextRequest("acme"), iamv1alpha1.Subject{Kind: "Group", Name: "admins", Namespace: "organization-initech"})
+		missingOwn, _ := defaultErr(t, orgContextRequest("acme"), iamv1alpha1.Subject{Kind: "Group", Name: "admins", Namespace: "organization-acme"})
+		assert.Equal(t, missingForeign, existing)
+		assert.Equal(t, missingOwn, existing)
+	})
+
+	t.Run("org context resolves a group in its own namespace", func(t *testing.T) {
+		pb := policyBinding(iamv1alpha1.Subject{Kind: "Group", Name: "loaders", Namespace: "organization-acme"})
+		require.NoError(t, newMutator(t, true).Default(orgContextRequest("acme"), pb))
+		assert.Equal(t, "own-group-uid", pb.Spec.Subjects[0].UID)
+	})
+
+	t.Run("project context resolves nothing", func(t *testing.T) {
+		msg, pb := defaultErr(t, projectContextRequest("project-a"), iamv1alpha1.Subject{Kind: "Group", Name: "admins", Namespace: "organization-globex"})
+		assert.Empty(t, pb.Spec.Subjects[0].UID)
+		assert.Contains(t, msg, "project-context PolicyBindings are not yet supported")
+	})
+
+	t.Run("user parent context resolves nothing", func(t *testing.T) {
+		msg, pb := defaultErr(t, userContextRequest("alice"), iamv1alpha1.Subject{Kind: "Group", Name: "admins", Namespace: "organization-globex"})
+		assert.Empty(t, pb.Spec.Subjects[0].UID)
+		assert.Contains(t, msg, `PolicyBindings are not supported in a "User" parent context`)
+	})
+
+	t.Run("platform context resolves a platform group", func(t *testing.T) {
+		pb := policyBinding(iamv1alpha1.Subject{Kind: "Group", Name: "staff-users", Namespace: "milo-system"})
+		require.NoError(t, newMutator(t, false).Default(platformContextRequest(), pb))
+		assert.Equal(t, "platform-group-uid", pb.Spec.Subjects[0].UID)
+	})
+
+	t.Run("superuser in org context resolves a group in another namespace", func(t *testing.T) {
+		pb := policyBinding(iamv1alpha1.Subject{Kind: "Group", Name: "admins", Namespace: "organization-globex"})
+		require.NoError(t, newMutator(t, false).Default(orgContextSuperuserRequest("acme"), pb))
+		assert.Equal(t, "foreign-group-uid", pb.Spec.Subjects[0].UID)
+	})
+}
+
+func testMembership(org, user string) *resourcemanagerv1alpha1.OrganizationMembership {
+	return &resourcemanagerv1alpha1.OrganizationMembership{
+		ObjectMeta: metav1.ObjectMeta{Name: "member-" + user, Namespace: resourcemanagerv1alpha1.OrganizationNamespace(org)},
+		Spec: resourcemanagerv1alpha1.OrganizationMembershipSpec{
+			OrganizationRef: resourcemanagerv1alpha1.OrganizationReference{Name: org},
+			UserRef:         resourcemanagerv1alpha1.MemberReference{Name: user},
+		},
+	}
+}
+
+func TestPolicyBindingMutator_DefaultOrgUserAndServiceAccountScope(t *testing.T) {
+	member := &iamv1alpha1.User{ObjectMeta: metav1.ObjectMeta{Name: "alice", UID: types.UID("member-uid")}}
+	outsider := &iamv1alpha1.User{ObjectMeta: metav1.ObjectMeta{Name: "bob", UID: types.UID("outsider-uid")}}
+	foreignMember := &iamv1alpha1.User{ObjectMeta: metav1.ObjectMeta{Name: "carol", UID: types.UID("foreign-member-uid")}}
+	robot := &iamv1alpha1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "robot", UID: types.UID("robot-uid")}}
+
+	newMutator := func() *PolicyBindingMutator {
+		cl := fake.NewClientBuilder().WithScheme(runtimeScheme).
+			WithObjects(member, outsider, foreignMember, robot, testMembership("acme", "alice"), testMembership("globex", "carol")).
+			Build()
+		return &PolicyBindingMutator{client: cl}
+	}
+
+	defaultErr := func(t *testing.T, subject iamv1alpha1.Subject) string {
+		t.Helper()
+		pb := policyBinding(subject)
+		err := newMutator().Default(orgContextRequest("acme"), pb)
+		require.Error(t, err)
+		assert.Empty(t, pb.Spec.Subjects[0].UID)
+		return err.Error()
+	}
+
+	t.Run("org context resolves a member user", func(t *testing.T) {
+		pb := policyBinding(iamv1alpha1.Subject{Kind: "User", Name: "alice"})
+		require.NoError(t, newMutator().Default(orgContextRequest("acme"), pb))
+		assert.Equal(t, "member-uid", pb.Spec.Subjects[0].UID)
+	})
+
+	t.Run("org context reports a missing user, a non-member and another org's member identically", func(t *testing.T) {
+		missing := defaultErr(t, iamv1alpha1.Subject{Kind: "User", Name: "ghost"})
+		nonMember := defaultErr(t, iamv1alpha1.Subject{Kind: "User", Name: "bob"})
+		otherOrg := defaultErr(t, iamv1alpha1.Subject{Kind: "User", Name: "carol"})
+		assert.Contains(t, missing, `User "ghost" is not a member of the organization`)
+		assert.Equal(t, missing, strings.ReplaceAll(nonMember, `"bob"`, `"ghost"`))
+		assert.Equal(t, missing, strings.ReplaceAll(otherOrg, `"carol"`, `"ghost"`))
+		assert.NotContains(t, nonMember, "outsider-uid")
+		assert.NotContains(t, otherOrg, "foreign-member-uid")
+	})
+
+	t.Run("org context does not resolve a service account by name", func(t *testing.T) {
+		existing := defaultErr(t, iamv1alpha1.Subject{Kind: "ServiceAccount", Name: "robot"})
+		missing := defaultErr(t, iamv1alpha1.Subject{Kind: "ServiceAccount", Name: "ghost"})
+		assert.Contains(t, existing, "a ServiceAccount subject in organization scope must set uid")
+		assert.Equal(t, existing, missing)
+		assert.NotContains(t, existing, "robot-uid")
+	})
+
+	t.Run("platform context resolves any user and service account", func(t *testing.T) {
+		pb := policyBinding(iamv1alpha1.Subject{Kind: "User", Name: "bob"}, iamv1alpha1.Subject{Kind: "ServiceAccount", Name: "robot"})
+		require.NoError(t, newMutator().Default(platformContextRequest(), pb))
+		assert.Equal(t, "outsider-uid", pb.Spec.Subjects[0].UID)
+		assert.Equal(t, "robot-uid", pb.Spec.Subjects[1].UID)
+	})
+}
+
+func userContextRequest(userID string) context.Context {
+	return admission.NewContextWithRequest(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			UserInfo: authenticationv1.UserInfo{
+				Extra: map[string]authenticationv1.ExtraValue{
+					iamv1alpha1.ParentNameExtraKey:     {userID},
+					iamv1alpha1.ParentKindExtraKey:     {"User"},
+					iamv1alpha1.ParentAPIGroupExtraKey: {iamv1alpha1.SchemeGroupVersion.Group},
+				},
+			},
+		},
+	})
+}
+
+func platformContextRequest() context.Context {
+	return admission.NewContextWithRequest(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{},
+	})
 }
 
 func testProject(name, org string) *resourcemanagerv1alpha1.Project {
@@ -248,6 +420,14 @@ func TestPolicyBindingValidator_ValidateCreate(t *testing.T) {
 	user := &iamv1alpha1.Subject{Kind: "User", Name: "alice", UID: "user-uid-1"}
 	group := &iamv1alpha1.Subject{Kind: "Group", Name: "loaders", Namespace: resourcemanagerv1alpha1.OrganizationNamespace(orgA), UID: "group-uid-1"}
 	systemGroup := &iamv1alpha1.Subject{Kind: "Group", Name: "system:authenticated-users"}
+	userObj := &iamv1alpha1.User{ObjectMeta: metav1.ObjectMeta{Name: "alice", UID: "user-uid-1"}}
+	groupObj := &iamv1alpha1.Group{ObjectMeta: metav1.ObjectMeta{Name: "loaders", Namespace: resourcemanagerv1alpha1.OrganizationNamespace(orgA), UID: "group-uid-1"}}
+	foreignGroupObj := &iamv1alpha1.Group{ObjectMeta: metav1.ObjectMeta{Name: "admins", Namespace: resourcemanagerv1alpha1.OrganizationNamespace(orgB), UID: "foreign-group-uid"}}
+	withSubjects := func(subjects ...iamv1alpha1.Subject) *iamv1alpha1.PolicyBinding {
+		b := projectBinding("project-a")
+		b.Spec.Subjects = subjects
+		return b
+	}
 
 	tests := map[string]struct {
 		preObjects  []client.Object
@@ -269,7 +449,7 @@ func TestPolicyBindingValidator_ValidateCreate(t *testing.T) {
 			expectError: false,
 		},
 		"org context allows a user subject": {
-			preObjects: []client.Object{projectA},
+			preObjects: []client.Object{projectA, userObj, testMembership(orgA, "alice")},
 			ctx:        orgContextRequest(orgA),
 			binding: &iamv1alpha1.PolicyBinding{
 				ObjectMeta: metav1.ObjectMeta{Name: "binding", Namespace: resourcemanagerv1alpha1.OrganizationNamespace(orgA)},
@@ -289,7 +469,7 @@ func TestPolicyBindingValidator_ValidateCreate(t *testing.T) {
 			expectError: false,
 		},
 		"org context allows a group subject": {
-			preObjects: []client.Object{projectA},
+			preObjects: []client.Object{projectA, groupObj},
 			ctx:        orgContextRequest(orgA),
 			binding: &iamv1alpha1.PolicyBinding{
 				ObjectMeta: metav1.ObjectMeta{Name: "binding", Namespace: resourcemanagerv1alpha1.OrganizationNamespace(orgA)},
@@ -402,6 +582,85 @@ func TestPolicyBindingValidator_ValidateCreate(t *testing.T) {
 			},
 			expectError: true,
 			contains:    "resourceKind (kind-level) targets are not allowed in organization context",
+		},
+		"org context denies a group subject in another organization's namespace": {
+			preObjects: []client.Object{projectA},
+			ctx:        orgContextRequest(orgA),
+			binding: func() *iamv1alpha1.PolicyBinding {
+				b := projectBinding("project-a")
+				b.Spec.Subjects = []iamv1alpha1.Subject{{Kind: "Group", Name: "loaders", Namespace: resourcemanagerv1alpha1.OrganizationNamespace(orgB), UID: "group-uid-2"}}
+				return b
+			}(),
+			expectError: true,
+			contains:    `Group "loaders" does not exist in the organization's namespace "organization-acme"`,
+		},
+		"org context denies a platform group subject": {
+			preObjects: []client.Object{projectA},
+			ctx:        orgContextRequest(orgA),
+			binding: func() *iamv1alpha1.PolicyBinding {
+				b := projectBinding("project-a")
+				b.Spec.Subjects = []iamv1alpha1.Subject{{Kind: "Group", Name: "staff-users", Namespace: "milo-system", UID: "group-uid-3"}}
+				return b
+			}(),
+			expectError: true,
+			contains:    `Group "staff-users" does not exist in the organization's namespace "organization-acme"`,
+		},
+		"not in org context allows a platform group subject": {
+			ctx: platformContextRequest(),
+			binding: func() *iamv1alpha1.PolicyBinding {
+				b := projectBinding("project-a")
+				b.Namespace = "milo-system"
+				b.Spec.Subjects = []iamv1alpha1.Subject{{Kind: "Group", Name: "staff-users", Namespace: "milo-system", UID: "group-uid-3"}}
+				return b
+			}(),
+		},
+		"org context denies an own-namespace group subject carrying another group's uid": {
+			preObjects:  []client.Object{projectA, groupObj, foreignGroupObj},
+			ctx:         orgContextRequest(orgA),
+			binding:     withSubjects(iamv1alpha1.Subject{Kind: "Group", Name: "loaders", Namespace: resourcemanagerv1alpha1.OrganizationNamespace(orgA), UID: "foreign-group-uid"}),
+			expectError: true,
+			contains:    `Group "loaders" does not exist in the organization's namespace "organization-acme"`,
+		},
+		"org context denies an own-namespace group subject that does not exist": {
+			preObjects:  []client.Object{projectA},
+			ctx:         orgContextRequest(orgA),
+			binding:     withSubjects(iamv1alpha1.Subject{Kind: "Group", Name: "loaders", Namespace: resourcemanagerv1alpha1.OrganizationNamespace(orgA), UID: "group-uid-1"}),
+			expectError: true,
+			contains:    `Group "loaders" does not exist in the organization's namespace "organization-acme"`,
+		},
+		"org context denies a user subject carrying another user's uid": {
+			preObjects:  []client.Object{projectA, userObj, testMembership(orgA, "alice")},
+			ctx:         orgContextRequest(orgA),
+			binding:     withSubjects(iamv1alpha1.Subject{Kind: "User", Name: "alice", UID: "someone-else"}),
+			expectError: true,
+			contains:    `User "alice" is not a member of the organization`,
+		},
+		"org context denies a user subject who is not a member": {
+			preObjects:  []client.Object{projectA, userObj, testMembership(orgB, "alice")},
+			ctx:         orgContextRequest(orgA),
+			binding:     withSubjects(*user),
+			expectError: true,
+			contains:    `User "alice" is not a member of the organization`,
+		},
+		"org context denies a user subject that does not exist": {
+			preObjects:  []client.Object{projectA},
+			ctx:         orgContextRequest(orgA),
+			binding:     withSubjects(*user),
+			expectError: true,
+			contains:    `User "alice" is not a member of the organization`,
+		},
+		"org context denies a system group subject in another namespace": {
+			preObjects:  []client.Object{projectA},
+			ctx:         orgContextRequest(orgA),
+			binding:     withSubjects(iamv1alpha1.Subject{Kind: "Group", Name: "system:authenticated-users", Namespace: resourcemanagerv1alpha1.OrganizationNamespace(orgB)}),
+			expectError: true,
+			contains:    "a system group subject must not set a namespace",
+		},
+		"user parent context fails closed": {
+			ctx:         userContextRequest("alice"),
+			binding:     withSubjects(*group),
+			expectError: true,
+			contains:    `PolicyBindings are not supported in a "User" parent context`,
 		},
 		"org context denies a binding in the wrong namespace": {
 			preObjects:  []client.Object{projectA},
@@ -577,6 +836,12 @@ func TestPolicyBindingValidator_ValidateUpdate(t *testing.T) {
 		},
 	}
 
+	departed := iamv1alpha1.Subject{Kind: "User", Name: "carol", UID: "carol-uid"}
+	departedBinding := saBinding.DeepCopy()
+	departedBinding.Spec.Subjects = append(departedBinding.Spec.Subjects, departed)
+	relabeled := departedBinding.DeepCopy()
+	relabeled.Labels = map[string]string{"team": "ops"}
+
 	tests := map[string]struct {
 		ctx         context.Context
 		oldPB       *iamv1alpha1.PolicyBinding
@@ -631,6 +896,41 @@ func TestPolicyBindingValidator_ValidateUpdate(t *testing.T) {
 			expectError: true,
 			contains:    "does not match the request organization",
 		},
+		"update that swaps in a group from another organization is denied": {
+			ctx:   orgContextRequest(orgA),
+			oldPB: saBinding,
+			newPB: func() *iamv1alpha1.PolicyBinding {
+				b := saBinding.DeepCopy()
+				b.Spec.Subjects = []iamv1alpha1.Subject{{Kind: "Group", Name: "loaders", Namespace: "organization-globex", UID: "group-uid-2"}}
+				return b
+			}(),
+			expectError: true,
+			contains:    `Group "loaders" does not exist in the organization's namespace "organization-acme"`,
+		},
+		"label edit keeps a subject who has left the organization": {
+			ctx:         orgContextRequest(orgA),
+			oldPB:       departedBinding,
+			newPB:       relabeled,
+			expectError: false,
+		},
+		"update that adds a user who is not a member is denied": {
+			ctx:         orgContextRequest(orgA),
+			oldPB:       saBinding,
+			newPB:       departedBinding,
+			expectError: true,
+			contains:    `User "carol" is not a member of the organization`,
+		},
+		"update that changes the uid of a kept user subject is denied": {
+			ctx:   orgContextRequest(orgA),
+			oldPB: departedBinding,
+			newPB: func() *iamv1alpha1.PolicyBinding {
+				b := departedBinding.DeepCopy()
+				b.Spec.Subjects[1].UID = "other-uid"
+				return b
+			}(),
+			expectError: true,
+			contains:    `User "carol" is not a member of the organization`,
+		},
 		"project context fails closed on update": {
 			ctx:         projectContextRequest("project-a"),
 			oldPB:       saBinding,
@@ -642,7 +942,7 @@ func TestPolicyBindingValidator_ValidateUpdate(t *testing.T) {
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			cl := fake.NewClientBuilder().WithScheme(runtimeScheme).WithObjects(projectA, assignableRole()).Build()
+			cl := fake.NewClientBuilder().WithScheme(runtimeScheme).WithObjects(projectA, assignableRole(), &iamv1alpha1.User{ObjectMeta: metav1.ObjectMeta{Name: "alice", UID: "user-uid-1"}}, testMembership(orgA, "alice")).Build()
 			validator := &PolicyBindingValidator{client: cl, assignableRolesNamespace: testAssignableRolesNamespace}
 
 			_, err := validator.ValidateUpdate(tc.ctx, tc.oldPB, tc.newPB)

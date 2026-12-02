@@ -13,6 +13,7 @@ import (
 	authenticationv1 "k8s.io/api/authentication/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -490,14 +491,14 @@ func TestUserInvitationValidator_ValidateUpdate(t *testing.T) {
 		},
 	}
 
-	validator := &UserInvitationValidator{}
+	validator := &UserInvitationValidator{client: inviteeClient("test@example.com")}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			ctx := admission.NewContextWithRequest(context.Background(), admission.Request{
 				AdmissionRequest: admissionv1.AdmissionRequest{
 					Namespace: "organization-testorg",
-					UserInfo:  authenticationv1.UserInfo{Username: "tester"},
+					UserInfo:  authenticationv1.UserInfo{Username: "tester", UID: inviteeUserName},
 				},
 			})
 
@@ -515,6 +516,228 @@ func TestUserInvitationValidator_ValidateUpdate(t *testing.T) {
 				assert.NoError(t, err)
 			}
 			assert.Empty(t, warnings)
+		})
+	}
+}
+
+const inviteeUserName = "invitee"
+
+func inviteeClient(email string, extra ...client.Object) client.Client {
+	scheme := runtime.NewScheme()
+	_ = iamv1alpha1.AddToScheme(scheme)
+	objs := append([]client.Object{&iamv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: inviteeUserName},
+		Spec:       iamv1alpha1.UserSpec{Email: email},
+	}}, extra...)
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).Build()
+}
+
+func TestUserInvitationValidator_ValidateUpdate_StateChangeRequiresInvitee(t *testing.T) {
+	pending := &iamv1alpha1.UserInvitation{
+		ObjectMeta: metav1.ObjectMeta{Name: "inv", Namespace: "organization-testorg"},
+		Spec: iamv1alpha1.UserInvitationSpec{
+			Email:           "Invitee@Example.com",
+			State:           iamv1alpha1.UserInvitationStatePending,
+			OrganizationRef: resourcemanagerv1alpha1.OrganizationReference{Name: "testorg"},
+		},
+	}
+	withState := func(state iamv1alpha1.UserInvitationStateType) *iamv1alpha1.UserInvitation {
+		ui := pending.DeepCopy()
+		ui.Spec.State = state
+		return ui
+	}
+	otherUser := &iamv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: "org-admin"},
+		Spec:       iamv1alpha1.UserSpec{Email: "admin@example.com"},
+	}
+	validator := &UserInvitationValidator{client: inviteeClient("invitee@example.com", otherUser)}
+
+	const refusal = "only the invited user can accept or decline this invitation"
+
+	for name, tc := range map[string]struct {
+		newObj    *iamv1alpha1.UserInvitation
+		userInfo  authenticationv1.UserInfo
+		wantError bool
+	}{
+		"invitee accepts":                       {newObj: withState(iamv1alpha1.UserInvitationStateAccepted), userInfo: authenticationv1.UserInfo{UID: inviteeUserName}},
+		"invitee declines":                      {newObj: withState(iamv1alpha1.UserInvitationStateDeclined), userInfo: authenticationv1.UserInfo{UID: inviteeUserName}},
+		"platform accepts":                      {newObj: withState(iamv1alpha1.UserInvitationStateAccepted), userInfo: authenticationv1.UserInfo{UID: "admin", Groups: []string{systemMastersGroup}}},
+		"another registered user accepts":       {newObj: withState(iamv1alpha1.UserInvitationStateAccepted), userInfo: authenticationv1.UserInfo{UID: otherUser.Name}, wantError: true},
+		"another registered user declines":      {newObj: withState(iamv1alpha1.UserInvitationStateDeclined), userInfo: authenticationv1.UserInfo{UID: otherUser.Name}, wantError: true},
+		"requester with no User accepts":        {newObj: withState(iamv1alpha1.UserInvitationStateAccepted), userInfo: authenticationv1.UserInfo{UID: "ghost"}, wantError: true},
+		"requester with no uid accepts":         {newObj: withState(iamv1alpha1.UserInvitationStateAccepted), wantError: true},
+		"another user edits without state move": {newObj: pending.DeepCopy(), userInfo: authenticationv1.UserInfo{UID: otherUser.Name}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := admission.NewContextWithRequest(context.Background(), admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{Namespace: "organization-testorg", UserInfo: tc.userInfo},
+			})
+			_, err := validator.ValidateUpdate(ctx, pending, tc.newObj)
+			if !tc.wantError {
+				assert.NoError(t, err)
+				return
+			}
+			assert.Error(t, err)
+			assert.True(t, kerrors.IsInvalid(err), "expected an Invalid API error, got: %v", err)
+			assert.Contains(t, err.Error(), refusal)
+		})
+	}
+}
+
+func TestUserInvitationValidator_ValidateCreate_StateMustBePending(t *testing.T) {
+	tests := map[string]struct {
+		state       iamv1alpha1.UserInvitationStateType
+		groups      []string
+		expectError bool
+	}{
+		"pending":                  {state: iamv1alpha1.UserInvitationStatePending},
+		"accepted":                 {state: iamv1alpha1.UserInvitationStateAccepted, expectError: true},
+		"declined":                 {state: iamv1alpha1.UserInvitationStateDeclined, expectError: true},
+		"empty":                    {state: "", expectError: true},
+		"accepted by the platform": {state: iamv1alpha1.UserInvitationStateAccepted, groups: []string{systemMastersGroup}},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().WithScheme(runtimeScheme).
+				WithIndex(&iamv1alpha1.UserInvitation{}, userInvitationCompositeKey, func(raw client.Object) []string {
+					return []string{buildUserInvitationCompositeKey(*raw.(*iamv1alpha1.UserInvitation))}
+				}).
+				WithIndex(&iamv1alpha1.User{}, userEmailKey, func(raw client.Object) []string {
+					return []string{strings.ToLower(raw.(*iamv1alpha1.User).Spec.Email)}
+				}).
+				WithIndex(&resourcemanagerv1alpha1.OrganizationMembership{}, organizationMembershipCompositeKey, func(raw client.Object) []string {
+					om := raw.(*resourcemanagerv1alpha1.OrganizationMembership)
+					return []string{buildOrganizationMembershipCompositeKey(om.Spec.OrganizationRef.Name, om.Spec.UserRef.Name)}
+				}).Build()
+			validator := &UserInvitationValidator{client: fakeClient}
+			req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+				Namespace: "organization-testorg",
+				UserInfo:  authenticationv1.UserInfo{Username: "tester", Groups: tc.groups},
+			}}
+			ctx := admission.NewContextWithRequest(context.Background(), req)
+			_, err := validator.ValidateCreate(ctx, &iamv1alpha1.UserInvitation{
+				ObjectMeta: metav1.ObjectMeta{Name: "inv"},
+				Spec: iamv1alpha1.UserInvitationSpec{
+					Email:           "someone@example.com",
+					State:           tc.state,
+					OrganizationRef: resourcemanagerv1alpha1.OrganizationReference{Name: "testorg"},
+				},
+			})
+			if tc.expectError {
+				assert.Error(t, err)
+				assert.Contains(t, err.Error(), "a new invitation must be Pending")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestUserInvitationValidator_ValidateCreate_OrgContextAssignableRoles(t *testing.T) {
+	const assignableNS = "datum-cloud"
+	const systemNS = "milo-system"
+	const orgNS = "organization-testorg"
+
+	datumRole := &iamv1alpha1.Role{ObjectMeta: metav1.ObjectMeta{Name: "org-viewer", Namespace: assignableNS}}
+	systemRole := &iamv1alpha1.Role{ObjectMeta: metav1.ObjectMeta{Name: "internal-admin", Namespace: systemNS}}
+	orgRole := &iamv1alpha1.Role{ObjectMeta: metav1.ObjectMeta{Name: "local-role", Namespace: orgNS}}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(runtimeScheme).
+		WithObjects(datumRole, systemRole, orgRole).
+		WithIndex(&iamv1alpha1.UserInvitation{}, userInvitationCompositeKey, func(raw client.Object) []string {
+			return []string{buildUserInvitationCompositeKey(*raw.(*iamv1alpha1.UserInvitation))}
+		}).
+		WithIndex(&iamv1alpha1.User{}, userEmailKey, func(raw client.Object) []string {
+			return []string{strings.ToLower(raw.(*iamv1alpha1.User).Spec.Email)}
+		}).
+		WithIndex(&resourcemanagerv1alpha1.OrganizationMembership{}, organizationMembershipCompositeKey, func(raw client.Object) []string {
+			om := raw.(*resourcemanagerv1alpha1.OrganizationMembership)
+			return []string{buildOrganizationMembershipCompositeKey(om.Spec.OrganizationRef.Name, om.Spec.UserRef.Name)}
+		}).Build()
+
+	validator := &UserInvitationValidator{
+		client:                   fakeClient,
+		systemNamespace:          systemNS,
+		assignableRolesNamespace: assignableNS,
+	}
+
+	orgReq := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Namespace: orgNS,
+		UserInfo: authenticationv1.UserInfo{
+			Username: "org-admin",
+			Extra: map[string]authenticationv1.ExtraValue{
+				iamv1alpha1.ParentNameExtraKey:     {"testorg"},
+				iamv1alpha1.ParentKindExtraKey:     {"Organization"},
+				iamv1alpha1.ParentAPIGroupExtraKey: {resourcemanagerv1alpha1.GroupVersion.Group},
+			},
+		},
+	}}
+	platformReq := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Namespace: orgNS,
+		UserInfo:  authenticationv1.UserInfo{Username: "controller"},
+	}}
+
+	inviteWithRole := func(role iamv1alpha1.RoleReference) *iamv1alpha1.UserInvitation {
+		return &iamv1alpha1.UserInvitation{
+			ObjectMeta: metav1.ObjectMeta{Name: "inv", Namespace: orgNS},
+			Spec: iamv1alpha1.UserInvitationSpec{
+				Email:           "someone@example.com",
+				State:           iamv1alpha1.UserInvitationStatePending,
+				OrganizationRef: resourcemanagerv1alpha1.OrganizationReference{Name: "testorg"},
+				Roles:           []iamv1alpha1.RoleReference{role},
+			},
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		req         admission.Request
+		role        iamv1alpha1.RoleReference
+		expectError bool
+		contains    string
+	}{
+		"org context allows datum-cloud role": {
+			req:  orgReq,
+			role: iamv1alpha1.RoleReference{Name: "org-viewer", Namespace: assignableNS},
+		},
+		"org context rejects milo-system role": {
+			req:         orgReq,
+			role:        iamv1alpha1.RoleReference{Name: "internal-admin", Namespace: systemNS},
+			expectError: true,
+			contains:    `supported values: "datum-cloud"`,
+		},
+		"org context rejects org-namespace role": {
+			req:         orgReq,
+			role:        iamv1alpha1.RoleReference{Name: "local-role", Namespace: orgNS},
+			expectError: true,
+			contains:    `supported values: "datum-cloud"`,
+		},
+		"org context rejects empty role namespace": {
+			req:         orgReq,
+			role:        iamv1alpha1.RoleReference{Name: "org-viewer"},
+			expectError: true,
+			contains:    `supported values: "datum-cloud"`,
+		},
+		"org context rejects missing role in datum-cloud": {
+			req:         orgReq,
+			role:        iamv1alpha1.RoleReference{Name: "missing", Namespace: assignableNS},
+			expectError: true,
+			contains:    "datum-cloud/missing",
+		},
+		"platform context still allows milo-system role": {
+			req:  platformReq,
+			role: iamv1alpha1.RoleReference{Name: "internal-admin", Namespace: systemNS},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := admission.NewContextWithRequest(context.Background(), tc.req)
+			_, err := validator.ValidateCreate(ctx, inviteWithRole(tc.role))
+			if tc.expectError {
+				assert.Error(t, err)
+				assert.Contains(t, err.Error(), tc.contains)
+			} else {
+				assert.NoError(t, err)
+			}
 		})
 	}
 }

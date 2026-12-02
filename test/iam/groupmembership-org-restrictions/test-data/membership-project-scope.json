@@ -1,0 +1,20 @@
+{
+  "apiVersion": "iam.miloapis.com/v1alpha1",
+  "kind": "GroupMembership",
+  "metadata": {
+    "name": "gm-project-membership",
+    "namespace": "default",
+    "labels": {
+      "test.miloapis.com/scenario": "groupmembership-org-restrictions"
+    }
+  },
+  "spec": {
+    "userRef": {
+      "name": "gm-member"
+    },
+    "groupRef": {
+      "name": "gm-group-a",
+      "namespace": "organization-gm-org-a"
+    }
+  }
+}

@@ -24,26 +24,28 @@ var organizationmembershiplog = logf.Log.WithName("organizationmembership-resour
 // +kubebuilder:webhook:path=/validate-resourcemanager-miloapis-com-v1alpha1-organizationmembership,mutating=false,failurePolicy=fail,sideEffects=None,groups=resourcemanager.miloapis.com,resources=organizationmemberships,verbs=create;update;delete,versions=v1alpha1,name=vorganizationmembership.datum.net,admissionReviewVersions={v1,v1beta1},serviceName=milo-controller-manager,servicePort=9443,serviceNamespace=milo-system
 
 // SetupOrganizationMembershipWebhooksWithManager sets up OrganizationMembership webhooks
-func SetupOrganizationMembershipWebhooksWithManager(mgr ctrl.Manager, organizationOwnerRoleName string, organizationOwnerRoleNamespace string) error {
+func SetupOrganizationMembershipWebhooksWithManager(mgr ctrl.Manager, organizationOwnerRoleName string, organizationOwnerRoleNamespace string, assignableRolesNamespace string) error {
 	organizationmembershiplog.Info("Setting up resourcemanager.miloapis.com organizationmembership webhooks")
 
 	return ctrl.NewWebhookManagedBy(mgr, &resourcemanagerv1alpha1.OrganizationMembership{}).
 		WithValidator(&OrganizationMembershipValidator{
-			client:             mgr.GetClient(),
-			apiReader:          mgr.GetAPIReader(),
-			ownerRoleName:      organizationOwnerRoleName,
-			ownerRoleNamespace: organizationOwnerRoleNamespace,
+			client:                   mgr.GetClient(),
+			apiReader:                mgr.GetAPIReader(),
+			ownerRoleName:            organizationOwnerRoleName,
+			ownerRoleNamespace:       organizationOwnerRoleNamespace,
+			assignableRolesNamespace: assignableRolesNamespace,
 		}).
 		Complete()
 }
 
 // OrganizationMembershipValidator validates OrganizationMemberships
 type OrganizationMembershipValidator struct {
-	client             client.Client
-	apiReader          client.Reader
-	decoder            admission.Decoder
-	ownerRoleName      string
-	ownerRoleNamespace string
+	client                   client.Client
+	apiReader                client.Reader
+	decoder                  admission.Decoder
+	ownerRoleName            string
+	ownerRoleNamespace       string
+	assignableRolesNamespace string
 }
 
 func (v *OrganizationMembershipValidator) ValidateCreate(ctx context.Context, membership *resourcemanagerv1alpha1.OrganizationMembership) (admission.Warnings, error) {
@@ -53,8 +55,16 @@ func (v *OrganizationMembershipValidator) ValidateCreate(ctx context.Context, me
 	// organization itself. This stops an org admin (who holds update rights to
 	// manage roles) from creating a membership in an organization that points at
 	// another organization.
-	if _, err := v.validateOrgContext(ctx, membership); err != nil {
+	isOrgContext, err := v.validateOrgContext(ctx, membership)
+	if err != nil {
 		return nil, err
+	}
+	if isOrgContext {
+		return nil, apierrors.NewForbidden(
+			schema.GroupResource{Group: resourcemanagerv1alpha1.GroupVersion.Group, Resource: "organizationmemberships"},
+			membership.Name,
+			fmt.Errorf("members join an organization by accepting a UserInvitation; memberships cannot be created directly in organization scope"),
+		)
 	}
 
 	// Validate roles if specified
@@ -73,12 +83,23 @@ func (v *OrganizationMembershipValidator) ValidateUpdate(ctx context.Context, ol
 	// In organization context the membership must reference the request
 	// organization itself. Re-run on the new object so that an org admin cannot
 	// repoint an existing membership's organizationRef to another organization.
-	if _, err := v.validateOrgContext(ctx, newMembership); err != nil {
+	isOrgContext, err := v.validateOrgContext(ctx, newMembership)
+	if err != nil {
 		return nil, err
+	}
+	if isOrgContext && newMembership.Spec.UserRef.Name != oldMembership.Spec.UserRef.Name {
+		return nil, apierrors.NewInvalid(resourcemanagerv1alpha1.GroupVersion.WithKind("OrganizationMembership").GroupKind(), newMembership.Name, field.ErrorList{
+			field.Forbidden(field.NewPath("spec", "userRef", "name"), "userRef cannot be changed in organization scope"),
+		})
 	}
 
 	// Validate roles if specified
 	if len(newMembership.Spec.Roles) > 0 {
+		if isOrgContext {
+			if err := v.validateOrgAssignableRoles(newMembership, oldMembership.Spec.Roles); err != nil {
+				return nil, err
+			}
+		}
 		if err := v.validateRoles(ctx, newMembership); err != nil {
 			return nil, err
 		}
@@ -139,20 +160,20 @@ func (v *OrganizationMembershipValidator) ValidateDelete(ctx context.Context, me
 // validateOrgContext applies the organization-context restrictions to an
 // OrganizationMembership: the membership must live in the request
 // organization's namespace and must reference that same organization. When the
-// request is not made in an organization context it returns nil, nil so
+// request is not made in an organization context it returns false, nil so
 // platform-scope and internal-controller memberships pass through unchanged.
 //
 // This closes an escalation where an org admin holds update rights on the
 // membership (granted so they can manage roles) and could otherwise repoint an
 // existing membership's organizationRef at another organization, or create a
 // new membership in their org's namespace that references another organization.
-func (v *OrganizationMembershipValidator) validateOrgContext(ctx context.Context, membership *resourcemanagerv1alpha1.OrganizationMembership) (admission.Warnings, error) {
+func (v *OrganizationMembershipValidator) validateOrgContext(ctx context.Context, membership *resourcemanagerv1alpha1.OrganizationMembership) (bool, error) {
 	orgID, isOrgContext, err := webhook.OrgContextFromRequest(ctx)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
 	if !isOrgContext {
-		return nil, nil
+		return false, nil
 	}
 
 	var errs field.ErrorList
@@ -177,10 +198,10 @@ func (v *OrganizationMembershipValidator) validateOrgContext(ctx context.Context
 	}
 
 	if len(errs) > 0 {
-		return nil, apierrors.NewInvalid(resourcemanagerv1alpha1.GroupVersion.WithKind("OrganizationMembership").GroupKind(), membership.Name, errs)
+		return true, apierrors.NewInvalid(resourcemanagerv1alpha1.GroupVersion.WithKind("OrganizationMembership").GroupKind(), membership.Name, errs)
 	}
 
-	return nil, nil
+	return true, nil
 }
 
 // allowOwnerDeletionDuringTeardown returns true when the membership owner removal should be permitted because
@@ -248,6 +269,47 @@ func (v *OrganizationMembershipValidator) isNamespaceTerminating(ctx context.Con
 	}
 
 	return ns.DeletionTimestamp != nil
+}
+
+// validateOrgAssignableRoles enforces that any newly added role in organization
+// context references a Role in the configured assignable-roles namespace (e.g.
+// "datum-cloud"). Roles already present in previousRoles are left untouched so
+// existing system-assigned roles (such as an owner role) do not block unrelated
+// updates. This runs before validateRoles so disallowed namespaces are rejected
+// without probing Role existence outside the assignable-roles catalog.
+func (v *OrganizationMembershipValidator) validateOrgAssignableRoles(membership *resourcemanagerv1alpha1.OrganizationMembership, previousRoles []resourcemanagerv1alpha1.RoleReference) error {
+	existing := make(map[string]struct{}, len(previousRoles))
+	for _, r := range previousRoles {
+		ns := r.Namespace
+		if ns == "" {
+			ns = membership.Namespace
+		}
+		existing[fmt.Sprintf("%s/%s", ns, r.Name)] = struct{}{}
+	}
+
+	var errs field.ErrorList
+	rolesPath := field.NewPath("spec", "roles")
+	for i, roleRef := range membership.Spec.Roles {
+		ns := roleRef.Namespace
+		if ns == "" {
+			ns = membership.Namespace
+		}
+		if _, ok := existing[fmt.Sprintf("%s/%s", ns, roleRef.Name)]; ok {
+			continue
+		}
+		if roleRef.Namespace != v.assignableRolesNamespace {
+			errs = append(errs, field.NotSupported(
+				rolesPath.Index(i).Child("namespace"),
+				roleRef.Namespace,
+				[]string{v.assignableRolesNamespace},
+			))
+		}
+	}
+
+	if len(errs) > 0 {
+		return apierrors.NewInvalid(resourcemanagerv1alpha1.GroupVersion.WithKind("OrganizationMembership").GroupKind(), membership.Name, errs)
+	}
+	return nil
 }
 
 // validateRoles validates the role references in the membership

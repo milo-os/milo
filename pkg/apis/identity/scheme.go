@@ -46,13 +46,25 @@ func Install(scheme *runtime.Scheme) {
 		}
 	}
 
+	// Sessions also accept status.active=true, which the
+	// auth-provider-zitadel handler uses to return only live sessions
+	// (cloud-portal's Active Sessions page). It is kept off
+	// userScopedSelector so UserIdentity and Passkey don't advertise a
+	// selector their backends don't serve.
+	sessionSelector := func(label, value string) (string, string, error) {
+		if label == "status.active" {
+			return label, value, nil
+		}
+		return userScopedSelector(label, value)
+	}
+
 	_ = scheme.AddFieldLabelConversionFunc(
 		schema.GroupVersionKind{
 			Group:   v1alpha1.SchemeGroupVersion.Group,
 			Version: v1alpha1.SchemeGroupVersion.Version,
 			Kind:    "Session",
 		},
-		userScopedSelector,
+		sessionSelector,
 	)
 
 	_ = scheme.AddFieldLabelConversionFunc(

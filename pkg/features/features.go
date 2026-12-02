@@ -83,6 +83,24 @@ const (
 	// alpha: v0.1.0
 	UnifiedOrganizations featuregate.Feature = "UnifiedOrganizations"
 
+	// MemberJoinedEmails emails every organization owner when someone joins
+	// the organization by accepting a UserInvitation. The controller manager's
+	// --organization-member-joined-email-template must also name an installed
+	// EmailTemplate.
+	//
+	// owner: @datum-cloud/platform
+	// alpha: v0.1.0
+	MemberJoinedEmails featuregate.Feature = "MemberJoinedEmails"
+
+	// EmailDomainJoining lets organization owners offer membership to everyone
+	// at an email domain that a Domain in one of the organization's projects
+	// verifies (Organization spec.emailDomainJoining). Offers are
+	// UserInvitations, and accepting one requires a verified email address.
+	//
+	// owner: @datum-cloud/platform
+	// alpha: v0.1.0
+	EmailDomainJoining featuregate.Feature = "EmailDomainJoining"
+
 	// ProjectSuspension enables project suspension and lifecycle controls.
 	//
 	// owner: @datum-cloud/platform
@@ -124,6 +142,20 @@ const (
 	// owner: @datum-cloud/platform
 	// alpha: v0.1.0
 	EmailVerifiedGate featuregate.Feature = "EmailVerifiedGate"
+
+	// OrganizationOnboardingGate makes the Project webhook deny, rather than
+	// only observe, creating a Project in an organization that has not finished
+	// onboarding: contact information, a billing account, and a payment method
+	// or payment terms. Existing Projects are not affected.
+	//
+	// Like EmailVerifiedGate, it selects between two behaviours. Disabled, the
+	// webhook admits and counts what it would have denied in
+	// milo_organization_onboarding_denials_total{enforced="false"}. Read that
+	// before enabling: it is the population that will start being denied.
+	//
+	// owner: @datum-cloud/platform
+	// alpha: v0.40.0
+	OrganizationOnboardingGate featuregate.Feature = "OrganizationOnboardingGate"
 )
 
 func init() {
@@ -137,6 +169,10 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
 		Default:    false,
 		PreRelease: featuregate.Alpha,
 	},
+	EmailDomainJoining: {
+		Default:    false,
+		PreRelease: featuregate.Alpha,
+	},
 	EmailVerifiedGate: {
 		Default:    false,
 		PreRelease: featuregate.Alpha,
@@ -146,6 +182,14 @@ var defaultFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
 		PreRelease: featuregate.Alpha,
 	},
 	GarbageCollectorServedTypes: {
+		Default:    false,
+		PreRelease: featuregate.Alpha,
+	},
+	MemberJoinedEmails: {
+		Default:    false,
+		PreRelease: featuregate.Alpha,
+	},
+	OrganizationOnboardingGate: {
 		Default:    false,
 		PreRelease: featuregate.Alpha,
 	},

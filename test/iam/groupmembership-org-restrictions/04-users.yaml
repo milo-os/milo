@@ -1,0 +1,21 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: User
+metadata:
+  name: gm-member
+  labels:
+    test.miloapis.com/scenario: "groupmembership-org-restrictions"
+spec:
+  email: groupmembership-member@test.local
+  givenName: GroupMembership
+  familyName: Member
+---
+apiVersion: iam.miloapis.com/v1alpha1
+kind: User
+metadata:
+  name: gm-outsider
+  labels:
+    test.miloapis.com/scenario: "groupmembership-org-restrictions"
+spec:
+  email: groupmembership-outsider@test.local
+  givenName: GroupMembership
+  familyName: Outsider

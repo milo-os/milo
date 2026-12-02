@@ -3,6 +3,7 @@ package v1alpha1
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -41,6 +42,7 @@ func SetupPolicyBindingWebhooksWithManager(mgr ctrl.Manager, assignableRolesName
 // +kubebuilder:webhook:path=/validate-iam-miloapis-com-v1alpha1-policybinding,mutating=false,failurePolicy=fail,sideEffects=None,groups=iam.miloapis.com,resources=policybindings,verbs=create;update;delete,versions=v1alpha1,name=vpolicybinding.iam.miloapis.com,admissionReviewVersions={v1,v1beta1},serviceName=milo-controller-manager,servicePort=9443,serviceNamespace=milo-system
 
 // +kubebuilder:rbac:groups=resourcemanager.miloapis.com,resources=projects,verbs=get
+// +kubebuilder:rbac:groups=resourcemanager.miloapis.com,resources=organizationmemberships,verbs=get;list;watch
 
 // PolicyBindingMutator resolves the uid of each PolicyBinding subject from its
 // name. Callers may reference a User, Group, or ServiceAccount by name without
@@ -56,6 +58,15 @@ type PolicyBindingMutator struct {
 
 func (m *PolicyBindingMutator) Default(ctx context.Context, pb *iamv1alpha1.PolicyBinding) error {
 	log := logf.FromContext(ctx).WithValues("policybinding", pb.GetName(), "namespace", pb.GetNamespace())
+
+	orgID, isOrgContext, err := policyBindingOrgContextFromRequest(ctx)
+	if err != nil {
+		return err
+	}
+	orgNamespace := ""
+	if isOrgContext {
+		orgNamespace = resourcemanagerv1alpha1.OrganizationNamespace(orgID)
+	}
 
 	var errs field.ErrorList
 	subjectsPath := field.NewPath("spec").Child("subjects")
@@ -77,7 +88,12 @@ func (m *PolicyBindingMutator) Default(ctx context.Context, pb *iamv1alpha1.Poli
 			continue
 		}
 
-		uid, fieldErr := m.resolveSubjectUID(ctx, subject, subjectPath)
+		if isOrgContext && subject.Kind == "Group" && subject.Namespace != "" && subject.Namespace != orgNamespace {
+			errs = append(errs, orgGroupNotFoundError(subjectPath.Child("name"), subject.Name, orgNamespace))
+			continue
+		}
+
+		uid, fieldErr := m.resolveSubjectUID(ctx, subject, subjectPath, orgNamespace)
 		if fieldErr != nil {
 			errs = append(errs, fieldErr)
 			continue
@@ -97,17 +113,30 @@ func (m *PolicyBindingMutator) Default(ctx context.Context, pb *iamv1alpha1.Poli
 // resolveSubjectUID looks up the object named by the subject and returns its
 // uid. It returns a field error when the subject is malformed or the named
 // object does not exist.
-func (m *PolicyBindingMutator) resolveSubjectUID(ctx context.Context, subject *iamv1alpha1.Subject, subjectPath *field.Path) (string, *field.Error) {
+func (m *PolicyBindingMutator) resolveSubjectUID(ctx context.Context, subject *iamv1alpha1.Subject, subjectPath *field.Path, orgNamespace string) (string, *field.Error) {
 	namePath := subjectPath.Child("name")
 
 	switch subject.Kind {
 	case "User":
+		if orgNamespace != "" {
+			user, err := orgMemberUser(ctx, m.client, orgNamespace, subject.Name)
+			if err != nil {
+				return "", field.InternalError(namePath, err)
+			}
+			if user == nil {
+				return "", orgUserNotFoundError(namePath, subject.Name)
+			}
+			return string(user.GetUID()), nil
+		}
 		user := &iamv1alpha1.User{}
 		if err := m.client.Get(ctx, client.ObjectKey{Name: subject.Name}, user); err != nil {
 			return "", lookupFieldError(namePath, subject.Name, "User", err)
 		}
 		return string(user.GetUID()), nil
 	case "ServiceAccount":
+		if orgNamespace != "" {
+			return "", field.Required(subjectPath.Child("uid"), "a ServiceAccount subject in organization scope must set uid")
+		}
 		sa := &iamv1alpha1.ServiceAccount{}
 		if err := m.client.Get(ctx, client.ObjectKey{Name: subject.Name}, sa); err != nil {
 			return "", lookupFieldError(namePath, subject.Name, "ServiceAccount", err)
@@ -121,6 +150,9 @@ func (m *PolicyBindingMutator) resolveSubjectUID(ctx context.Context, subject *i
 		}
 		group := &iamv1alpha1.Group{}
 		if err := m.client.Get(ctx, client.ObjectKey{Namespace: subject.Namespace, Name: subject.Name}, group); err != nil {
+			if orgNamespace != "" && errors.IsNotFound(err) {
+				return "", orgGroupNotFoundError(namePath, subject.Name, orgNamespace)
+			}
 			return "", lookupFieldError(namePath, subject.Name, "Group", err)
 		}
 		return string(group.GetUID()), nil
@@ -138,6 +170,43 @@ func lookupFieldError(namePath *field.Path, name, kind string, err error) *field
 		return notFound
 	}
 	return field.InternalError(namePath, fmt.Errorf("failed to get %s %q: %w", kind, name, err))
+}
+
+func orgUserNotFoundError(namePath *field.Path, name string) *field.Error {
+	notFound := field.NotFound(namePath, name)
+	notFound.Detail = fmt.Sprintf("User %q is not a member of the organization; cannot resolve subject uid", name)
+	return notFound
+}
+
+func orgMemberUser(ctx context.Context, c client.Client, orgNamespace, name string) (*iamv1alpha1.User, error) {
+	var memberships resourcemanagerv1alpha1.OrganizationMembershipList
+	if err := c.List(ctx, &memberships, client.InNamespace(orgNamespace)); err != nil {
+		return nil, fmt.Errorf("failed to list organization memberships: %w", err)
+	}
+	member := false
+	for i := range memberships.Items {
+		if memberships.Items[i].Spec.UserRef.Name == name {
+			member = true
+			break
+		}
+	}
+	if !member {
+		return nil, nil
+	}
+	user := &iamv1alpha1.User{}
+	if err := c.Get(ctx, client.ObjectKey{Name: name}, user); err != nil {
+		if errors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to get User %q: %w", name, err)
+	}
+	return user, nil
+}
+
+func orgGroupNotFoundError(namePath *field.Path, name, orgNamespace string) *field.Error {
+	notFound := field.NotFound(namePath, name)
+	notFound.Detail = fmt.Sprintf("Group %q does not exist in the organization's namespace %q; cannot resolve subject uid", name, orgNamespace)
+	return notFound
 }
 
 // PolicyBindingValidator validates PolicyBindings.
@@ -184,18 +253,18 @@ type PolicyBindingValidator struct {
 }
 
 func (v *PolicyBindingValidator) ValidateCreate(ctx context.Context, pb *iamv1alpha1.PolicyBinding) (admission.Warnings, error) {
-	return v.validateOrgContextRestrictions(ctx, pb)
+	return v.validateOrgContextRestrictions(ctx, pb, nil)
 }
 
 func (v *PolicyBindingValidator) ValidateUpdate(ctx context.Context, oldPB, newPB *iamv1alpha1.PolicyBinding) (admission.Warnings, error) {
 	// roleRef and resourceSelector are immutable via CEL, but subjects are not:
 	// an org holder could update a binding to swap in a User. Re-run the same
 	// org-context restrictions on the new object.
-	return v.validateOrgContextRestrictions(ctx, newPB)
+	return v.validateOrgContextRestrictions(ctx, newPB, oldPB.Spec.Subjects)
 }
 
 func (v *PolicyBindingValidator) ValidateDelete(ctx context.Context, pb *iamv1alpha1.PolicyBinding) (admission.Warnings, error) {
-	orgID, isOrgContext, err := v.orgContextFromRequest(ctx)
+	orgID, isOrgContext, err := policyBindingOrgContextFromRequest(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +288,7 @@ func (v *PolicyBindingValidator) ValidateDelete(ctx context.Context, pb *iamv1al
 	return nil, nil
 }
 
-// orgContextFromRequest extracts the request organization id when the request
+// policyBindingOrgContextFromRequest extracts the request organization id when the request
 // is made in the organization context this webhook guards, layering the
 // PolicyBinding-specific project-context fail-closed behavior on top of the
 // shared detection in pkg/webhook. The shared detection already handles the
@@ -237,7 +306,7 @@ func (v *PolicyBindingValidator) ValidateDelete(ctx context.Context, pb *iamv1al
 //   - ("", false, err) on webhook-infrastructure failures (a missing admission
 //     request or malformed parent extras), which callers surface as an internal
 //     error rather than a validation denial.
-func (v *PolicyBindingValidator) orgContextFromRequest(ctx context.Context) (string, bool, error) {
+func policyBindingOrgContextFromRequest(ctx context.Context) (string, bool, error) {
 	orgID, isOrgContext, err := webhook.OrgContextFromRequest(ctx)
 	if err != nil || isOrgContext {
 		return orgID, isOrgContext, err
@@ -246,8 +315,8 @@ func (v *PolicyBindingValidator) orgContextFromRequest(ctx context.Context) (str
 	// Not an organization context. The project control plane is a known future
 	// scope but is not wired up yet, so fail closed: reject any project-context
 	// PolicyBinding. A developer enabling that scope is forced to extend this
-	// webhook before any binding can slip through. Any other scope (there is
-	// none today) passes through unchanged.
+	// webhook before any binding can slip through. Any other parent scope is
+	// rejected too.
 	projectName, isProjectContext, err := webhook.ProjectContextFromRequest(ctx)
 	if err != nil {
 		return "", false, err
@@ -265,15 +334,41 @@ func (v *PolicyBindingValidator) orgContextFromRequest(ctx context.Context) (str
 		)
 	}
 
+	if kind, ok := otherParentKind(ctx); ok {
+		return "", false, errors.NewInvalid(
+			iamv1alpha1.SchemeGroupVersion.WithKind("PolicyBinding").GroupKind(),
+			"",
+			field.ErrorList{
+				field.Forbidden(
+					field.NewPath("metadata", "namespace"),
+					fmt.Sprintf("PolicyBindings are not supported in a %q parent context", kind),
+				),
+			},
+		)
+	}
+
 	return "", false, nil
+}
+
+func otherParentKind(ctx context.Context) (string, bool) {
+	req, err := admission.RequestFromContext(ctx)
+	if err != nil || slices.Contains(req.UserInfo.Groups, "system:masters") {
+		return "", false
+	}
+	for _, key := range []string{iamv1alpha1.ParentKindExtraKey, iamv1alpha1.ParentNameExtraKey, iamv1alpha1.ParentAPIGroupExtraKey} {
+		if _, ok := req.UserInfo.Extra[key]; ok {
+			return strings.Join(req.UserInfo.Extra[iamv1alpha1.ParentKindExtraKey], ","), true
+		}
+	}
+	return "", false
 }
 
 // validateOrgContextRestrictions applies the organization-context restrictions
 // to a PolicyBinding. When the request is not made in an organization context it
 // returns nil, nil so platform-scope and internal-controller bindings pass
 // through unchanged.
-func (v *PolicyBindingValidator) validateOrgContextRestrictions(ctx context.Context, pb *iamv1alpha1.PolicyBinding) (admission.Warnings, error) {
-	orgID, isOrgContext, err := v.orgContextFromRequest(ctx)
+func (v *PolicyBindingValidator) validateOrgContextRestrictions(ctx context.Context, pb *iamv1alpha1.PolicyBinding, previousSubjects []iamv1alpha1.Subject) (admission.Warnings, error) {
+	orgID, isOrgContext, err := policyBindingOrgContextFromRequest(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -362,6 +457,8 @@ func (v *PolicyBindingValidator) validateOrgContextRestrictions(ctx context.Cont
 		))
 	}
 
+	errs = append(errs, v.validateOrgSubjects(ctx, pb, previousSubjects, resourcemanagerv1alpha1.OrganizationNamespace(orgID))...)
+
 	// The bound role must be an assignable role in the assignable-roles
 	// namespace, and must actually exist there. This stops an org holder from
 	// referencing an arbitrary or dangling role. See validateAssignableRole.
@@ -373,4 +470,54 @@ func (v *PolicyBindingValidator) validateOrgContextRestrictions(ctx context.Cont
 	}
 
 	return nil, nil
+}
+
+func (v *PolicyBindingValidator) validateOrgSubjects(ctx context.Context, pb *iamv1alpha1.PolicyBinding, previousSubjects []iamv1alpha1.Subject, orgNamespace string) field.ErrorList {
+	unchanged := make(map[iamv1alpha1.Subject]struct{}, len(previousSubjects))
+	for _, s := range previousSubjects {
+		unchanged[s] = struct{}{}
+	}
+	var errs field.ErrorList
+	for i, subject := range pb.Spec.Subjects {
+		if _, ok := unchanged[subject]; ok {
+			continue
+		}
+		subjectPath := field.NewPath("spec", "subjects").Index(i)
+		namePath := subjectPath.Child("name")
+		switch subject.Kind {
+		case "Group":
+			if strings.HasPrefix(subject.Name, systemGroupPrefix) {
+				if subject.Namespace != "" {
+					errs = append(errs, field.Forbidden(subjectPath.Child("namespace"), "a system group subject must not set a namespace"))
+				}
+				continue
+			}
+			if subject.Namespace != orgNamespace {
+				errs = append(errs, orgGroupNotFoundError(namePath, subject.Name, orgNamespace))
+				continue
+			}
+			group := &iamv1alpha1.Group{}
+			if err := v.client.Get(ctx, client.ObjectKey{Namespace: orgNamespace, Name: subject.Name}, group); err != nil {
+				if errors.IsNotFound(err) {
+					errs = append(errs, orgGroupNotFoundError(namePath, subject.Name, orgNamespace))
+				} else {
+					errs = append(errs, field.InternalError(namePath, fmt.Errorf("failed to get Group %q: %w", subject.Name, err)))
+				}
+				continue
+			}
+			if string(group.GetUID()) != subject.UID {
+				errs = append(errs, orgGroupNotFoundError(namePath, subject.Name, orgNamespace))
+			}
+		case "User":
+			user, err := orgMemberUser(ctx, v.client, orgNamespace, subject.Name)
+			if err != nil {
+				errs = append(errs, field.InternalError(namePath, err))
+				continue
+			}
+			if user == nil || string(user.GetUID()) != subject.UID {
+				errs = append(errs, orgUserNotFoundError(namePath, subject.Name))
+			}
+		}
+	}
+	return errs
 }
