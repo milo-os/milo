@@ -1,6 +1,8 @@
 package identity
 
 import (
+	"fmt"
+
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -37,12 +39,17 @@ func Install(scheme *runtime.Scheme) {
 	// consumes this selector behind a SAR-gated REST handler, but the
 	// request never reaches it without this registration on the milo
 	// aggregator.
+	//
+	// Any other label is an error, which the apiserver returns as a 400
+	// naming the label. Returning ("", "", nil) instead would drop the term,
+	// and a selector with no terms left matches everything, so a client
+	// filtering on a label Milo doesn't know would get the full list.
 	userScopedSelector := func(label, value string) (string, string, error) {
 		switch label {
 		case "status.userUID", "metadata.name", "metadata.namespace":
 			return label, value, nil
 		default:
-			return "", "", nil
+			return "", "", fmt.Errorf("field label not supported: %s", label)
 		}
 	}
 
