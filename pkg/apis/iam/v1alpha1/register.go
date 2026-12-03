@@ -37,8 +37,6 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&ServiceAccountList{},
 		&UserPreference{},
 		&UserPreferenceList{},
-		&UserDeactivation{},
-		&UserDeactivationList{},
 		&UserInvitation{},
 		&UserInvitationList{},
 		&PlatformInvitation{},

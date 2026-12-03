@@ -22,9 +22,6 @@ resources:
   - apiextensions-reader.yaml
   - iam-user-self-manage.yaml
   - iam-user-preferences-manager.yaml
-  - iam-user-deactivations-reader.yaml
-  - iam-user-deactivations-editor.yaml
-  - iam-user-deactivations-admin.yaml
   - notification-email-reader.yaml
   - notification-email-creator.yaml
   - notification-email-admin.yaml

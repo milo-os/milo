@@ -83,10 +83,7 @@ type UserStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 
 	// State represents the current activation state of the user account from the
-	// auth provider. This field is managed exclusively by the UserDeactivation CRD
-	// and cannot be changed directly by the user. When a UserDeactivation resource
-	// is created for the user, the user is deactivated in the auth provider; when
-	// the UserDeactivation is deleted, the user is reactivated.
+	// auth provider.
 	// States:
 	//   - Active: The user can be used to authenticate.
 	//   - Inactive: The user is prohibited to be used to authenticate, and revokes all existing sessions.
