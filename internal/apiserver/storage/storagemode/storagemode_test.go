@@ -1,0 +1,173 @@
+package storagemode
+
+import (
+	"context"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/apiserver/pkg/storage"
+	"k8s.io/client-go/tools/cache"
+
+	infrav1alpha1 "go.miloapis.com/milo/pkg/apis/infrastructure/v1alpha1"
+)
+
+// countingStorage counts the calls that reach it. Its other methods are nil
+// and panic, so the guard must not call them.
+type countingStorage struct {
+	storage.Interface
+	writes, reads int
+	duringWrite   func()
+}
+
+func (s *countingStorage) Create(context.Context, string, runtime.Object, runtime.Object, uint64) error {
+	s.writes++
+	if s.duringWrite != nil {
+		s.duringWrite()
+	}
+	return nil
+}
+
+func (s *countingStorage) Delete(context.Context, string, runtime.Object, *storage.Preconditions, storage.ValidateObjectFunc, runtime.Object, storage.DeleteOptions) error {
+	s.writes++
+	return nil
+}
+
+func (s *countingStorage) GuaranteedUpdate(context.Context, string, runtime.Object, bool, *storage.Preconditions, storage.UpdateFunc, runtime.Object) error {
+	s.writes++
+	return nil
+}
+
+func (s *countingStorage) Get(context.Context, string, storage.GetOptions, runtime.Object) error {
+	s.reads++
+	return nil
+}
+
+func TestGuardRejectsWritesWhileReadOnly(t *testing.T) {
+	ctx := t.Context()
+	inner := &countingStorage{}
+	guard := &Guard{}
+	s := guardedStorage{inner, guard}
+	writes := func() []error {
+		return []error{
+			s.Create(ctx, "/k", nil, nil, 0),
+			s.Delete(ctx, "/k", nil, nil, nil, nil, storage.DeleteOptions{}),
+			s.GuaranteedUpdate(ctx, "/k", nil, false, nil, nil, nil),
+		}
+	}
+
+	for _, err := range writes() {
+		require.NoError(t, err)
+	}
+	guard.SetReadOnly(true)
+	for _, err := range writes() {
+		require.True(t, apierrors.IsTooManyRequests(err), "%v", err)
+	}
+	require.NoError(t, s.Get(ctx, "/k", storage.GetOptions{}, nil))
+	require.Equal(t, 3, inner.writes)
+	require.Equal(t, 1, inner.reads)
+	require.Zero(t, guard.WritesInFlight())
+}
+
+// A write that passed the guard counts as under way until it returns, even
+// once the storage is read-only.
+func TestGuardCountsWritesInFlight(t *testing.T) {
+	guard := &Guard{}
+	inner := &countingStorage{}
+	inner.duringWrite = func() {
+		guard.SetReadOnly(true)
+		require.Equal(t, int64(1), guard.WritesInFlight())
+	}
+	require.NoError(t, guardedStorage{inner, guard}.Create(t.Context(), "/k", nil, nil, 0))
+	require.Zero(t, guard.WritesInFlight())
+}
+
+func migration(sourceMode, destinationMode infrav1alpha1.StorageMode) *infrav1alpha1.StorageMigration {
+	return &infrav1alpha1.StorageMigration{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "m", ResourceVersion: "1"},
+		Spec: infrav1alpha1.StorageMigrationSpec{
+			Source:      infrav1alpha1.StorageMigrationEndpoint{Type: infrav1alpha1.StorageTypeEtcd},
+			Destination: infrav1alpha1.StorageMigrationEndpoint{Type: infrav1alpha1.StorageTypeCockroachDB},
+		},
+		Status: infrav1alpha1.StorageMigrationStatus{SourceMode: sourceMode, DestinationMode: destinationMode},
+	}
+}
+
+// listWatch lists and watches without streaming lists, so a fake watch needs
+// no initial events.
+type listWatch struct{ *cache.ListWatch }
+
+func (listWatch) IsWatchListSemanticsUnSupported() bool { return true }
+
+// fakeListWatch lists initial, if any, and hands out w as its watch.
+func fakeListWatch(initial *infrav1alpha1.StorageMigration, w watch.Interface) cache.ListerWatcher {
+	return listWatch{&cache.ListWatch{
+		ListFunc: func(metav1.ListOptions) (runtime.Object, error) {
+			list := &infrav1alpha1.StorageMigrationList{ListMeta: metav1.ListMeta{ResourceVersion: "1"}}
+			if initial != nil {
+				list.Items = append(list.Items, *initial)
+			}
+			return list, nil
+		},
+		WatchFunc: func(metav1.ListOptions) (watch.Interface, error) { return w, nil },
+	}}
+}
+
+func TestFollowRefusesToStartWithoutAMode(t *testing.T) {
+	for name, initial := range map[string]*infrav1alpha1.StorageMigration{
+		"missing": nil,
+		"no mode": migration("", ""),
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				guard := &Guard{}
+				err := Follow(t.Context(), fakeListWatch(initial, watch.NewFake()), "ns", "m", infrav1alpha1.StorageTypeEtcd, guard, time.Minute)
+				require.Error(t, err)
+				require.True(t, guard.ReadOnly())
+			})
+		})
+	}
+}
+
+// Each guard follows the mode the status gives its side, and keeps it when the
+// StorageMigration gives none or goes away.
+func TestFollowAppliesEachSidesMode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		initial := migration(infrav1alpha1.StorageModeReadWrite, infrav1alpha1.StorageModeReadOnly)
+		var watches []*watch.FakeWatcher
+		follow := func(side infrav1alpha1.StorageType) *Guard {
+			w, guard := watch.NewFake(), &Guard{}
+			watches = append(watches, w)
+			require.NoError(t, Follow(t.Context(), fakeListWatch(initial, w), "ns", "m", side, guard, time.Minute))
+			return guard
+		}
+		send := func(event func(w *watch.FakeWatcher)) {
+			for _, w := range watches {
+				event(w)
+			}
+			synctest.Wait()
+		}
+		source, destination := follow(infrav1alpha1.StorageTypeEtcd), follow(infrav1alpha1.StorageTypeCockroachDB)
+		require.False(t, source.ReadOnly())
+		require.True(t, destination.ReadOnly())
+
+		send(func(w *watch.FakeWatcher) {
+			w.Modify(migration(infrav1alpha1.StorageModeReadOnly, infrav1alpha1.StorageModeReadWrite))
+		})
+		require.True(t, source.ReadOnly())
+		require.False(t, destination.ReadOnly())
+
+		send(func(w *watch.FakeWatcher) { w.Modify(migration("", "")) })
+		require.True(t, source.ReadOnly())
+		require.False(t, destination.ReadOnly())
+
+		send(func(w *watch.FakeWatcher) { w.Delete(migration("", "")) })
+		require.True(t, source.ReadOnly())
+		require.False(t, destination.ReadOnly())
+	})
+}

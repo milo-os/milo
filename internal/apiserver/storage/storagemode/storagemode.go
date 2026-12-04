@@ -1,0 +1,140 @@
+// Package storagemode makes the API server's storage read-only while a
+// storage migration moves its objects.
+package storagemode
+
+import (
+	"context"
+	"sync/atomic"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apiserver/pkg/registry/generic"
+	"k8s.io/apiserver/pkg/storage"
+	"k8s.io/apiserver/pkg/storage/storagebackend"
+	"k8s.io/apiserver/pkg/storage/storagebackend/factory"
+	"k8s.io/client-go/tools/cache"
+	k8smetrics "k8s.io/component-base/metrics"
+	"k8s.io/component-base/metrics/legacyregistry"
+	"k8s.io/klog/v2"
+)
+
+var readOnlyMetric = k8smetrics.NewGauge(&k8smetrics.GaugeOpts{
+	Name:           "milo_storage_read_only",
+	Help:           "1 while the API server's storage rejects every write, the server's own included, and 0 otherwise.",
+	StabilityLevel: k8smetrics.ALPHA,
+})
+
+var writesInFlightMetric = k8smetrics.NewGauge(&k8smetrics.GaugeOpts{
+	Name: "milo_storage_writes_in_flight",
+	Help: "Writes to the API server's storage that are under way, the server's own included. Once milo_storage_read_only " +
+		"is 1 and this is 0, no write can reach the storage.",
+	StabilityLevel: k8smetrics.ALPHA,
+})
+
+var infoMetric = k8smetrics.NewGaugeVec(&k8smetrics.GaugeOpts{
+	Name: "milo_storage_info",
+	Help: "1, labelled with the API server's version and the etcd prefix it keeps shared resources under, " +
+		"which a storage migration checks are the same on both sides of the move.",
+	StabilityLevel: k8smetrics.ALPHA,
+}, []string{"version", "etcd_prefix"})
+
+func init() {
+	legacyregistry.MustRegister(readOnlyMetric, writesInFlightMetric, infoMetric)
+}
+
+// SetServerInfo exports the server's version and the etcd prefix it keeps
+// shared resources under.
+func SetServerInfo(version, etcdPrefix string) {
+	infoMetric.WithLabelValues(version, etcdPrefix).Set(1)
+}
+
+// A Guard rejects writes to the storage while it is read-only. The zero Guard
+// accepts writes.
+type Guard struct {
+	readOnly       atomic.Bool
+	writesInFlight atomic.Int64
+}
+
+// SetReadOnly makes the storage read-only or not. Writes already past the
+// guard finish.
+func (g *Guard) SetReadOnly(readOnly bool) {
+	g.readOnly.Store(readOnly)
+	if readOnly {
+		readOnlyMetric.Set(1)
+	} else {
+		readOnlyMetric.Set(0)
+	}
+}
+
+// ReadOnly reports whether the storage is read-only.
+func (g *Guard) ReadOnly() bool { return g.readOnly.Load() }
+
+// errReadOnly is a rejected write. The retry hint is in seconds.
+var errReadOnly = apierrors.NewTooManyRequests("the API server is read-only while its storage moves; retry later", 5)
+
+// WriteErr returns the error a write gets while the storage is read-only, and
+// nil otherwise.
+func (g *Guard) WriteErr() error {
+	if g.ReadOnly() {
+		return errReadOnly
+	}
+	return nil
+}
+
+// WritesInFlight returns how many writes are under way.
+func (g *Guard) WritesInFlight() int64 { return g.writesInFlight.Load() }
+
+// write returns errReadOnly while the storage is read-only, and otherwise
+// runs f, counting the write as under way until f returns. It counts the
+// write before it checks the mode, so a write that sees read-write is counted
+// by the time read-only is set. verb and key name the write in the log.
+func (g *Guard) write(verb, key string, f func() error) error {
+	g.writesInFlight.Add(1)
+	writesInFlightMetric.Inc()
+	defer func() {
+		g.writesInFlight.Add(-1)
+		writesInFlightMetric.Dec()
+	}()
+	if err := g.WriteErr(); err != nil {
+		klog.V(2).InfoS("Rejecting a write to read-only storage", "verb", verb, "key", key)
+		return err
+	}
+	return f()
+}
+
+// Decorate wraps decorate so that the storage it builds is behind the guard.
+func (g *Guard) Decorate(decorate generic.StorageDecorator) generic.StorageDecorator {
+	return func(cfg *storagebackend.ConfigForResource, resourcePrefix string, keyFunc func(runtime.Object) (string, error),
+		newFunc, newListFunc func() runtime.Object, getAttrs storage.AttrFunc, triggerFn storage.IndexerFuncs, indexers *cache.Indexers,
+	) (storage.Interface, factory.DestroyFunc, error) {
+		s, destroy, err := decorate(cfg, resourcePrefix, keyFunc, newFunc, newListFunc, getAttrs, triggerFn, indexers)
+		if err != nil {
+			return nil, nil, err
+		}
+		return guardedStorage{s, g}, destroy, nil
+	}
+}
+
+// guardedStorage is storage whose writes pass the guard first.
+type guardedStorage struct {
+	storage.Interface
+	guard *Guard
+}
+
+func (s guardedStorage) Create(ctx context.Context, key string, obj, out runtime.Object, ttl uint64) error {
+	return s.guard.write("create", key, func() error { return s.Interface.Create(ctx, key, obj, out, ttl) })
+}
+
+func (s guardedStorage) Delete(ctx context.Context, key string, out runtime.Object, preconditions *storage.Preconditions,
+	validateDeletion storage.ValidateObjectFunc, cachedExistingObject runtime.Object, opts storage.DeleteOptions) error {
+	return s.guard.write("delete", key, func() error {
+		return s.Interface.Delete(ctx, key, out, preconditions, validateDeletion, cachedExistingObject, opts)
+	})
+}
+
+func (s guardedStorage) GuaranteedUpdate(ctx context.Context, key string, destination runtime.Object, ignoreNotFound bool,
+	preconditions *storage.Preconditions, tryUpdate storage.UpdateFunc, cachedExistingObject runtime.Object) error {
+	return s.guard.write("update", key, func() error {
+		return s.Interface.GuaranteedUpdate(ctx, key, destination, ignoreNotFound, preconditions, tryUpdate, cachedExistingObject)
+	})
+}
