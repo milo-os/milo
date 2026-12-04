@@ -174,7 +174,7 @@ func TestCertificateUIDsThroughTheHandlerChain(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	guard := certidentity.NewGuard(lookup, time.Minute)
-	handler := datumfilters.ProjectRouterWithRequestInfo(DefaultBuildHandlerChain(ok, c, nil, guard), c.RequestInfoResolver)
+	handler := datumfilters.ProjectRouterWithRequestInfo(DefaultBuildHandlerChain(ok, c, nil, guard, nil), c.RequestInfoResolver)
 
 	srv := httptest.NewUnstartedServer(handler)
 	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
@@ -247,7 +247,7 @@ func TestCertificateUIDIsRemovedOutsideProjects(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	guard := certidentity.NewGuard(lookup, time.Minute)
-	handler := datumfilters.ProjectRouterWithRequestInfo(DefaultBuildHandlerChain(ok, c, nil, guard), c.RequestInfoResolver)
+	handler := datumfilters.ProjectRouterWithRequestInfo(DefaultBuildHandlerChain(ok, c, nil, guard, nil), c.RequestInfoResolver)
 
 	srv := httptest.NewUnstartedServer(handler)
 	srv.TLS = &tls.Config{ClientAuth: tls.RequestClientCert}
