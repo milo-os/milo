@@ -91,6 +91,16 @@ func (s EtcdToCockroachDB) Reset(ctx context.Context) error {
 	return nil
 }
 
+// Finish removes the marker a finished move back left in etcd, which would
+// stop the next move back. The rest of etcd stays, as it was at the copy.
+func (s EtcdToCockroachDB) Finish(ctx context.Context) (string, error) {
+	removed, err := removeMarker(ctx, s.Etcd)
+	if err != nil || !removed {
+		return "", err
+	}
+	return "removed the marker of an earlier move back from etcd", nil
+}
+
 // timedCount returns how many objects objects yields, and how long reading
 // them took, to the millisecond.
 func timedCount(objects iter.Seq2[cockroach.Object, error]) (int, time.Duration, error) {
@@ -256,10 +266,22 @@ func (s CockroachDBToEtcd) SyncLeasesToSource(ctx context.Context) error {
 // Reset removes the marker of a copy into etcd. The copied objects stay, and a
 // later copy writes over them.
 func (s CockroachDBToEtcd) Reset(ctx context.Context) error {
-	if _, err := s.Etcd.Delete(ctx, markerKey); err != nil {
-		return fmt.Errorf("remove the copy's marker from etcd: %w", err)
+	_, err := removeMarker(ctx, s.Etcd)
+	return err
+}
+
+// Finish empties CockroachDB, whose objects etcd now holds, so the next move
+// from etcd can import into it, and removes the copy's marker from etcd,
+// which would stop the next move back.
+func (s CockroachDBToEtcd) Finish(ctx context.Context) (string, error) {
+	removed, err := cockroach.EmptyDatabase(ctx, s.DSN)
+	if err != nil {
+		return "", fmt.Errorf("empty CockroachDB: %w", err)
 	}
-	return nil
+	if _, err := removeMarker(ctx, s.Etcd); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("removed %d objects and the revision floor from CockroachDB, and the copy's marker from etcd", removed), nil
 }
 
 // compacted tells an operator when etcd no longer holds revision rev, which a

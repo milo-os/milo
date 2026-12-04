@@ -198,6 +198,16 @@ func readMarker(ctx context.Context, kv clientv3.KV) (etcdMarker, bool, error) {
 	return m, true, nil
 }
 
+// removeMarker removes the copy's marker from etcd, and reports whether there
+// was one.
+func removeMarker(ctx context.Context, kv clientv3.KV) (bool, error) {
+	resp, err := kv.Delete(ctx, markerKey)
+	if err != nil {
+		return false, fmt.Errorf("remove the copy's marker from etcd: %w", err)
+	}
+	return resp.Deleted > 0, nil
+}
+
 func writeMarker(ctx context.Context, kv clientv3.KV, m etcdMarker) error {
 	data, err := json.Marshal(m)
 	if err != nil {

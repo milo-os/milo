@@ -138,8 +138,12 @@ const (
 	PhaseCheck StorageMigrationPhase = "Check"
 	// PhaseAllowWrites makes the destination servers read-write.
 	PhaseAllowWrites StorageMigrationPhase = "AllowWrites"
-	// PhaseFinish marks the move done. Gate it to watch the destination's
-	// servers for a while first.
+	// PhaseFinish removes what the move left behind that would stop the next
+	// one, and marks the move done. A move to CockroachDB removes the marker
+	// an earlier move back left in etcd. A move back to etcd empties
+	// CockroachDB, so the next move can import into it. Gate it to watch the
+	// destination's servers for a while first, while CockroachDB still holds
+	// its objects.
 	PhaseFinish StorageMigrationPhase = "Finish"
 )
 
