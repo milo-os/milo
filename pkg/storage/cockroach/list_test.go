@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -176,4 +177,36 @@ func TestListRejectsResourceVersionPastEveryRevision(t *testing.T) {
 			require.True(t, apierrors.IsBadRequest(err), "%v", err)
 		})
 	}
+}
+
+// Lists past the cap wait for a slot while gets still read, so a get never
+// waits behind a wave of lists for a connection.
+func TestListsPastTheCapWaitWhileGetsRead(t *testing.T) {
+	ctx, s := testSetup(t)
+	pod := createPod(ctx, t, s, "foo")
+	key := "/pods/test-ns/foo"
+	for range cap(s.b.lists) {
+		require.NoError(t, s.b.lists.take(ctx))
+	}
+	held := cap(s.b.lists)
+	t.Cleanup(func() {
+		for range held {
+			s.b.lists.give()
+		}
+	})
+
+	got := &example.Pod{}
+	require.NoError(t, s.Get(ctx, key, storage.GetOptions{}, got))
+	require.Equal(t, pod.ResourceVersion, got.ResourceVersion)
+
+	short, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	err := s.GetList(short, "/pods/", storage.ListOptions{Predicate: storage.Everything, Recursive: true}, &example.PodList{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	s.b.lists.give()
+	held--
+	list := &example.PodList{}
+	require.NoError(t, s.GetList(ctx, "/pods/", storage.ListOptions{Predicate: storage.Everything, Recursive: true}, list))
+	require.Len(t, list.Items, 1)
 }

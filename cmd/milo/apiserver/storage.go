@@ -38,6 +38,7 @@ type storageOptions struct {
 	groupCommit   bool
 	projectWrites int
 	transactions  int
+	lists         int
 	admissionWait time.Duration
 	replayWindow  time.Duration
 	replayEvents  int
@@ -77,6 +78,7 @@ func (o *storageOptions) addFlags(fs *pflag.FlagSet) {
 
 	fs.BoolVar(&o.groupCommit, "cockroachdb-group-commit", o.groupCommit, "Commit concurrent writes to the same project in one transaction, which raises how fast a busy project can write. A write with nothing to batch commits right away. Turn this off to rule batching out while debugging.")
 	fs.IntVar(&o.projectWrites, "cockroachdb-max-project-writes-in-flight", o.projectWrites, "Maximum number of writes to one project in progress at a time. Further writes wait up to --cockroachdb-write-admission-wait, then fail with 429 Too Many Requests. If unset, the limit is 256.")
+	fs.IntVar(&o.lists, "cockroachdb-max-lists-in-flight", o.lists, "Maximum number of lists reading from CockroachDB at a time on this server, each holding a connection while it decodes its rows. Further lists wait for their turn for as long as their request lasts, while gets and writes still find a connection. Defaults to half of --cockroachdb-max-conns, 32 with the default pool of 64.")
 	fs.IntVar(&o.transactions, "cockroachdb-max-transactions-in-flight", o.transactions, "Maximum number of write transactions in progress at a time on this server. With group commit, one transaction can carry many writes. Further transactions wait up to --cockroachdb-write-admission-wait, then fail with 429 Too Many Requests. Defaults to three quarters of --cockroachdb-max-conns, 48 with the default pool of 64.")
 	fs.DurationVar(&o.admissionWait, "cockroachdb-write-admission-wait", o.admissionWait, "How long a write waits for a free slot under either in-flight limit before it fails with 429 Too Many Requests.")
 
@@ -101,8 +103,8 @@ func (o storageOptions) validate() error {
 		if o.maxConns < 1 {
 			return fmt.Errorf("--cockroachdb-max-conns must be at least 1, got %d", o.maxConns)
 		}
-		if o.projectWrites < 0 || o.transactions < 0 {
-			return fmt.Errorf("CockroachDB write limits cannot be negative")
+		if o.projectWrites < 0 || o.transactions < 0 || o.lists < 0 {
+			return fmt.Errorf("CockroachDB write and list limits cannot be negative")
 		}
 		if o.watchFeed != watchFeedChangefeed && o.watchFeed != watchFeedKafka {
 			return fmt.Errorf("--cockroachdb-watch-feed must be %s or %s, got %q", watchFeedChangefeed, watchFeedKafka, o.watchFeed)
@@ -172,6 +174,7 @@ func (o storageOptions) open(ctx context.Context) (generic.StorageDecorator, fun
 		cockroach.MaxConns(o.maxConns),
 		cockroach.MaxProjectWritesInFlight(o.projectWrites),
 		cockroach.MaxTransactionsInFlight(o.transactions),
+		cockroach.MaxListsInFlight(o.lists),
 		cockroach.AdmissionWait(o.admissionWait),
 		cockroach.WatchReplay(o.replayWindow, o.replayEvents),
 		cockroach.WatchLagReadiness(o.lagReadiness),

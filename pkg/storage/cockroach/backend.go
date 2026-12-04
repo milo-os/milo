@@ -34,6 +34,7 @@ type Backend struct {
 	committer    committer
 	sweeper      *sweeper
 	lagReadiness time.Duration
+	lists        listSlots
 	stops        []func()
 }
 
@@ -44,6 +45,7 @@ type options struct {
 	maxConns                    int32
 	groupCommit                 bool
 	projectWrites, transactions int
+	lists                       int
 	admissionWait               time.Duration
 	lagReadiness                time.Duration
 	hub                         hubConfig
@@ -107,6 +109,15 @@ func MaxTransactionsInFlight(n int) Option {
 	return func(o *options) { o.transactions = n }
 }
 
+// MaxListsInFlight caps the lists holding a connection at once in this
+// process, so gets and writes always find one, even when every client lists
+// at once, as after a storage move. A list past the cap waits for a slot for
+// as long as its request lasts. Zero keeps the default of half the pool's
+// connections.
+func MaxListsInFlight(n int) Option {
+	return func(o *options) { o.lists = n }
+}
+
 // AdmissionWait sets how long a write past either cap waits for a slot before
 // it gets 429 Too Many Requests. Zero keeps the default of 1s.
 func AdmissionWait(d time.Duration) Option {
@@ -148,7 +159,7 @@ const (
 )
 
 func (o options) validate() error {
-	if o.maxConns < 0 || o.projectWrites < 0 || o.transactions < 0 || o.lagReadiness < 0 || o.backstopInterval < 0 {
+	if o.maxConns < 0 || o.projectWrites < 0 || o.transactions < 0 || o.lists < 0 || o.lagReadiness < 0 || o.backstopInterval < 0 {
 		return errors.New("cockroach storage: connection and write limits and the lag limit cannot be negative")
 	}
 	if o.admissionWait < 0 || o.hub.replay.window < 0 || o.hub.replay.events < 0 {
@@ -216,6 +227,7 @@ func Open(ctx context.Context, dsn string, opts ...Option) (*Backend, error) {
 		floor:        floor,
 		revTS:        revisionTimestamps{c: cache.NewExpiring(), window: o.hub.replay.window},
 		lagReadiness: o.lagReadiness,
+		lists:        make(listSlots, max(1, cmp.Or(o.lists, int(cfg.MaxConns)/2))),
 	}
 	b.onClose(pool.Close)
 	poolMetrics.watch(pool)

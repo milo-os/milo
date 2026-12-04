@@ -151,6 +151,22 @@ var (
 		},
 	)
 	// The buckets resolve the low milliseconds, where most operations land.
+	listAdmissions = k8smetrics.NewCounterVec(
+		&k8smetrics.CounterOpts{
+			Name: "cockroachstorage_list_admissions_total",
+			Help: "Lists by whether they took a connection slot at once (admitted), after waiting (waited), " +
+				"or gave up waiting when their request ended (canceled)",
+			StabilityLevel: k8smetrics.ALPHA,
+		},
+		[]string{"result"},
+	)
+	listAdmissionWait = k8smetrics.NewCounter(
+		&k8smetrics.CounterOpts{
+			Name:           "cockroachstorage_list_admission_wait_seconds_total",
+			Help:           "Time lists spent waiting for a connection slot",
+			StabilityLevel: k8smetrics.ALPHA,
+		},
+	)
 	dbOperations = k8smetrics.NewHistogramVec(
 		&k8smetrics.HistogramOpts{
 			Name:           "cockroachstorage_db_operation_seconds",
@@ -188,7 +204,7 @@ var (
 )
 
 func init() {
-	legacyregistry.MustRegister(feedLag, kafkaBehind, delivery, batchSize, batchWait, expiredObjects, purgedTombstones, queuedTombstones, droppedTombstones, writeAdmissions, feedRestarts, watchEvents, pendingEvents, recentEvents,
+	legacyregistry.MustRegister(feedLag, kafkaBehind, delivery, batchSize, batchWait, expiredObjects, purgedTombstones, queuedTombstones, droppedTombstones, writeAdmissions, listAdmissions, listAdmissionWait, feedRestarts, watchEvents, pendingEvents, recentEvents,
 		recentEventBytes, dbOperations, dbErrors, retries, openWatchers, closedWatchers, bookmarks, feedWaits)
 	legacyregistry.CustomMustRegister(poolMetrics)
 }
