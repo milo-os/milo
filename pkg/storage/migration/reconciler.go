@@ -65,6 +65,11 @@ type Stores interface {
 	Preflight(ctx context.Context) (string, error)
 	// Reset removes the destination's copy, so a move can start over.
 	Reset(ctx context.Context) error
+	// SyncLeasesToDestination makes the destination hold exactly the
+	// source's Leases, and SyncLeasesToSource the other way. Each runs while
+	// neither side takes Lease writes.
+	SyncLeasesToDestination(ctx context.Context) error
+	SyncLeasesToSource(ctx context.Context) error
 }
 
 // A StorageMigrationReconciler runs the phases of a StorageMigration, one per
@@ -241,6 +246,13 @@ func (r *StorageMigrationReconciler) undo(ctx context.Context, m *infrav1alpha1.
 	}
 	if wait, err := r.leaseWriters(ctx, m, deploymentKey(m, m.Spec.Destination), false, 0); err != nil || wait > 0 {
 		return wait, err
+	}
+	// Once the source takes writes again, its Leases are newer than the
+	// destination's, so the sync back runs only before.
+	if meta.IsStatusConditionTrue(m.Status.Conditions, infrav1alpha1.ConditionLeasesMoved) && m.Status.SourceMode != infrav1alpha1.StorageModeReadWrite {
+		if err := r.Stores.SyncLeasesToSource(ctx); err != nil {
+			return 0, err
+		}
 	}
 	if err := r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
 		m.Status.SourceMode = infrav1alpha1.StorageModeReadWrite
@@ -553,10 +565,22 @@ func (r *StorageMigrationReconciler) switchServers(ctx context.Context, m *infra
 	if wait, err := r.leaseWriters(ctx, m, deploymentKey(m, m.Spec.Source), false, 0); err != nil || wait > 0 {
 		return wait, err
 	}
-	if err := r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
-		m.Status.DestinationMode = infrav1alpha1.StorageModeReadOnlyExceptLeases
-	}); err != nil {
-		return 0, err
+	// The source's Leases are final now, and the destination's are as the copy
+	// left them. Syncing again once the destination takes Lease writes would
+	// undo those.
+	if !meta.IsStatusConditionTrue(m.Status.Conditions, infrav1alpha1.ConditionLeasesMoved) {
+		if err := r.Stores.SyncLeasesToDestination(ctx); err != nil {
+			return 0, err
+		}
+		if err := r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
+			m.Status.DestinationMode = infrav1alpha1.StorageModeReadOnlyExceptLeases
+			meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
+				Type: infrav1alpha1.ConditionLeasesMoved, Status: metav1.ConditionTrue, Reason: "Synced",
+				Message: "The destination holds the source's Leases and takes Lease writes", ObservedGeneration: m.Generation,
+			})
+		}); err != nil {
+			return 0, err
+		}
 	}
 	if wait, err := r.leaseWriters(ctx, m, deploymentKey(m, m.Spec.Destination), true, int(m.Status.SourceReplicas)); err != nil || wait > 0 {
 		return wait, err
@@ -698,6 +722,9 @@ func (r *StorageMigrationReconciler) check(ctx context.Context, m *infrav1alpha1
 	if err != nil {
 		return err
 	}
+	// Lease writes raise the source's revision until Switch stops them, and
+	// every revision a client saw on the source has to stay below the floor.
+	// Check runs after Switch, so this sees the last of them.
 	if rev >= m.Status.RevisionFloor {
 		return needsOperator("the source's revision %d reached the floor %d", rev, m.Status.RevisionFloor)
 	}

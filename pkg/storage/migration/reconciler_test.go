@@ -46,6 +46,18 @@ type fakeStores struct {
 	resets       int
 	diffs        []Difference
 	preflightErr error
+	// syncs are the sides Leases were synced to, in order.
+	syncs []string
+}
+
+func (s *fakeStores) SyncLeasesToDestination(context.Context) error {
+	s.syncs = append(s.syncs, "destination")
+	return nil
+}
+
+func (s *fakeStores) SyncLeasesToSource(context.Context) error {
+	s.syncs = append(s.syncs, "source")
+	return nil
 }
 
 func (s *fakeStores) SourceRevision(context.Context) (int64, error) {
@@ -626,10 +638,13 @@ func TestReconcileSwitchHandsLeasesOver(t *testing.T) {
 	f.leaseWriters(sourceServers, false, 1)
 	m = step()
 	require.Equal(t, infrav1alpha1.StorageModeReadOnly, m.Status.DestinationMode, "a Lease write is still under way on the source")
+	require.Empty(t, f.stores.syncs)
 
 	f.leaseWriters(sourceServers, false, 0)
 	m = step()
+	require.Equal(t, []string{"destination"}, f.stores.syncs, "the source's final Leases reach the destination before it takes Lease writes")
 	require.Equal(t, infrav1alpha1.StorageModeReadOnlyExceptLeases, m.Status.DestinationMode)
+	require.True(t, meta.IsStatusConditionTrue(m.Status.Conditions, infrav1alpha1.ConditionLeasesMoved))
 	require.False(t, done(m, infrav1alpha1.PhaseSwitch))
 	f.requireSelectors(t, shared)
 
@@ -637,14 +652,17 @@ func TestReconcileSwitchHandsLeasesOver(t *testing.T) {
 	m = step()
 	require.True(t, done(m, infrav1alpha1.PhaseSwitch))
 	f.requireSelectors(t, serverLabels[destinationServers])
+	require.Equal(t, []string{"destination"}, f.stores.syncs, "no sync once the destination takes Lease writes")
 }
 
-// An abort during Switch stops the destination's Lease writes and points
-// the Services back at the source before the source takes writes again.
+// An abort during Switch stops the destination's Lease writes, points the
+// Services back at the source and syncs the destination's Leases back before
+// the source takes writes again.
 func TestReconcileAbortsDuringSwitch(t *testing.T) {
 	f := newFixture(t, func(m *infrav1alpha1.StorageMigration) {
 		doneThrough(infrav1alpha1.PhaseStart)(m)
 		m.Status.SourceMode, m.Status.DestinationMode = infrav1alpha1.StorageModeReadOnly, infrav1alpha1.StorageModeReadOnlyExceptLeases
+		meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{Type: infrav1alpha1.ConditionLeasesMoved, Status: metav1.ConditionTrue, Reason: "Synced"})
 		m.Spec.Abort = true
 	})
 	f.startDestination(t, 3)
@@ -660,11 +678,33 @@ func TestReconcileAbortsDuringSwitch(t *testing.T) {
 	require.Equal(t, infrav1alpha1.StorageModeReadOnly, m.Status.DestinationMode)
 	require.Equal(t, infrav1alpha1.StorageModeReadOnly, m.Status.SourceMode, "the destination's servers still take Lease writes")
 	f.requireSelectors(t, serverLabels[sourceServers])
+	require.Empty(t, f.stores.syncs)
 
 	f.followModes(t)
 	_, err = f.reconcile(t)
 	require.NoError(t, err)
 	require.Equal(t, infrav1alpha1.StorageModeReadWrite, f.get(t).Status.SourceMode)
+	require.Equal(t, []string{"source"}, f.stores.syncs)
+
+	_, err = f.reconcile(t)
+	require.NoError(t, err)
+	require.Equal(t, []string{"source"}, f.stores.syncs, "no sync back once the source takes writes")
+}
+
+// An abort before the destination took Lease writes leaves the source's
+// Leases alone, since the destination's are older.
+func TestReconcileAbortsBeforeLeasesMove(t *testing.T) {
+	f := newFixture(t, func(m *infrav1alpha1.StorageMigration) {
+		doneThrough(infrav1alpha1.PhaseStart)(m)
+		m.Spec.Abort = true
+	})
+	for range 3 {
+		_, err := f.reconcile(t)
+		require.NoError(t, err)
+		f.followModes(t)
+	}
+	require.Equal(t, infrav1alpha1.StorageModeReadWrite, f.get(t).Status.SourceMode)
+	require.Empty(t, f.stores.syncs)
 }
 
 // Once Switch is done, an abort changes nothing and says to go back instead.

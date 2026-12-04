@@ -188,23 +188,49 @@ finish_move() {
 # renew_deadline is leader election's default renew deadline, in seconds.
 renew_deadline=10
 
+# lease_request METHOD PATH [BODY] sends a request for the Leases in the
+# default namespace through the Service, and prints its status.
+lease_request() {
+  k exec probe -- sh -c 'curl -s -o /dev/null -w "%{http_code}" --cacert /certs/serving.crt -H "Authorization: Bearer $(cat /certs/token)" \
+    -X "$0" -H "Content-Type: application/json" ${2:+-d "$2"} "https://milo-apiserver.milo.svc:6443/apis/coordination.k8s.io/v1/namespaces/default/leases$1"' "$@"
+}
+
+# create_lease_while_frozen NAME waits at the Switch gate, where writes other
+# than to Leases are held, creates the Lease NAME, and lifts the gate.
+create_lease_while_frozen() {
+  wait_condition Start True
+  [ "$(lease_request POST "" "{\"metadata\": {\"name\": \"$1\"}}")" = 201 ] || fail "couldn't create the Lease $1 while writes were held"
+  set_gates "$2"
+}
+
+# require_lease NAME checks the Lease NAME exists.
+require_lease() {
+  [ "$(lease_request GET "/$1")" = 200 ] || fail "the Lease $1, created while writes were held, is gone after the move"
+}
+
 forward() {
-  step "move from etcd to CockroachDB"
-  start_move Etcd CockroachDB 100000 '[ReadOnly]'
-  set_gates '[]'
+  step "move from etcd to CockroachDB, creating a Lease while writes are held"
+  start_move Etcd CockroachDB 100000 '[ReadOnly, Switch]'
+  set_gates '["Switch"]'
+  local lease; lease=frozen-$(date +%s)
+  create_lease_while_frozen "$lease" '[]'
   finish_move Ready milo-cockroachdb forward
+  require_lease "$lease"
 }
 
 back() {
-  step "pre-raise etcd's revision, then move back to etcd behind a Finish gate"
+  step "pre-raise etcd's revision, then move back to etcd behind a Finish gate, creating a Lease while writes are held"
   run_milo raise cutover raise-revision --etcd-servers=http://etcd:2379 --etcd-prefix=/datum-core \
     "--cockroachdb-dsn=$dsn" --margin=5000
-  start_move CockroachDB Etcd 1000 '[ReadOnly, Finish]'
-  set_gates '["Finish"]'
+  start_move CockroachDB Etcd 1000 '[ReadOnly, Switch, Finish]'
+  set_gates '["Switch", "Finish"]'
+  local lease; lease=frozen-$(date +%s)
+  create_lease_while_frozen "$lease" '["Finish"]'
   wait_condition AllowWrites True
   [ "$(k get job cutover -o jsonpath='{.status.active}')" = 1 ] || fail "the Job didn't wait at the Finish gate"
   set_gates '[]'
   finish_move Ready milo-etcd back
+  require_lease "$lease"
 }
 
 reset_cockroachdb() {
