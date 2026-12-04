@@ -220,6 +220,20 @@ spec:
     volumeMounts: [{name: certs, mountPath: /certs}]
   volumes: [{name: certs, secret: {secretName: milo-certs}}]
 ---
+# Holds a Lease with client-go's leader election over one connection through
+# the Service, as a controller does, and exits if it loses it.
+apiVersion: v1
+kind: Pod
+metadata: {name: leader, namespace: milo}
+spec:
+  containers:
+  - name: leader
+    image: milo:cutover
+    imagePullPolicy: Never
+    command: [/leader]
+    volumeMounts: [{name: certs, mountPath: /certs}]
+  volumes: [{name: certs, secret: {secretName: milo-certs}}]
+---
 # The etcd backup. Preflight requires a recent Job from this CronJob.
 apiVersion: v1
 kind: Namespace

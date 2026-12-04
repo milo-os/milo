@@ -20,7 +20,8 @@ build_image() {
   step "build the image"
   mkdir -p "$work"
   (cd "$repo" && GOOS=linux GOARCH="$(go env GOARCH)" CGO_ENABLED=0 go build -o "$work/milo" ./cmd/milo)
-  printf 'FROM gcr.io/distroless/static\nCOPY milo /milo\nENTRYPOINT ["/milo"]\n' > "$work/Dockerfile"
+  (cd "$repo" && GOOS=linux GOARCH="$(go env GOARCH)" CGO_ENABLED=0 go build -o "$work/leader" ./test/storage-cutover/leader)
+  printf 'FROM gcr.io/distroless/static\nCOPY milo leader /\nENTRYPOINT ["/milo"]\n' > "$work/Dockerfile"
   docker build -q -t milo:cutover "$work" >/dev/null
 }
 
@@ -70,6 +71,7 @@ deploy() {
   k wait --for=condition=Complete job/cockroachdb-schema --timeout=180s >/dev/null
   k rollout status deployment/milo-etcd --timeout=180s >/dev/null
   k wait --for=condition=Ready pod/probe --timeout=120s >/dev/null
+  wait_leading
   label_crd_like_flux organizations.resourcemanager.miloapis.com
 }
 
@@ -139,10 +141,20 @@ backup() {
   kubectl -n etcd-system wait --for=condition=Complete job/manual-backup --timeout=120s >/dev/null
 }
 
+leader_restarts() { k get pod leader -o jsonpath='{.status.containerStatuses[0].restartCount}'; }
+
+# wait_leading waits until the leader pod holds its Lease.
+wait_leading() {
+  for _ in $(seq 60); do k logs leader 2>/dev/null | grep -q 'started leading' && return; sleep 1; done
+  fail "the leader pod never started leading"
+}
+
 # start_move SOURCE DESTINATION BUFFER GATES starts a move and waits for its
-# Preflight. It sets move_start, the time the move leaves its first gate.
+# Preflight. It sets move_start, the time the move leaves its first gate, and
+# restarts, the leader pod's restarts so far.
 start_move() {
   backup
+  restarts=$(leader_restarts)
   storage_migration "$@"
   start_job
   wait_condition Preflight True 120
@@ -151,9 +163,9 @@ start_move() {
 
 # finish_move CONDITION SERVERS NAME waits for the Job and the CONDITION, then
 # checks both Services select the SERVERS Deployment's servers and have
-# endpoints, writes resume, no probe read failed since move_start, and the
-# probe's Lease went less than renew_deadline seconds without a renewal. It
-# keeps the probe log as probe-NAME.log.
+# endpoints, writes resume, no probe read failed since move_start, the
+# probe's Lease went less than renew_deadline seconds without a renewal, and
+# the leader pod kept its Lease. It keeps the probe log as probe-NAME.log.
 finish_move() {
   k wait --for=condition=Complete job/cutover --timeout=300s >/dev/null || fail "the cutover Job did not complete"
   wait_condition "$1" True 30
@@ -183,6 +195,9 @@ finish_move() {
     END { print gap + 0 }' "$log")
   echo "  the Lease went at most ${gap}s without a renewal"
   [ "$gap" -lt "$renew_deadline" ] || fail "the Lease went ${gap}s without a renewal, past leader election's ${renew_deadline}s deadline"
+  [ "$(leader_restarts)" = "$restarts" ] ||
+    fail "the leader pod lost its Lease during the move: $(k logs leader --previous 2>/dev/null | tail -3 | tr '\n' ' ')"
+  echo "  the leader pod kept its Lease"
 }
 
 # renew_deadline is leader election's default renew deadline, in seconds.
@@ -231,12 +246,18 @@ back() {
   set_gates '[]'
   finish_move Ready milo-etcd back
   require_lease "$lease"
+  require_cockroachdb_empty
 }
 
-reset_cockroachdb() {
-  step "empty CockroachDB"
-  run_milo reset cutover reset-cockroachdb "--cockroachdb-dsn=$dsn" --confirm-database=defaultdb
+# require_cockroachdb_empty checks the move back's Finish emptied CockroachDB.
+require_cockroachdb_empty() {
+  local rows; rows=$(k exec deploy/cockroachdb -- ./cockroach sql --insecure --format=csv \
+    -e 'SELECT (SELECT count(*) FROM defaultdb.objects) + (SELECT count(*) FROM defaultdb.etcd_import_revision_floor)' | tail -1)
+  [ "$rows" = 0 ] || fail "CockroachDB still holds $rows rows after the move back"
+  echo "  $(condition_message Finish)"
 }
+
+condition_message() { k get storagemigration m -o jsonpath="{.status.conditions[?(@.type==\"$1\")].message}"; }
 
 abort() {
   step "move from etcd to CockroachDB, and abort it at the Switch gate"
@@ -255,9 +276,9 @@ main() {
   make_certs
   deploy
   case "${1:-all}" in
-    all) forward; back; reset_cockroachdb; abort; forward ;;
-    forward | back | abort | reset_cockroachdb) "$1" ;;
-    *) fail "unknown scenario $1; use all, forward, back, abort or reset_cockroachdb" ;;
+    all) forward; back; abort; forward; back ;;
+    forward | back | abort) "$1" ;;
+    *) fail "unknown scenario $1; use all, forward, back or abort" ;;
   esac
   echo "PASS. The cluster stays up: kind delete cluster --name $cluster"
 }
