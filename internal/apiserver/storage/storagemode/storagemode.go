@@ -109,6 +109,11 @@ func (g *Guard) LeaseWrites() bool { return !g.leasesReadOnly.Load() }
 // errReadOnly is a rejected write. The retry hint is in seconds.
 var errReadOnly = apierrors.NewTooManyRequests("the API server is read-only while its storage moves; retry later", 5)
 
+// errLeasesReadOnly is a rejected write to a Lease. Lease writes stop only
+// while a move hands them to the other side's servers, which takes seconds,
+// and leader election has to renew within its deadline.
+var errLeasesReadOnly = apierrors.NewTooManyRequests("the API server's Leases are moving to other servers; retry", 1)
+
 // WriteErr returns the error a write other than to a Lease gets while the
 // storage is read-only, and nil otherwise.
 func (g *Guard) WriteErr() error {
@@ -124,15 +129,16 @@ func (g *Guard) WritesInFlight() int64 { return g.writesInFlight.Load() }
 // LeaseWritesInFlight returns how many writes to Leases are under way.
 func (g *Guard) LeaseWritesInFlight() int64 { return g.leaseWritesInFlight.Load() }
 
-// write returns errReadOnly while the storage rejects the write, a write to a
+// write returns errReadOnly, or errLeasesReadOnly for a Lease, while the storage rejects the write, a write to a
 // Lease when lease is set, and otherwise runs f, counting the write as under
 // way until f returns. It counts the write before it checks the mode, so a
 // write that sees it accepted is counted by the time it no longer would be.
 // verb and key name the write in the log.
 func (g *Guard) write(lease bool, verb, key string, f func() error) error {
-	inFlight, metric, rejected := &g.writesInFlight, writesInFlightMetric, g.ReadOnly
+	inFlight, metric, rejected, rejection := &g.writesInFlight, writesInFlightMetric, g.ReadOnly, errReadOnly
 	if lease {
-		inFlight, metric, rejected = &g.leaseWritesInFlight, leaseWritesInFlightMetric, func() bool { return !g.LeaseWrites() }
+		inFlight, metric, rejection = &g.leaseWritesInFlight, leaseWritesInFlightMetric, errLeasesReadOnly
+		rejected = func() bool { return !g.LeaseWrites() }
 	}
 	inFlight.Add(1)
 	metric.Inc()
@@ -142,7 +148,7 @@ func (g *Guard) write(lease bool, verb, key string, f func() error) error {
 	}()
 	if rejected() {
 		klog.V(2).InfoS("Rejecting a write to read-only storage", "verb", verb, "key", key)
-		return errReadOnly
+		return rejection
 	}
 	return f()
 }
