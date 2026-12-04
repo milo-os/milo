@@ -124,20 +124,16 @@ func (w *watcher) run(from int64, initialEvents, endBookmark bool) {
 
 	var items []runtime.Object
 	if initialEvents {
-		if from > 0 {
-			current, err := w.s.GetCurrentResourceVersion(w.ctx)
-			if err != nil {
-				w.sendError(err)
-				return
-			}
-			if uint64(from) > current {
-				w.sendError(storage.NewTooLargeResourceVersionError(uint64(from), current, 1))
-				return
-			}
-		}
+		// The list reads the current state, and its revision tells whether
+		// the watch asked for a later one, so no separate read of the
+		// revision is needed.
 		res, err := w.list()
 		if err != nil {
 			w.sendError(err)
+			return
+		}
+		if from > res.rev {
+			w.sendError(storage.NewTooLargeResourceVersionError(uint64(from), uint64(res.rev), 1))
 			return
 		}
 		items, from = res.items, res.rev
