@@ -234,14 +234,14 @@ type querier interface {
 }
 
 // counterSQL selects the project's current revision, which is its counter or
-// initialRevision before its first write.
+// the floor, $2, before its first write.
 const counterSQL = `COALESCE((SELECT rv FROM objects WHERE project = $1 AND key = ''), $2)`
 
-// currentRevision returns project's last revision, or initialRevision before
-// its first write.
-func currentRevision(ctx context.Context, q querier, project string) (int64, error) {
+// currentRevision returns project's last revision, or the floor before its
+// first write.
+func (b *Backend) currentRevision(ctx context.Context, project string) (int64, error) {
 	var rev int64
-	err := q.QueryRow(ctx, `SELECT `+counterSQL, project, initialRevision).Scan(&rev)
+	err := b.pool.QueryRow(ctx, `SELECT `+counterSQL, project, b.floor).Scan(&rev)
 	return rev, err
 }
 
@@ -254,8 +254,8 @@ const keySQL = `SELECT key, rv, deleted, value FROM objects WHERE project = $1 A
 
 // collectKeys reads keysSQL's rows and returns the project's current revision
 // and its live rows.
-func collectKeys(rows pgx.Rows) (int64, map[string]*row, error) {
-	current := int64(initialRevision)
+func (b *Backend) collectKeys(rows pgx.Rows) (int64, map[string]*row, error) {
+	current := b.floor
 	live := map[string]*row{}
 	var r row
 	var deleted bool
@@ -293,7 +293,7 @@ func (b *Backend) tryCommitBatch(ctx context.Context, project string, batch writ
 	begin.Queue(`BEGIN ISOLATION LEVEL SERIALIZABLE`)
 	begin.Queue(keysSQL+` FOR UPDATE`, project, batch.keys).Query(func(rows pgx.Rows) error {
 		var err error
-		counter, live, err = collectKeys(rows)
+		counter, live, err = b.collectKeys(rows)
 		return err
 	})
 	if err := conn.SendBatch(ctx, &begin).Close(); err != nil {

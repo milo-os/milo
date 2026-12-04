@@ -1,0 +1,142 @@
+package cockroach
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"iter"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/apiserver/pkg/apis/example"
+	"k8s.io/apiserver/pkg/storage"
+	"k8s.io/apiserver/pkg/storage/value"
+)
+
+// Imported objects keep their etcd revisions, and every project, imported or
+// new, continues from the floor. Revisions below the floor are gone, and the
+// feed, which replays the import, still releases the first write after it.
+func TestImportFromEtcd(t *testing.T) {
+	ctx := t.Context()
+	testBackend(t)
+	dsn, drop, err := createDatabase(ctx, baseDSN, fmt.Sprintf("milo_import_test_%d", time.Now().UnixNano()))
+	require.NoError(t, err)
+	t.Cleanup(drop)
+	require.NoError(t, Migrate(ctx, dsn))
+
+	const floor = 1000
+	imported := []Object{
+		{Key: "/pods/test-ns/s", Revision: 50, Value: storedPod(t, "/datum-core/pods/test-ns/s", "s")},
+		{Project: "copied", Key: "/pods/test-ns/a", Revision: 100, Value: storedPod(t, "/projects/copied/pods/test-ns/a", "a")},
+		{Project: "copied", Key: "/pods/test-ns/b", Revision: 205, Value: storedPod(t, "/projects/copied/pods/test-ns/b", "b")},
+	}
+	require.NoError(t, CheckImportTarget(ctx, dsn))
+	require.NoError(t, ImportFromEtcd(ctx, dsn, floor, seqOf(imported)))
+	require.ErrorContains(t, ImportFromEtcd(ctx, dsn, floor, seqOf(imported)), "already finished")
+	require.ErrorContains(t, CheckImportTarget(ctx, dsn), "already finished")
+	require.NoError(t, ResetImport(ctx, dsn))
+	require.NoError(t, CheckImportTarget(ctx, dsn), "a reset import leaves the database as before")
+	require.NoError(t, ImportFromEtcd(ctx, dsn, floor, seqOf(imported)))
+	var read []Object
+	for o, err := range ReadObjects(ctx, dsn) {
+		require.NoError(t, err)
+		read = append(read, o)
+	}
+	require.Equal(t, imported, read)
+	highest, err := HighestRevision(ctx, dsn)
+	require.NoError(t, err)
+	require.Equal(t, int64(floor), highest, "with no writes, every project is at the floor")
+
+	b, err := Open(ctx, dsn, testOptions())
+	require.NoError(t, err)
+	t.Cleanup(b.Close)
+	require.NoError(t, b.hub.waitReady(ctx))
+	copied := newTestStore(t, b, keyBound(testConfig("copied"), "/projects/copied"))
+	shared := newTestStore(t, b, keyBound(testConfig(""), "/datum-core"))
+	fresh := newTestStore(t, b, testConfig("fresh"))
+
+	got := &example.Pod{}
+	require.NoError(t, copied.Get(ctx, "/pods/test-ns/a", storage.GetOptions{}, got))
+	require.Equal(t, "100", got.ResourceVersion)
+	require.NoError(t, shared.Get(ctx, "/pods/test-ns/s", storage.GetOptions{}, got))
+	require.Equal(t, "50", got.ResourceVersion)
+	for _, s := range []testStore{copied, fresh} {
+		current, err := s.GetCurrentResourceVersion(ctx)
+		require.NoError(t, err)
+		require.Equal(t, uint64(floor), current)
+	}
+
+	gone := nextEvent(t, watchFrom(ctx, t, copied, "205"))
+	require.Equal(t, watch.Error, gone.Type)
+	require.True(t, apierrors.IsResourceExpired(apierrors.FromObject(gone.Object)), "%v", gone.Object)
+	err = copied.GetList(ctx, "/pods/", storage.ListOptions{
+		ResourceVersion: "205", ResourceVersionMatch: metav1.ResourceVersionMatchExact, Predicate: storage.Everything, Recursive: true,
+	}, &example.PodList{})
+	require.True(t, apierrors.IsResourceExpired(err), "%v", err)
+
+	w := watchFrom(ctx, t, copied, fmt.Sprint(floor))
+	rv := "100"
+	require.NoError(t, copied.Delete(ctx, "/pods/test-ns/a", &example.Pod{}, &storage.Preconditions{ResourceVersion: &rv}, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{}))
+	require.Equal(t, fmt.Sprint(floor+1), requireDeleted(t, w, "a", rv))
+	require.Equal(t, fmt.Sprint(floor+1), createPod(ctx, t, fresh, "c").ResourceVersion)
+	highest, err = HighestRevision(ctx, dsn)
+	require.NoError(t, err)
+	require.Equal(t, int64(floor+1), highest)
+	require.ErrorContains(t, ResetImport(ctx, dsn), "have written")
+	b.Close()
+	removed, err := EmptyDatabase(ctx, dsn)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), removed, "s, b and c are left; a was deleted")
+	require.NoError(t, CheckImportTarget(ctx, dsn), "an emptied database takes an import again")
+	expiring, err := ExpiringObjects(ctx, dsn)
+	require.NoError(t, err)
+	require.Zero(t, expiring)
+}
+
+// storedPod is a pod's value as keyBoundTransformer stores it under etcdKey.
+func storedPod(t *testing.T, etcdKey, name string) []byte {
+	t.Helper()
+	data, err := runtime.Encode(testCodec(), &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test-ns"}})
+	require.NoError(t, err)
+	return append([]byte(etcdKey), data...)
+}
+
+// keyBound is c with the etcd prefix pathPrefix and a keyBoundTransformer.
+func keyBound(c Config, pathPrefix string) Config {
+	c.PathPrefix, c.Transformer = pathPrefix, keyBoundTransformer{}
+	return c
+}
+
+// keyBoundTransformer reads a value only under the etcd key it was stored
+// under, as encryption at rest authenticates it, so a copied value is readable
+// only if the store derives the same etcd key.
+type keyBoundTransformer struct{}
+
+func (keyBoundTransformer) TransformFromStorage(_ context.Context, data []byte, c value.Context) ([]byte, bool, error) {
+	rest, ok := bytes.CutPrefix(data, c.AuthenticatedData())
+	if !ok {
+		return nil, false, fmt.Errorf("the value was not stored under %q", c.AuthenticatedData())
+	}
+	return rest, false, nil
+}
+
+func (keyBoundTransformer) TransformToStorage(_ context.Context, data []byte, c value.Context) ([]byte, error) {
+	return append(slices.Clone(c.AuthenticatedData()), data...), nil
+}
+
+func seqOf(objects []Object) iter.Seq2[Object, error] {
+	return func(yield func(Object, error) bool) {
+		for _, o := range objects {
+			if !yield(o, nil) {
+				return
+			}
+		}
+	}
+}

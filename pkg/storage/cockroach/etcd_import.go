@@ -1,0 +1,257 @@
+package cockroach
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"iter"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// An Object is a live object as the storage keeps it: its project, "" for
+// shared resources, its key within the project, its revision and its stored
+// value, which the transformer has already encoded.
+type Object struct {
+	Project  string
+	Key      string
+	Revision int64
+	Value    []byte
+}
+
+// importBatch is how many objects one import transaction writes.
+const importBatch = 500
+
+// withPool connects to the database at dsn for the length of f.
+func withPool(ctx context.Context, dsn string, f func(*pgxpool.Pool) error) error {
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return fmt.Errorf("connect to cockroachdb: %w", err)
+	}
+	defer pool.Close()
+	return f(pool)
+}
+
+// ImportFromEtcd writes objects copied from etcd into the database at dsn,
+// keeping their revisions, then sets floor as every project's revision before
+// its first write. floor must be above every etcd revision a client can hold,
+// so that the API servers answer those revisions with 410 Gone. It refuses a
+// database that API servers have written to or that an import has finished
+// in. An import that fails can run again, and the copy has to be compared with
+// etcd afterwards, since a retry with other objects leaves the first one's
+// behind.
+func ImportFromEtcd(ctx context.Context, dsn string, floor int64, objects iter.Seq2[Object, error]) error {
+	return withPool(ctx, dsn, func(pool *pgxpool.Pool) error {
+		if err := checkImportTarget(ctx, pool); err != nil {
+			return err
+		}
+		var batch upsertRows
+		var project string
+		flush := func() error {
+			if len(batch.keys) == 0 {
+				return nil
+			}
+			_, err := pool.Exec(ctx, importSQL, project, batch.keys, batch.revs, batch.values)
+			batch = upsertRows{}
+			if err != nil {
+				return fmt.Errorf("import objects of project %q: %w", project, err)
+			}
+			return nil
+		}
+		for o, err := range objects {
+			switch {
+			case err != nil:
+				return err
+			case o.Key == "":
+				return fmt.Errorf("object in project %q has no key", o.Project)
+			case o.Revision <= 0 || o.Revision >= floor:
+				return fmt.Errorf("object %q in project %q has revision %d, outside 1 to the floor %d", o.Key, o.Project, o.Revision, floor)
+			}
+			if o.Project != project || len(batch.keys) == importBatch {
+				if err := flush(); err != nil {
+					return err
+				}
+				project = o.Project
+			}
+			batch.add(o.Key, o.Revision, false, o.Value)
+		}
+		if err := flush(); err != nil {
+			return err
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO etcd_import_revision_floor VALUES ($1)`, floor); err != nil {
+			return fmt.Errorf("set the revision floor: %w", err)
+		}
+		return nil
+	})
+}
+
+// CheckImportTarget fails unless the database at dsn is one an import from
+// etcd can write to: its schema is current, and no import finished in it and
+// no API server wrote to it.
+func CheckImportTarget(ctx context.Context, dsn string) error {
+	if err := checkSchema(ctx, dsn); err != nil {
+		return err
+	}
+	return withPool(ctx, dsn, func(pool *pgxpool.Pool) error { return checkImportTarget(ctx, pool) })
+}
+
+// ResetImport removes what an import from etcd wrote to the database at dsn,
+// its objects and its floor, so an import can run again. It refuses a
+// database API servers have written to.
+func ResetImport(ctx context.Context, dsn string) error {
+	return withPool(ctx, dsn, func(pool *pgxpool.Pool) error {
+		var written bool
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM objects WHERE key = '')`).Scan(&written); err != nil {
+			return fmt.Errorf("check the database: %w", err)
+		}
+		if written {
+			return errors.New("API servers have written to this database, so it holds more than an import")
+		}
+		return emptyTables(ctx, pool)
+	})
+}
+
+// EmptyDatabase removes every object from the database at dsn, and its floor,
+// even objects API servers wrote, and returns how many live objects it
+// removed. Run it only once no API server uses the database, such as after a
+// move back to etcd, so a later move can import into it.
+func EmptyDatabase(ctx context.Context, dsn string) (int64, error) {
+	var live int64
+	err := withPool(ctx, dsn, func(pool *pgxpool.Pool) error {
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM objects WHERE key <> '' AND NOT deleted`).Scan(&live); err != nil {
+			return fmt.Errorf("count the objects: %w", err)
+		}
+		return emptyTables(ctx, pool)
+	})
+	return live, err
+}
+
+// emptyTables removes every object and the revision floor.
+func emptyTables(ctx context.Context, pool *pgxpool.Pool) error {
+	if _, err := pool.Exec(ctx, `TRUNCATE objects, expirations`); err != nil {
+		return fmt.Errorf("remove the objects: %w", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM etcd_import_revision_floor WHERE true`); err != nil {
+		return fmt.Errorf("remove the revision floor: %w", err)
+	}
+	return nil
+}
+
+// ExpiringObjects returns how many live objects in the database at dsn
+// expire, which etcd would need leases for.
+func ExpiringObjects(ctx context.Context, dsn string) (int64, error) {
+	var n int64
+	err := withPool(ctx, dsn, func(pool *pgxpool.Pool) error {
+		err := pool.QueryRow(ctx, `SELECT count(*) FROM expirations AS e
+			JOIN objects AS o ON o.project = e.project AND o.key = e.key AND o.rv = e.rv AND NOT o.deleted`).Scan(&n)
+		if err != nil {
+			return fmt.Errorf("count expiring objects: %w", err)
+		}
+		return nil
+	})
+	return n, err
+}
+
+// importSQL writes one project's objects, passed as one array per column. It
+// writes no counter row, so every project reads as at the floor.
+const importSQL = `UPSERT INTO objects (project, key, rv, value)
+	SELECT $1, k, r, v FROM unnest($2::STRING[], $3::INT8[], $4::BYTES[]) AS w (k, r, v)`
+
+// checkImportTarget refuses a database with a revision floor, or with a
+// counter row, which only API servers write.
+func checkImportTarget(ctx context.Context, pool *pgxpool.Pool) error {
+	var floored, written bool
+	err := pool.QueryRow(ctx, `SELECT
+		EXISTS (SELECT 1 FROM etcd_import_revision_floor),
+		EXISTS (SELECT 1 FROM objects WHERE key = '')`).Scan(&floored, &written)
+	switch {
+	case err != nil:
+		return fmt.Errorf("check the database is empty: %w", err)
+	case floored:
+		return errors.New("an import from etcd already finished in this database")
+	case written:
+		return errors.New("API servers have written to this database")
+	}
+	return nil
+}
+
+// ReadObjects returns every live object in the database at dsn, ordered by
+// project and key, in one consistent read.
+func ReadObjects(ctx context.Context, dsn string) iter.Seq2[Object, error] {
+	return func(yield func(Object, error) bool) {
+		err := withPool(ctx, dsn, func(pool *pgxpool.Pool) error {
+			rows, _ := pool.Query(ctx, `SELECT project, key, rv, value FROM objects WHERE key <> '' AND NOT deleted ORDER BY project, key`)
+			defer rows.Close()
+			for rows.Next() {
+				var o Object
+				if err := rows.Scan(&o.Project, &o.Key, &o.Revision, &o.Value); err != nil {
+					return err
+				}
+				if !yield(o, nil) {
+					return nil
+				}
+			}
+			return rows.Err()
+		})
+		if err != nil {
+			yield(Object{}, err)
+		}
+	}
+}
+
+// HighestRevision returns the highest revision any project in the database at
+// dsn has issued, or the floor, which every project without a write is at,
+// when that is higher. A client can hold no higher revision.
+func HighestRevision(ctx context.Context, dsn string) (int64, error) {
+	var floor, highest int64
+	err := withPool(ctx, dsn, func(pool *pgxpool.Pool) error {
+		var err error
+		if floor, err = readRevisionFloor(ctx, pool); err != nil {
+			return err
+		}
+		if err := pool.QueryRow(ctx, `SELECT COALESCE(max(rv), 0) FROM objects WHERE key = ''`).Scan(&highest); err != nil {
+			return fmt.Errorf("read the highest revision: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return max(highest, floor), nil
+}
+
+// ImportedRevisionFloor returns the floor an import from etcd set in the
+// database at dsn, and whether one did.
+func ImportedRevisionFloor(ctx context.Context, dsn string) (floor int64, imported bool, err error) {
+	err = withPool(ctx, dsn, func(pool *pgxpool.Pool) error {
+		floor, imported, err = importedRevisionFloor(ctx, pool)
+		return err
+	})
+	return floor, imported, err
+}
+
+func importedRevisionFloor(ctx context.Context, pool *pgxpool.Pool) (int64, bool, error) {
+	rows, _ := pool.Query(ctx, `SELECT revision_before_first_write FROM etcd_import_revision_floor`)
+	floors, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	switch {
+	case err != nil:
+		return 0, false, fmt.Errorf("read the revision floor: %w", err)
+	case len(floors) > 1:
+		return 0, false, fmt.Errorf("etcd_import_revision_floor holds %d floors, and an import sets one", len(floors))
+	case len(floors) == 1:
+		return floors[0], true, nil
+	default:
+		return 0, false, nil
+	}
+}
+
+// readRevisionFloor returns every project's revision before its first write:
+// the floor an import from etcd set, or initialRevision without one.
+func readRevisionFloor(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
+	floor, imported, err := importedRevisionFloor(ctx, pool)
+	if err != nil || imported {
+		return floor, err
+	}
+	return initialRevision, nil
+}

@@ -18,14 +18,16 @@ import (
 	"k8s.io/apimachinery/pkg/util/cache"
 )
 
-// initialRevision is a project's revision before its first write. Kubernetes
-// reserves 0 to mean any revision.
+// initialRevision is a project's revision before its first write, unless an
+// import from etcd set a floor. Kubernetes reserves 0 to mean any revision.
 const initialRevision = 1
 
 // A Backend is the database connection and the background work that every
 // store in the process shares. It is safe for concurrent use.
 type Backend struct {
-	pool         *pgxpool.Pool
+	pool *pgxpool.Pool
+	// floor is every project's revision before its first write.
+	floor        int64
 	revTS        revisionTimestamps
 	hub          *hub
 	feed         *feed
@@ -198,6 +200,11 @@ func Open(ctx context.Context, dsn string, opts ...Option) (*Backend, error) {
 		pool.Close()
 		return nil, err
 	}
+	floor, err := readRevisionFloor(ctx, pool)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
 	if o.kafka == nil {
 		if _, err := listFeedNodes(ctx, pool); err != nil {
 			pool.Close()
@@ -206,13 +213,14 @@ func Open(ctx context.Context, dsn string, opts ...Option) (*Backend, error) {
 	}
 	b := &Backend{
 		pool:         pool,
+		floor:        floor,
 		revTS:        revisionTimestamps{c: cache.NewExpiring(), window: o.hub.replay.window},
 		lagReadiness: o.lagReadiness,
 	}
 	b.onClose(pool.Close)
 	poolMetrics.watch(pool)
 	b.onClose(func() { poolMetrics.forget(pool) })
-	b.hub = newHub(b.revTS, o.hub)
+	b.hub = newHub(b.revTS, o.hub, floor)
 	var source changefeedSource
 	var balancer *feedBalancer
 	if o.kafka != nil {

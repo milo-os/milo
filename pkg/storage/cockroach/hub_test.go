@@ -144,8 +144,11 @@ func TestDecodeFeedMessage(t *testing.T) {
 // memoryHub is a hub with no feed, which tests drive by hand.
 func memoryHub() *hub { return memoryHubWith(defaultHubConfig()) }
 
-func memoryHubWith(config hubConfig) *hub {
-	h := newHub(revisionTimestamps{c: cache.NewExpiring(), window: time.Minute}, config)
+func memoryHubWith(config hubConfig) *hub { return memoryHubAt(config, initialRevision) }
+
+// memoryHubAt is memoryHubWith for a database whose projects start at floor.
+func memoryHubAt(config hubConfig, floor int64) *hub {
+	h := newHub(revisionTimestamps{c: cache.NewExpiring(), window: time.Minute}, config, floor)
 	h.reset(nil)
 	return h
 }
@@ -254,6 +257,20 @@ func TestHubRecordsCommitTimesInReleaseOrder(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, batch, ts)
 	}
+}
+
+// A feed that replays an import from etcd delivers objects below the floor,
+// with no counter row. The hub releases none of them, and the first write
+// after the import still goes out.
+func TestHubSkipsObjectsBelowTheFloor(t *testing.T) {
+	h := memoryHubAt(defaultHubConfig(), 1000)
+	_, sub := subscribe(t, h, everything, 1000)
+	for _, rev := range []int64{100, 205} {
+		require.NoError(t, h.write(&feedRow{Project: "project", Key: fmt.Sprintf("/pods/%d", rev), RV: rev}, nil, committedAt(rev)))
+	}
+	arrive(t, h, 1001, 1001)
+	require.Equal(t, int64(1001), (<-sub.in).rev)
+	require.Equal(t, 0, h.heldBackBytes)
 }
 
 func TestHubResetEndsWatches(t *testing.T) {
