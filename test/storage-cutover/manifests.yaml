@@ -1,0 +1,244 @@
+# The storage cutover test in kind: etcd, CockroachDB, an etcd-backed Milo the
+# Service selects, a CockroachDB-backed Milo scaled to none, the RBAC the
+# servers and the cutover Job need, and a probe that writes and reads through
+# the Service. run.sh creates the milo namespace, the certificates Secret and
+# each scenario's StorageMigration and Job.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: etcd, namespace: milo}
+spec:
+  selector: {matchLabels: {app: etcd}}
+  template:
+    metadata: {labels: {app: etcd}}
+    spec:
+      containers:
+      - name: etcd
+        image: quay.io/coreos/etcd:v3.6.4
+        command: [etcd, --listen-client-urls=http://0.0.0.0:2379, --advertise-client-urls=http://etcd:2379, --data-dir=/tmp/etcd]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: etcd, namespace: milo}
+spec: {selector: {app: etcd}, ports: [{port: 2379}]}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: cockroachdb, namespace: milo}
+spec:
+  selector: {matchLabels: {app: cockroachdb}}
+  template:
+    metadata: {labels: {app: cockroachdb}}
+    spec:
+      containers:
+      - name: cockroachdb
+        image: cockroachdb/cockroach:v26.4.0
+        # Advertise the pod's address, which the API servers' watch feeds dial.
+        args: [start-single-node, --insecure, "--advertise-addr=$(POD_IP)"]
+        env: [{name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}]
+        readinessProbe: {httpGet: {path: "/health?ready=1", port: 8080}, periodSeconds: 2}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: cockroachdb, namespace: milo}
+spec: {selector: {app: cockroachdb}, ports: [{port: 26257}]}
+---
+# The Services that reach Milo, shaped like production's: both select the
+# name every Milo server shares. Start narrows them to the source's servers,
+# and Switch moves them to the destination's.
+apiVersion: v1
+kind: Service
+metadata: {name: milo-apiserver, namespace: milo}
+spec: {selector: {app.kubernetes.io/name: milo-apiserver}, ports: [{port: 6443}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: milo-apiserver-passthrough, namespace: milo}
+spec: {selector: {app.kubernetes.io/name: milo-apiserver}, ports: [{port: 6443}]}
+---
+# Milo's servers read their mode from the StorageMigration.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: milo-apiserver, namespace: milo}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: milo-apiserver, namespace: milo}
+rules:
+- apiGroups: [infrastructure.miloapis.com]
+  resources: [storagemigrations]
+  verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: milo-apiserver, namespace: milo}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: milo-apiserver}
+subjects: [{kind: ServiceAccount, name: milo-apiserver, namespace: milo}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: milo-etcd, namespace: milo}
+spec:
+  replicas: 2
+  selector: {matchLabels: &etcd {app.kubernetes.io/name: milo-apiserver, app.kubernetes.io/part-of: milo-control-plane}}
+  template:
+    metadata: {labels: *etcd}
+    spec:
+      serviceAccountName: milo-apiserver
+      terminationGracePeriodSeconds: 10
+      containers:
+      - name: milo
+        image: milo:cutover
+        imagePullPolicy: Never
+        args:
+        - apiserver
+        - --secure-port=6443
+        - --tls-cert-file=/certs/serving.crt
+        - --tls-private-key-file=/certs/serving.key
+        - --token-auth-file=/certs/tokens.csv
+        - --client-ca-file=/certs/client-ca.crt
+        - --authorization-mode=RBAC
+        - --service-account-key-file=/certs/sa.key
+        - --service-account-signing-key-file=/certs/sa.key
+        - --service-account-issuer=https://cutover-kind.invalid
+        - --etcd-servers=http://etcd:2379
+        - --etcd-prefix=/datum-core
+        - --shutdown-delay-duration=10s
+        - --storage-migration=milo/m
+        readinessProbe: {httpGet: {path: /readyz, port: 6443, scheme: HTTPS}, periodSeconds: 2}
+        volumeMounts: [{name: certs, mountPath: /certs}]
+      volumes: [{name: certs, secret: {secretName: milo-certs}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: milo-cockroachdb, namespace: milo}
+spec:
+  replicas: 0
+  selector: {matchLabels: &cockroachdb {app.kubernetes.io/name: milo-apiserver, app.kubernetes.io/instance: milo-cockroachdb}}
+  template:
+    metadata: {labels: *cockroachdb}
+    spec:
+      serviceAccountName: milo-apiserver
+      terminationGracePeriodSeconds: 30
+      containers:
+      - name: milo
+        image: milo:cutover
+        imagePullPolicy: Never
+        args:
+        - apiserver
+        - --secure-port=6443
+        - --tls-cert-file=/certs/serving.crt
+        - --tls-private-key-file=/certs/serving.key
+        - --token-auth-file=/certs/tokens.csv
+        - --client-ca-file=/certs/client-ca.crt
+        - --authorization-mode=RBAC
+        - --service-account-key-file=/certs/sa.key
+        - --service-account-signing-key-file=/certs/sa.key
+        - --service-account-issuer=https://cutover-kind.invalid
+        - --etcd-prefix=/datum-core
+        - --shutdown-delay-duration=10s
+        - --storage-engine=cockroachdb
+        - --cockroachdb-dsn=postgresql://root@cockroachdb:26257/defaultdb?sslmode=disable
+        - --storage-migration=milo/m
+        readinessProbe: {httpGet: {path: /readyz, port: 6443, scheme: HTTPS}, periodSeconds: 2}
+        volumeMounts: [{name: certs, mountPath: /certs}]
+      volumes: [{name: certs, secret: {secretName: milo-certs}}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: cockroachdb-schema, namespace: milo}
+spec:
+  backoffLimit: 20
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: migrate
+        image: milo:cutover
+        imagePullPolicy: Never
+        args: [storage, migrate, "--cockroachdb-dsn=postgresql://root@cockroachdb:26257/defaultdb?sslmode=disable"]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: cutover, namespace: milo}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: cutover, namespace: milo}
+rules:
+- apiGroups: [infrastructure.miloapis.com]
+  resources: [storagemigrations]
+  verbs: [get, list, watch]
+- apiGroups: [infrastructure.miloapis.com]
+  resources: [storagemigrations/status]
+  verbs: [update]
+- apiGroups: [apps]
+  resources: [deployments]
+  verbs: [get, patch]
+- apiGroups: [""]
+  resources: [services]
+  verbs: [get, patch]
+- apiGroups: [""]
+  resources: [pods]
+  verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: cutover, namespace: milo}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: cutover}
+subjects: [{kind: ServiceAccount, name: cutover, namespace: milo}]
+---
+# Writes and reads through the Service every half second, logging each
+# result, so the write pause and any failed read show.
+apiVersion: v1
+kind: Pod
+metadata: {name: probe, namespace: milo}
+spec:
+  containers:
+  - name: probe
+    image: curlimages/curl:8.11.1
+    command: [sh, -c]
+    args:
+    - |
+      status() {
+        curl -s -o /dev/null -w '%{http_code}' --max-time 5 --cacert /certs/serving.crt \
+          -H "Authorization: Bearer $(cat /certs/token)" "$@"
+      }
+      api=https://milo-apiserver.milo.svc:6443/api/v1/namespaces
+      i=0
+      while true; do
+        i=$((i+1))
+        w=$(status -H 'Content-Type: application/json' -d "{\"metadata\":{\"name\":\"probe-$i\"}}" $api)
+        r=$(status "$api?limit=1")
+        echo "$(date -u +%H:%M:%S) write=$w read=$r"
+        sleep 0.5
+      done
+    volumeMounts: [{name: certs, mountPath: /certs}]
+  volumes: [{name: certs, secret: {secretName: milo-certs}}]
+---
+# The etcd backup. Preflight requires a recent Job from this CronJob.
+apiVersion: v1
+kind: Namespace
+metadata: {name: etcd-system}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: etcd-backup, namespace: etcd-system}
+spec:
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers: [{name: backup, image: busybox:1.36, command: [sh, -c, "echo backed up"]}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: cutover-backups, namespace: etcd-system}
+rules: [{apiGroups: [batch], resources: [jobs], verbs: [list]}]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: cutover-backups, namespace: etcd-system}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: cutover-backups}
+subjects: [{kind: ServiceAccount, name: cutover, namespace: milo}]
