@@ -10,6 +10,8 @@ Resource Types:
 
 - [ProjectControlPlane](#projectcontrolplane)
 
+- [StorageMigration](#storagemigration)
+
 
 
 
@@ -168,6 +170,574 @@ with respect to the current state of the instance.<br/>
           <br/>
             <i>Format</i>: int64<br/>
             <i>Minimum</i>: 0<br/>
+        </td>
+        <td>false</td>
+      </tr></tbody>
+</table>
+
+## StorageMigration
+<sup><sup>[↩ Parent](#infrastructuremiloapiscomv1alpha1 )</sup></sup>
+
+
+
+
+
+
+StorageMigration is a move of the API server's objects between storages.
+API servers started with one follow the mode its status gives their side.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+      <td><b>apiVersion</b></td>
+      <td>string</td>
+      <td>infrastructure.miloapis.com/v1alpha1</td>
+      <td>true</td>
+      </tr>
+      <tr>
+      <td><b>kind</b></td>
+      <td>string</td>
+      <td>StorageMigration</td>
+      <td>true</td>
+      </tr>
+      <tr>
+      <td><b><a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#objectmeta-v1-meta">metadata</a></b></td>
+      <td>object</td>
+      <td>Refer to the Kubernetes API documentation for the fields of the `metadata` field.</td>
+      <td>true</td>
+      </tr><tr>
+        <td><b><a href="#storagemigrationspec">spec</a></b></td>
+        <td>object</td>
+        <td>
+          StorageMigrationSpec defines a move of the API server's objects from one
+storage to another.<br/>
+          <br/>
+            <i>Validations</i>:<li>self.source.type != self.destination.type: source and destination must be different storage types</li>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b><a href="#storagemigrationstatus">status</a></b></td>
+        <td>object</td>
+        <td>
+          StorageMigrationStatus defines the observed state of a StorageMigration.<br/>
+        </td>
+        <td>false</td>
+      </tr></tbody>
+</table>
+
+
+### StorageMigration.spec
+<sup><sup>[↩ Parent](#storagemigration)</sup></sup>
+
+
+
+StorageMigrationSpec defines a move of the API server's objects from one
+storage to another.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b><a href="#storagemigrationspecdestination">destination</a></b></td>
+        <td>object</td>
+        <td>
+          Destination is the storage the move ends on.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>revisionBuffer</b></td>
+        <td>integer</td>
+        <td>
+          RevisionBuffer is how far above the source's revision at the freeze the
+destination's revisions start. It has to exceed how far the source's
+revision can move until no server on the source is left.<br/>
+          <br/>
+            <i>Validations</i>:<li>self == oldSelf: revisionBuffer is immutable</li>
+            <i>Format</i>: int64<br/>
+            <i>Minimum</i>: 1<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b><a href="#storagemigrationspecservicerefsindex">serviceRefs</a></b></td>
+        <td>[]object</td>
+        <td>
+          ServiceRefs are the Services that route to the API servers. Start narrows
+each to the source Deployment's labels before the destination's servers
+start, and Switch moves each to the destination Deployment's labels.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b><a href="#storagemigrationspecsource">source</a></b></td>
+        <td>object</td>
+        <td>
+          Source is the storage the move starts from.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>abort</b></td>
+        <td>boolean</td>
+        <td>
+          Abort undoes a move that hasn't reached Switch: the source's servers go
+back to read-write, the destination's stop, and the destination's copy is
+removed. Once Switch is done, going back is a StorageMigration the other
+way.<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b><a href="#storagemigrationspecetcdbackup">etcdBackup</a></b></td>
+        <td>object</td>
+        <td>
+          EtcdBackup is the etcd backup Preflight requires a recent copy of. An
+operator runs it just before the move.<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>gates</b></td>
+        <td>[]enum</td>
+        <td>
+          Gates are phases the move doesn't start until they're removed.<br/>
+          <br/>
+            <i>Enum</i>: Preflight, ReadOnly, Copy, Start, Switch, Drain, Check, AllowWrites, Finish<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>startTimeout</b></td>
+        <td>string</td>
+        <td>
+          StartTimeout is how long Start waits for the destination's servers to
+be ready before the move aborts on its own, so servers that never start
+don't hold writes. A Start that fails waits for an operator instead, and
+0 waits without a limit.<br/>
+          <br/>
+            <i>Default</i>: 5m<br/>
+        </td>
+        <td>false</td>
+      </tr></tbody>
+</table>
+
+
+### StorageMigration.spec.destination
+<sup><sup>[↩ Parent](#storagemigrationspec)</sup></sup>
+
+
+
+Destination is the storage the move ends on.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b><a href="#storagemigrationspecdestinationdeploymentref">deploymentRef</a></b></td>
+        <td>object</td>
+        <td>
+          DeploymentRef is the Deployment of the API servers on this side.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>type</b></td>
+        <td>enum</td>
+        <td>
+          Type is the storage on this side.<br/>
+          <br/>
+            <i>Enum</i>: Etcd, CockroachDB<br/>
+        </td>
+        <td>true</td>
+      </tr></tbody>
+</table>
+
+
+### StorageMigration.spec.destination.deploymentRef
+<sup><sup>[↩ Parent](#storagemigrationspecdestination)</sup></sup>
+
+
+
+DeploymentRef is the Deployment of the API servers on this side.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b>name</b></td>
+        <td>string</td>
+        <td>
+          <br/>
+        </td>
+        <td>true</td>
+      </tr></tbody>
+</table>
+
+
+### StorageMigration.spec.serviceRefs[index]
+<sup><sup>[↩ Parent](#storagemigrationspec)</sup></sup>
+
+
+
+ObjectReference names an object in the StorageMigration's namespace.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b>name</b></td>
+        <td>string</td>
+        <td>
+          <br/>
+        </td>
+        <td>true</td>
+      </tr></tbody>
+</table>
+
+
+### StorageMigration.spec.source
+<sup><sup>[↩ Parent](#storagemigrationspec)</sup></sup>
+
+
+
+Source is the storage the move starts from.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b><a href="#storagemigrationspecsourcedeploymentref">deploymentRef</a></b></td>
+        <td>object</td>
+        <td>
+          DeploymentRef is the Deployment of the API servers on this side.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>type</b></td>
+        <td>enum</td>
+        <td>
+          Type is the storage on this side.<br/>
+          <br/>
+            <i>Enum</i>: Etcd, CockroachDB<br/>
+        </td>
+        <td>true</td>
+      </tr></tbody>
+</table>
+
+
+### StorageMigration.spec.source.deploymentRef
+<sup><sup>[↩ Parent](#storagemigrationspecsource)</sup></sup>
+
+
+
+DeploymentRef is the Deployment of the API servers on this side.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b>name</b></td>
+        <td>string</td>
+        <td>
+          <br/>
+        </td>
+        <td>true</td>
+      </tr></tbody>
+</table>
+
+
+### StorageMigration.spec.etcdBackup
+<sup><sup>[↩ Parent](#storagemigrationspec)</sup></sup>
+
+
+
+EtcdBackup is the etcd backup Preflight requires a recent copy of. An
+operator runs it just before the move.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b>cronJobName</b></td>
+        <td>string</td>
+        <td>
+          CronJobName is the CronJob's name. A Job it owns, scheduled or created
+from it by hand, counts once it completes.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>maxAge</b></td>
+        <td>string</td>
+        <td>
+          MaxAge is how long before Preflight such a Job may have completed.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>namespace</b></td>
+        <td>string</td>
+        <td>
+          Namespace is the CronJob's namespace.<br/>
+        </td>
+        <td>true</td>
+      </tr></tbody>
+</table>
+
+
+### StorageMigration.status
+<sup><sup>[↩ Parent](#storagemigration)</sup></sup>
+
+
+
+StorageMigrationStatus defines the observed state of a StorageMigration.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b><a href="#storagemigrationstatusconditionsindex">conditions</a></b></td>
+        <td>[]object</td>
+        <td>
+          Conditions report the move's progress, one per phase.<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>destinationMode</b></td>
+        <td>enum</td>
+        <td>
+          DestinationMode is the mode API servers on the destination storage
+follow.<br/>
+          <br/>
+            <i>Enum</i>: ReadWrite, ReadOnly<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>revision</b></td>
+        <td>integer</td>
+        <td>
+          Revision is the source's revision once its servers were read-only with
+no write under way. The copy reads the source at it.<br/>
+          <br/>
+            <i>Format</i>: int64<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>revisionFloor</b></td>
+        <td>integer</td>
+        <td>
+          RevisionFloor is where the destination's revisions start, Revision plus
+RevisionBuffer, once the copy has set it.<br/>
+          <br/>
+            <i>Format</i>: int64<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b><a href="#storagemigrationstatusserversindex">servers</a></b></td>
+        <td>[]object</td>
+        <td>
+          Servers are the API servers the move last read, on either side.<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>sourceMode</b></td>
+        <td>enum</td>
+        <td>
+          SourceMode is the mode API servers on the source storage follow. A
+server started with this StorageMigration waits for it before serving.<br/>
+          <br/>
+            <i>Enum</i>: ReadWrite, ReadOnly<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>sourceReplicas</b></td>
+        <td>integer</td>
+        <td>
+          SourceReplicas is how many servers the source had when the destination's
+started, which is how many the destination starts.<br/>
+          <br/>
+            <i>Format</i>: int32<br/>
+        </td>
+        <td>false</td>
+      </tr></tbody>
+</table>
+
+
+### StorageMigration.status.conditions[index]
+<sup><sup>[↩ Parent](#storagemigrationstatus)</sup></sup>
+
+
+
+Condition contains details for one aspect of the current state of this API Resource.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b>lastTransitionTime</b></td>
+        <td>string</td>
+        <td>
+          lastTransitionTime is the last time the condition transitioned from one status to another.
+This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.<br/>
+          <br/>
+            <i>Format</i>: date-time<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>message</b></td>
+        <td>string</td>
+        <td>
+          message is a human readable message indicating details about the transition.
+This may be an empty string.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>reason</b></td>
+        <td>string</td>
+        <td>
+          reason contains a programmatic identifier indicating the reason for the condition's last transition.
+Producers of specific condition types may define expected values and meanings for this field,
+and whether the values are considered a guaranteed API.
+The value should be a CamelCase string.
+This field may not be empty.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>status</b></td>
+        <td>enum</td>
+        <td>
+          status of the condition, one of True, False, Unknown.<br/>
+          <br/>
+            <i>Enum</i>: True, False, Unknown<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>type</b></td>
+        <td>string</td>
+        <td>
+          type of condition in CamelCase or in foo.example.com/CamelCase.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>observedGeneration</b></td>
+        <td>integer</td>
+        <td>
+          observedGeneration represents the .metadata.generation that the condition was set based upon.
+For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+with respect to the current state of the instance.<br/>
+          <br/>
+            <i>Format</i>: int64<br/>
+            <i>Minimum</i>: 0<br/>
+        </td>
+        <td>false</td>
+      </tr></tbody>
+</table>
+
+
+### StorageMigration.status.servers[index]
+<sup><sup>[↩ Parent](#storagemigrationstatus)</sup></sup>
+
+
+
+StorageMigrationServer is what an API server last reported about its
+storage.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b>deployment</b></td>
+        <td>string</td>
+        <td>
+          Deployment is the Deployment the server belongs to.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>name</b></td>
+        <td>string</td>
+        <td>
+          Name is the server's pod.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>readOnly</b></td>
+        <td>boolean</td>
+        <td>
+          ReadOnly is whether the server's storage rejects writes.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>writesInFlight</b></td>
+        <td>integer</td>
+        <td>
+          WritesInFlight is how many writes the server had under way.<br/>
+          <br/>
+            <i>Format</i>: int64<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>version</b></td>
+        <td>string</td>
+        <td>
+          Version is the server's version.<br/>
         </td>
         <td>false</td>
       </tr></tbody>

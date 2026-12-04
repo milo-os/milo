@@ -1,0 +1,343 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: storagemigrations.infrastructure.miloapis.com
+spec:
+  group: infrastructure.miloapis.com
+  names:
+    kind: StorageMigration
+    listKind: StorageMigrationList
+    plural: storagemigrations
+    singular: storagemigration
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.source.type
+      name: Source
+      type: string
+    - jsonPath: .status.sourceMode
+      name: Source Mode
+      type: string
+    - jsonPath: .spec.destination.type
+      name: Destination
+      type: string
+    - jsonPath: .status.destinationMode
+      name: Destination Mode
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          StorageMigration is a move of the API server's objects between storages.
+          API servers started with one follow the mode its status gives their side.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              StorageMigrationSpec defines a move of the API server's objects from one
+              storage to another.
+            properties:
+              abort:
+                description: |-
+                  Abort undoes a move that hasn't reached Switch: the source's servers go
+                  back to read-write, the destination's stop, and the destination's copy is
+                  removed. Once Switch is done, going back is a StorageMigration the other
+                  way.
+                type: boolean
+              destination:
+                description: Destination is the storage the move ends on.
+                properties:
+                  deploymentRef:
+                    description: DeploymentRef is the Deployment of the API servers
+                      on this side.
+                    properties:
+                      name:
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  type:
+                    description: Type is the storage on this side.
+                    enum:
+                    - Etcd
+                    - CockroachDB
+                    type: string
+                required:
+                - deploymentRef
+                - type
+                type: object
+              etcdBackup:
+                description: |-
+                  EtcdBackup is the etcd backup Preflight requires a recent copy of. An
+                  operator runs it just before the move.
+                properties:
+                  cronJobName:
+                    description: |-
+                      CronJobName is the CronJob's name. A Job it owns, scheduled or created
+                      from it by hand, counts once it completes.
+                    type: string
+                  maxAge:
+                    description: MaxAge is how long before Preflight such a Job may
+                      have completed.
+                    type: string
+                  namespace:
+                    description: Namespace is the CronJob's namespace.
+                    type: string
+                required:
+                - cronJobName
+                - maxAge
+                - namespace
+                type: object
+              gates:
+                description: Gates are phases the move doesn't start until they're
+                  removed.
+                items:
+                  description: |-
+                    StorageMigrationPhase is a step of a move. Each has a condition of the same
+                    type, True once the phase is done.
+                  enum:
+                  - Preflight
+                  - ReadOnly
+                  - Copy
+                  - Start
+                  - Switch
+                  - Drain
+                  - Check
+                  - AllowWrites
+                  - Finish
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
+              revisionBuffer:
+                description: |-
+                  RevisionBuffer is how far above the source's revision at the freeze the
+                  destination's revisions start. It has to exceed how far the source's
+                  revision can move until no server on the source is left.
+                format: int64
+                minimum: 1
+                type: integer
+                x-kubernetes-validations:
+                - message: revisionBuffer is immutable
+                  rule: self == oldSelf
+              serviceRefs:
+                description: |-
+                  ServiceRefs are the Services that route to the API servers. Start narrows
+                  each to the source Deployment's labels before the destination's servers
+                  start, and Switch moves each to the destination Deployment's labels.
+                items:
+                  description: ObjectReference names an object in the StorageMigration's
+                    namespace.
+                  properties:
+                    name:
+                      minLength: 1
+                      type: string
+                  required:
+                  - name
+                  type: object
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              source:
+                description: Source is the storage the move starts from.
+                properties:
+                  deploymentRef:
+                    description: DeploymentRef is the Deployment of the API servers
+                      on this side.
+                    properties:
+                      name:
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  type:
+                    description: Type is the storage on this side.
+                    enum:
+                    - Etcd
+                    - CockroachDB
+                    type: string
+                required:
+                - deploymentRef
+                - type
+                type: object
+              startTimeout:
+                default: 5m
+                description: |-
+                  StartTimeout is how long Start waits for the destination's servers to
+                  be ready before the move aborts on its own, so servers that never start
+                  don't hold writes. A Start that fails waits for an operator instead, and
+                  0 waits without a limit.
+                type: string
+            required:
+            - destination
+            - revisionBuffer
+            - serviceRefs
+            - source
+            type: object
+            x-kubernetes-validations:
+            - message: source and destination must be different storage types
+              rule: self.source.type != self.destination.type
+          status:
+            description: StorageMigrationStatus defines the observed state of a StorageMigration.
+            properties:
+              conditions:
+                description: Conditions report the move's progress, one per phase.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              destinationMode:
+                description: |-
+                  DestinationMode is the mode API servers on the destination storage
+                  follow.
+                enum:
+                - ReadWrite
+                - ReadOnly
+                type: string
+              revision:
+                description: |-
+                  Revision is the source's revision once its servers were read-only with
+                  no write under way. The copy reads the source at it.
+                format: int64
+                type: integer
+              revisionFloor:
+                description: |-
+                  RevisionFloor is where the destination's revisions start, Revision plus
+                  RevisionBuffer, once the copy has set it.
+                format: int64
+                type: integer
+              servers:
+                description: Servers are the API servers the move last read, on either
+                  side.
+                items:
+                  description: |-
+                    StorageMigrationServer is what an API server last reported about its
+                    storage.
+                  properties:
+                    deployment:
+                      description: Deployment is the Deployment the server belongs
+                        to.
+                      type: string
+                    name:
+                      description: Name is the server's pod.
+                      type: string
+                    readOnly:
+                      description: ReadOnly is whether the server's storage rejects
+                        writes.
+                      type: boolean
+                    version:
+                      description: Version is the server's version.
+                      type: string
+                    writesInFlight:
+                      description: WritesInFlight is how many writes the server had
+                        under way.
+                      format: int64
+                      type: integer
+                  required:
+                  - deployment
+                  - name
+                  - readOnly
+                  - writesInFlight
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              sourceMode:
+                description: |-
+                  SourceMode is the mode API servers on the source storage follow. A
+                  server started with this StorageMigration waits for it before serving.
+                enum:
+                - ReadWrite
+                - ReadOnly
+                type: string
+              sourceReplicas:
+                description: |-
+                  SourceReplicas is how many servers the source had when the destination's
+                  started, which is how many the destination starts.
+                format: int32
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
