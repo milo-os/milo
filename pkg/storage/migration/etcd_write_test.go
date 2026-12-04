@@ -117,3 +117,22 @@ func TestLargestObject(t *testing.T) {
 		}
 	}
 }
+
+// A move to CockroachDB finishes by removing the marker an earlier move back
+// left in etcd, which would stop the next move back.
+func TestFinishRemovesAnEarlierMoveBacksMarker(t *testing.T) {
+	ctx := t.Context()
+	c := testEtcd(t)
+	stores := EtcdToCockroachDB{Etcd: c}
+	message, err := stores.Finish(ctx)
+	require.NoError(t, err)
+	require.Empty(t, message)
+
+	require.NoError(t, writeMarker(ctx, c, etcdMarker{Floor: 10, MirrorRevision: 20}))
+	message, err = stores.Finish(ctx)
+	require.NoError(t, err)
+	require.Contains(t, message, "removed the marker")
+	_, ok, err := readMarker(ctx, c)
+	require.NoError(t, err)
+	require.False(t, ok)
+}

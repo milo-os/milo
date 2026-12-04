@@ -70,6 +70,9 @@ type Stores interface {
 	// neither side takes Lease writes.
 	SyncLeasesToDestination(ctx context.Context) error
 	SyncLeasesToSource(ctx context.Context) error
+	// Finish removes what the move left behind that would stop the next one,
+	// once no source server is left, and says what it removed.
+	Finish(ctx context.Context) (string, error)
 }
 
 // A StorageMigrationReconciler runs the phases of a StorageMigration, one per
@@ -309,7 +312,8 @@ func (r *StorageMigrationReconciler) run(ctx context.Context, m *infrav1alpha1.S
 	case infrav1alpha1.PhaseAllowWrites:
 		return waitFor(r.allowWrites(ctx, m))
 	case infrav1alpha1.PhaseFinish:
-		return outcome{}, nil
+		message, err := r.finish(ctx, m)
+		return outcome{message: message}, err
 	}
 	return outcome{}, needsOperator("unknown phase %q", phase)
 }
@@ -712,6 +716,21 @@ func (r *StorageMigrationReconciler) scale(ctx context.Context, d *appsv1.Deploy
 
 func deploymentKey(m *infrav1alpha1.StorageMigration, side infrav1alpha1.StorageMigrationEndpoint) types.NamespacedName {
 	return types.NamespacedName{Namespace: m.Namespace, Name: side.DeploymentRef.Name}
+}
+
+// finish removes what the move left behind, which can include the source's
+// objects, so it confirms no source server is left first.
+func (r *StorageMigrationReconciler) finish(ctx context.Context, m *infrav1alpha1.StorageMigration) (string, error) {
+	source, _, err := r.deployments(ctx, m)
+	if err != nil {
+		return "", err
+	}
+	if left, err := r.serversLeft(ctx, source); err != nil {
+		return "", err
+	} else if left > 0 {
+		return "", needsOperator("%d of the source's servers are back; scale Deployment %s to 0 first", left, source.Name)
+	}
+	return r.Stores.Finish(ctx)
 }
 
 // check confirms the source's revision is still below the floor, so no client

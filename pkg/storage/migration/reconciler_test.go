@@ -48,6 +48,13 @@ type fakeStores struct {
 	preflightErr error
 	// syncs are the sides Leases were synced to, in order.
 	syncs []string
+	// finishes counts the calls to Finish.
+	finishes int
+}
+
+func (s *fakeStores) Finish(context.Context) (string, error) {
+	s.finishes++
+	return "removed what the move left", nil
 }
 
 func (s *fakeStores) SyncLeasesToDestination(context.Context) error {
@@ -318,6 +325,7 @@ func TestReconcileRunsEveryPhase(t *testing.T) {
 	require.Equal(t, int64(1500), m.Status.RevisionFloor)
 	require.Equal(t, int32(3), m.Status.SourceReplicas)
 	require.Equal(t, 1, f.stores.imports)
+	require.Equal(t, 1, f.stores.finishes)
 	require.Equal(t, int32(3), *f.deployment(t, destinationServers).Spec.Replicas)
 	require.Equal(t, int32(0), *f.deployment(t, sourceServers).Spec.Replicas)
 	f.requireSelectors(t, serverLabels[destinationServers])
@@ -458,6 +466,23 @@ func TestReconcileDrainWaitsForTheSource(t *testing.T) {
 	_, err = f.reconcile(t)
 	require.NoError(t, err)
 	require.True(t, done(f.get(t), infrav1alpha1.PhaseDrain))
+}
+
+// Finish removes what the move left behind only while no source server is
+// left, since that can include the source's objects.
+func TestReconcileFinishWaitsForNoSourceServer(t *testing.T) {
+	f := newFixture(t, doneThrough(infrav1alpha1.PhaseAllowWrites))
+	f.requireFails(t, string(infrav1alpha1.PhaseFinish), "3 of the source's servers are back")
+	require.Zero(t, f.stores.finishes)
+
+	f.stopSource(t)
+	m := f.get(t)
+	m.Generation++
+	require.NoError(t, f.client.Update(t.Context(), m))
+	_, err := f.reconcile(t)
+	require.NoError(t, err)
+	require.Equal(t, 1, f.stores.finishes)
+	require.Equal(t, "removed what the move left", f.condition(t, string(infrav1alpha1.PhaseFinish)).Message)
 }
 
 // Deployments that select each other's pods would let Drain stop the
