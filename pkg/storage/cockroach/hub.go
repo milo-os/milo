@@ -42,6 +42,7 @@ func defaultHubConfig() hubConfig {
 type hub struct {
 	revTS  revisionTimestamps
 	config hubConfig
+	floor  int64
 	ready  chan struct{}
 
 	mu            sync.Mutex
@@ -119,8 +120,11 @@ func (s *subscription) next(ctx context.Context) (*feedEvent, error) {
 	}
 }
 
-func newHub(revTS revisionTimestamps, config hubConfig) *hub {
-	return &hub{revTS: revTS, config: config, ready: make(chan struct{}), projects: map[string]*projectStream{}}
+// newHub returns a hub whose projects start at floor until their first write.
+// Objects imported from etcd sit below the floor, so a feed that replays the
+// import releases none of them.
+func newHub(revTS revisionTimestamps, config hubConfig, floor int64) *hub {
+	return &hub{revTS: revTS, config: config, floor: floor, ready: make(chan struct{}), projects: map[string]*projectStream{}}
 }
 
 // reset implements feedHandler. Open watches end with 410 Gone, because the
@@ -204,11 +208,11 @@ func (h *hub) event(after, before *feedRow, committed hlc) *feedEvent {
 }
 
 // projectLocked returns project's stream. A project missing from the baseline
-// had no counter row then, so its revisions start at initialRevision.
+// had no counter row then, so its revisions start at the floor.
 func (h *hub) projectLocked(project string) *projectStream {
 	t, ok := h.projects[project]
 	if !ok {
-		t = h.newProjectStream(initialRevision)
+		t = h.newProjectStream(h.floor)
 		h.projects[project] = t
 	}
 	return t
@@ -340,7 +344,7 @@ func (h *hub) compactRevision(project string) int64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	t, ok := h.projects[project]
-	if !ok || t.seq.oldest() <= initialRevision {
+	if !ok || t.seq.oldest() <= h.floor {
 		return 0
 	}
 	return t.seq.oldest()

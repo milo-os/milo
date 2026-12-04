@@ -362,10 +362,10 @@ func (s *store) openSnapshot(ctx context.Context, conn *pgxpool.Conn, rev int64,
 	var b pgx.Batch
 	if snap.atRequestedRev {
 		b.Queue(snapshotSQL(snap.ts))
-		b.Queue(`SELECT `+counterSQL, s.project, initialRevision).QueryRow(func(r pgx.Row) error { return r.Scan(&snap.currentRev) })
+		b.Queue(`SELECT `+counterSQL, s.project, s.b.floor).QueryRow(func(r pgx.Row) error { return r.Scan(&snap.currentRev) })
 	} else {
 		b.Queue(`BEGIN TRANSACTION READ ONLY`)
-		b.Queue(clusterTimeSQL+`, `+counterSQL, s.project, initialRevision).QueryRow(func(r pgx.Row) error {
+		b.Queue(clusterTimeSQL+`, `+counterSQL, s.project, s.b.floor).QueryRow(func(r pgx.Row) error {
 			return r.Scan(&snap.ts, &snap.currentRev)
 		})
 	}
