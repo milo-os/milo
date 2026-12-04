@@ -151,6 +151,10 @@ const (
 	ConditionReady = "Ready"
 	// ConditionAborted is True once an abort has undone the move.
 	ConditionAborted = "Aborted"
+	// ConditionLeasesMoved is True once Switch synced the source's Leases to
+	// the destination and the destination's servers may take Lease writes,
+	// so an abort syncs them back.
+	ConditionLeasesMoved = "LeasesMoved"
 )
 
 // StorageMigrationEndpoint is one side of a move.

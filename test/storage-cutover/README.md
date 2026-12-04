@@ -26,7 +26,7 @@ The full run goes through these in order:
 4. **abort:** starts a move to CockroachDB, stops it at the `Switch` gate, and aborts it with `spec.abort`.
 5. **forward:** moves to CockroachDB again, which shows the abort left CockroachDB empty.
 
-Each move runs a Job from the `etcd-backup` CronJob first, because a move needs a recent etcd backup. It then checks that the Job completes, the `StorageMigration` reaches `Ready` (or `Aborted`), both Services select the expected servers and the passthrough one has endpoints, writes are accepted afterwards, no probe read failed during the move, and the probe's Lease never went 10 seconds, leader election's renew deadline, without a renewal. It prints the write pause and the longest gap between renewals the probe saw.
+Each move runs a Job from the `etcd-backup` CronJob first, because a move needs a recent etcd backup. It then checks that the Job completes, the `StorageMigration` reaches `Ready` (or `Aborted`), both Services select the expected servers and the passthrough one has endpoints, writes are accepted afterwards, no probe read failed during the move, and the probe's Lease never went 10 seconds, leader election's renew deadline, without a renewal. The forward and back moves also create a Lease while writes are held, and check it still exists once the move is done. It prints the write pause and the longest gap between renewals the probe saw.
 
 The test stops with `FAIL` at the first check that fails, and ends with `PASS` when all of them pass.
 

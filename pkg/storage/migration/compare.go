@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"iter"
 	"slices"
-	"strings"
 
 	"go.miloapis.com/milo/pkg/storage/cockroach"
 )
@@ -49,22 +48,25 @@ type version struct {
 // source is held in memory as a hash per object. Leases are left out, since
 // leader election keeps writing them on whichever side takes Lease writes.
 func Compare(source, copied iter.Seq2[cockroach.Object, error]) (int, []Difference, error) {
-	return compare(source, copied, true)
+	return compare(source, copied, true, notLease)
 }
 
 // CompareValues is Compare for a copy whose objects have new revisions: an
 // object differs only when it is missing, extra, or has another value.
 func CompareValues(source, copied iter.Seq2[cockroach.Object, error]) (int, []Difference, error) {
-	return compare(source, copied, false)
+	return compare(source, copied, false, notLease)
 }
 
-func compare(source, copied iter.Seq2[cockroach.Object, error], revisions bool) (int, []Difference, error) {
+func notLease(key string) bool { return !isLease(key) }
+
+// compare compares the objects whose keys keep holds for.
+func compare(source, copied iter.Seq2[cockroach.Object, error], revisions bool, keep func(key string) bool) (int, []Difference, error) {
 	want := map[objectID]version{}
 	for o, err := range source {
 		if err != nil {
 			return 0, nil, fmt.Errorf("read the source: %w", err)
 		}
-		if isLease(o.Key) {
+		if !keep(o.Key) {
 			continue
 		}
 		want[objectID{o.Project, o.Key}] = version{o.Revision, sha256.Sum256(o.Value)}
@@ -75,7 +77,7 @@ func compare(source, copied iter.Seq2[cockroach.Object, error], revisions bool) 
 		if err != nil {
 			return 0, nil, fmt.Errorf("read the copy: %w", err)
 		}
-		if isLease(o.Key) {
+		if !keep(o.Key) {
 			continue
 		}
 		id := objectID{o.Project, o.Key}
@@ -95,6 +97,3 @@ func compare(source, copied iter.Seq2[cockroach.Object, error], revisions bool) 
 	return objects, diffs, nil
 }
 
-// isLease reports whether key, as CockroachDB storage keys objects, is a
-// coordination.k8s.io Lease.
-func isLease(key string) bool { return strings.HasPrefix(key, "/leases/") }

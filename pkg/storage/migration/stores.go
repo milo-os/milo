@@ -68,6 +68,22 @@ func (s EtcdToCockroachDB) Preflight(ctx context.Context) (string, error) {
 	return fmt.Sprintf("etcd holds %d objects, read in %s; CockroachDB is empty", n, took), nil
 }
 
+func (s EtcdToCockroachDB) SyncLeasesToDestination(ctx context.Context) error {
+	leases, err := readEtcdLeases(ctx, s.Etcd, s.Layout)
+	if err != nil {
+		return err
+	}
+	return syncLeasesToCockroach(ctx, s.DSN, leases)
+}
+
+func (s EtcdToCockroachDB) SyncLeasesToSource(ctx context.Context) error {
+	leases, err := readCockroachLeases(ctx, s.DSN)
+	if err != nil {
+		return err
+	}
+	return syncLeasesToEtcd(ctx, s.Etcd, s.Layout, leases)
+}
+
 func (s EtcdToCockroachDB) Reset(ctx context.Context) error {
 	if err := cockroach.ResetImport(ctx, s.DSN); err != nil {
 		return needsOperator("remove the import from CockroachDB: %v", err)
@@ -227,6 +243,14 @@ func (l largestObject) check() error {
 		return needsOperator("%s takes %d bytes, more than the %d etcd takes in one request; shrink or delete it before moving back", l.key, l.bytes, maxObjectBytes)
 	}
 	return nil
+}
+
+func (s CockroachDBToEtcd) SyncLeasesToDestination(ctx context.Context) error {
+	return EtcdToCockroachDB{Etcd: s.Etcd, Layout: s.Layout, DSN: s.DSN}.SyncLeasesToSource(ctx)
+}
+
+func (s CockroachDBToEtcd) SyncLeasesToSource(ctx context.Context) error {
+	return EtcdToCockroachDB{Etcd: s.Etcd, Layout: s.Layout, DSN: s.DSN}.SyncLeasesToDestination(ctx)
 }
 
 // Reset removes the marker of a copy into etcd. The copied objects stay, and a
