@@ -341,6 +341,12 @@ tasks:
         KUBECONFIG=.milo/kubeconfig "{{.TOOL_DIR}}/chainsaw" test $TEST_PATHS --selector "{{.E2E_SELECTOR}}"
     silent: true
 
+  test:storage-cutover:
+    desc: Move Milo between etcd and CockroachDB with milo cutover in a local kind cluster (see test/storage-cutover/README.md)
+    silent: true
+    cmds:
+      - test/storage-cutover/run.sh {{.CLI_ARGS}}
+
   test:unit:
     desc: Run unit tests
     cmds:
