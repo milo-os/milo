@@ -115,8 +115,9 @@ type WorkloadIdentityIssuerStatus struct {
 	Issuer string `json:"issuer,omitempty"`
 
 	// KeySet is the verified JSON Web Key Set: only the keys a token verifier can use, Ed25519 (EdDSA),
-	// P-256 (ES256) and RSA of at least 2048 bits (RS256), with use "sig" or none and alg matching the key,
-	// each with a kid unique in the set, and each with its public members only.
+	// P-256 on the curve (ES256), and RSA of 2048 to 8192 bits with an odd exponent of at least 3 that fits
+	// in 31 bits (RS256), with use "sig" or none and alg matching the key, each with a kid unique in the
+	// set, and each with its public members only.
 	// +optional
 	KeySet string `json:"keySet,omitempty"`
 
