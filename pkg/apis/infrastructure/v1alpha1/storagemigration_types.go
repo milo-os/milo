@@ -16,19 +16,23 @@ const (
 )
 
 // StorageMode is whether API servers accept writes to their storage.
-// +kubebuilder:validation:Enum=ReadWrite;ReadOnly
+// +kubebuilder:validation:Enum=ReadWrite;ReadOnlyExceptLeases;ReadOnly
 type StorageMode string
 
 const (
 	// StorageModeReadWrite accepts every write.
 	StorageModeReadWrite StorageMode = "ReadWrite"
+	// StorageModeReadOnlyExceptLeases rejects every write but those to
+	// coordination.k8s.io Leases, so leader election keeps working while the
+	// move holds writes. Only one side of a move is in it at a time.
+	StorageModeReadOnlyExceptLeases StorageMode = "ReadOnlyExceptLeases"
 	// StorageModeReadOnly rejects every write, the servers' own included.
 	StorageModeReadOnly StorageMode = "ReadOnly"
 )
 
 // Valid reports whether m is one of the modes.
 func (m StorageMode) Valid() bool {
-	return m == StorageModeReadWrite || m == StorageModeReadOnly
+	return m == StorageModeReadWrite || m == StorageModeReadOnlyExceptLeases || m == StorageModeReadOnly
 }
 
 // StorageMigrationSpec defines a move of the API server's objects from one
@@ -54,7 +58,8 @@ type StorageMigrationSpec struct {
 
 	// RevisionBuffer is how far above the source's revision at the freeze the
 	// destination's revisions start. It has to exceed how far the source's
-	// revision can move until no server on the source is left.
+	// revision can move until no server on the source is left, which Lease
+	// writes keep moving until Switch.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="revisionBuffer is immutable"
@@ -111,8 +116,8 @@ const (
 	// PhasePreflight checks what the move needs while writes still work: the
 	// servers' version and etcd prefix, a recent backup, and both storages.
 	PhasePreflight StorageMigrationPhase = "Preflight"
-	// PhaseReadOnly makes the source servers read-only and records the
-	// source's revision once no write is under way.
+	// PhaseReadOnly makes the source servers read-only except for Leases, and
+	// records the source's revision once no other write is under way.
 	PhaseReadOnly StorageMigrationPhase = "ReadOnly"
 	// PhaseCopy copies the source's objects at that revision and compares
 	// the copy.
@@ -121,7 +126,9 @@ const (
 	// waits until they are ready and read-only. Its condition is Unknown while
 	// it waits, since the time it began, which StartTimeout counts from.
 	PhaseStart StorageMigrationPhase = "Start"
-	// PhaseSwitch points the Service at the destination servers.
+	// PhaseSwitch moves Lease writes from the source servers to the
+	// destination's, one side at a time, then points the Services at the
+	// destination servers.
 	PhaseSwitch StorageMigrationPhase = "Switch"
 	// PhaseDrain scales the source servers to none, so their clients
 	// reconnect to the destination's. Each server gets the grace period its
@@ -213,8 +220,14 @@ type StorageMigrationServer struct {
 	Deployment string `json:"deployment"`
 	// ReadOnly is whether the server's storage rejects writes.
 	ReadOnly bool `json:"readOnly"`
-	// WritesInFlight is how many writes the server had under way.
+	// WritesInFlight is how many writes the server had under way, other than
+	// to Leases.
 	WritesInFlight int64 `json:"writesInFlight"`
+	// LeaseWrites is whether the server's storage accepts writes to Leases.
+	LeaseWrites bool `json:"leaseWrites"`
+	// LeaseWritesInFlight is how many writes to Leases the server had under
+	// way.
+	LeaseWritesInFlight int64 `json:"leaseWritesInFlight"`
 	// Version is the server's version.
 	Version string `json:"version,omitempty"`
 }

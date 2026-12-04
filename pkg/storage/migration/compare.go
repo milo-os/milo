@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"iter"
 	"slices"
+	"strings"
 
 	"go.miloapis.com/milo/pkg/storage/cockroach"
 )
@@ -45,7 +46,8 @@ type version struct {
 // Compare reads both copies and returns how many objects the source holds
 // and every object the copy doesn't hold alike, with the same revision and
 // value, by project and key. Neither copy has to be in any order, and the
-// source is held in memory as a hash per object.
+// source is held in memory as a hash per object. Leases are left out, since
+// leader election keeps writing them on whichever side takes Lease writes.
 func Compare(source, copied iter.Seq2[cockroach.Object, error]) (int, []Difference, error) {
 	return compare(source, copied, true)
 }
@@ -62,6 +64,9 @@ func compare(source, copied iter.Seq2[cockroach.Object, error], revisions bool) 
 		if err != nil {
 			return 0, nil, fmt.Errorf("read the source: %w", err)
 		}
+		if isLease(o.Key) {
+			continue
+		}
 		want[objectID{o.Project, o.Key}] = version{o.Revision, sha256.Sum256(o.Value)}
 	}
 	objects := len(want)
@@ -69,6 +74,9 @@ func compare(source, copied iter.Seq2[cockroach.Object, error], revisions bool) 
 	for o, err := range copied {
 		if err != nil {
 			return 0, nil, fmt.Errorf("read the copy: %w", err)
+		}
+		if isLease(o.Key) {
+			continue
 		}
 		id := objectID{o.Project, o.Key}
 		w, ok := want[id]
@@ -86,3 +94,7 @@ func compare(source, copied iter.Seq2[cockroach.Object, error], revisions bool) 
 	})
 	return objects, diffs, nil
 }
+
+// isLease reports whether key, as CockroachDB storage keys objects, is a
+// coordination.k8s.io Lease.
+func isLease(key string) bool { return strings.HasPrefix(key, "/leases/") }
