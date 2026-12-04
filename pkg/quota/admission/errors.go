@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+
 	"go.miloapis.com/milo/pkg/quota/engine"
 )
 
@@ -141,4 +143,14 @@ func renderFailure(err error) *claimFailure {
 		return newMisconfiguredFailure("RequestConditionEvaluationFailed", err)
 	}
 	return newInternalFailure(fmt.Errorf("failed to render claim template: %w", err))
+}
+
+// tooManyRequests returns the 429 err carries, such as read-only storage's
+// refusal of a claim write.
+func tooManyRequests(err error) (*apierrors.StatusError, bool) {
+	var status *apierrors.StatusError
+	if errors.As(err, &status) && apierrors.IsTooManyRequests(status) {
+		return status, true
+	}
+	return nil, false
 }

@@ -17,6 +17,7 @@ import (
 	"go.miloapis.com/milo/internal/apiserver/admission/plugin/projectsuspension"
 	"go.miloapis.com/milo/internal/apiserver/storage/etcdshared"
 	projectstorage "go.miloapis.com/milo/internal/apiserver/storage/project"
+	"go.miloapis.com/milo/internal/apiserver/storage/storagemode"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apiextensionsclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apiserver/pkg/admission"
 	genericapifilters "k8s.io/apiserver/pkg/endpoints/filters"
+	"k8s.io/apiserver/pkg/registry/generic"
 	genericapiserver "k8s.io/apiserver/pkg/server"
 	"k8s.io/apiserver/pkg/storage/cacher/consistency"
 	apiservercompat "k8s.io/apiserver/pkg/util/compatibility"
@@ -334,6 +336,7 @@ func checkProjectStorageIdleTimeout(d time.Duration) error {
 // run runs the API server, keeping its resources where storageConfig says.
 func run(ctx context.Context, opts options.CompletedOptions, storageConfig storageOptions) error {
 	klog.Infof("Version: %+v", version.Get())
+	storagemode.SetServerInfo(version.Get().GitVersion, opts.Etcd.StorageConfig.Prefix)
 
 	klog.InfoS("Golang settings", "GOGC", os.Getenv("GOGC"), "GOMAXPROCS", os.Getenv("GOMAXPROCS"), "GOTRACEBACK", os.Getenv("GOTRACEBACK"))
 
@@ -355,13 +358,16 @@ func run(ctx context.Context, opts options.CompletedOptions, storageConfig stora
 	if err != nil {
 		return err
 	}
+	config.Storage = storage
+	if err := storageConfig.followStorageMigration(ctx, config.StorageGuard); err != nil {
+		return err
+	}
+	// APIServices are the aggregator's own kind and every project shares
+	// them, so no project child is ever built and the drain and idle time go unused.
+	config.Aggregator.GenericConfig.RESTOptionsGetter = projectstorage.WithProjectAwareDecorator(
+		config.Aggregator.GenericConfig.RESTOptionsGetter, config.ProjectStates,
+		2*config.Aggregator.GenericConfig.RequestTimeout, 0, projectStorageOptions(config.Storage, config.StorageGuard)...)
 	if storage != nil {
-		config.Storage = storage
-		// APIServices are the aggregator's own kind and every project shares
-		// them, so no project child is ever built and the drain and idle time go unused.
-		config.Aggregator.GenericConfig.RESTOptionsGetter = projectstorage.WithProjectAwareDecorator(
-			config.Aggregator.GenericConfig.RESTOptionsGetter, config.ProjectStates,
-			2*config.Aggregator.GenericConfig.RequestTimeout, 0, projectstorage.WithStorage(storage))
 		// The aggregator heads the server chain and answers /readyz. Its config
 		// is a copy taken in NewConfig, so a check added to the control plane's
 		// config now would never be served.
@@ -426,6 +432,16 @@ func run(ctx context.Context, opts options.CompletedOptions, storageConfig stora
 	return prepared.Run(ctx)
 }
 
+// projectStorageOptions are the project-aware storage's options for storage,
+// nil for etcd, and guard.
+func projectStorageOptions(storage generic.StorageDecorator, guard *storagemode.Guard) []projectstorage.Option {
+	opts := []projectstorage.Option{projectstorage.WithStorageWrapper(guard.Decorate)}
+	if storage != nil {
+		opts = append(opts, projectstorage.WithStorage(storage))
+	}
+	return opts
+}
+
 // childDrain is how long a removed child storage, its Project gone or the storage idle, serves the requests that
 // picked it before its storage stops: twice the request timeout, apiextensions' bound for the requests on a CRD storage it tears down
 // (k8s.io/apiextensions-apiserver v0.37.1, pkg/apiserver/customresource_handler.go lines 565-583).
@@ -456,10 +472,7 @@ func CreateServerChain(config CompletedConfig) (*aggregatorapiserver.APIAggregat
 
 	bootstrapper := projectstorage.NewNamespaceBootstrapper(config.ControlPlane.Generic.LoopbackClientConfig, projectNamespaceBootstrapTimeout)
 
-	var storageOpts []projectstorage.Option
-	if config.Storage != nil {
-		storageOpts = append(storageOpts, projectstorage.WithStorage(config.Storage))
-	}
+	storageOpts := projectStorageOptions(config.Storage, config.StorageGuard)
 	makeExtensionsProjectAware(config, bootstrapper, storageOpts...)
 
 	apiExtensionsServer, err := config.APIExtensions.New(genericapiserver.NewEmptyDelegateWithCustomHandler(notFoundHandler))

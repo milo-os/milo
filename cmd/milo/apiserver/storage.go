@@ -11,9 +11,13 @@ import (
 	"github.com/spf13/pflag"
 	"k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/server/healthz"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	projectstorage "go.miloapis.com/milo/internal/apiserver/storage/project"
+	"go.miloapis.com/milo/internal/apiserver/storage/storagemode"
+	infracluster "go.miloapis.com/milo/internal/infra-cluster"
+	infrav1alpha1 "go.miloapis.com/milo/pkg/apis/infrastructure/v1alpha1"
 	"go.miloapis.com/milo/pkg/storage/cockroach"
 )
 
@@ -27,6 +31,8 @@ const (
 
 type storageOptions struct {
 	engine        string
+	migration     string
+	infraCluster  infracluster.Options
 	dsn           cockroach.DSN
 	maxConns      int32
 	groupCommit   bool
@@ -46,6 +52,7 @@ type storageOptions struct {
 func newStorageOptions() storageOptions {
 	return storageOptions{
 		engine:        storageEngineEtcd,
+		infraCluster:  infracluster.Options{KubeconfigFile: "-"},
 		maxConns:      64,
 		groupCommit:   true,
 		admissionWait: time.Second,
@@ -58,6 +65,8 @@ func newStorageOptions() storageOptions {
 
 func (o *storageOptions) addFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.engine, "storage-engine", o.engine, "Where the API server stores resources: etcd, or cockroachdb (experimental). Before switching to cockroachdb, apply its schema with \"milo storage migrate\" or --cockroachdb-migrate-on-start.")
+	fs.StringVar(&o.migration, "storage-migration", o.migration, "A StorageMigration in the infrastructure cluster, as <namespace>/<name>, whose status gives this server's storage its mode: ReadWrite, or ReadOnly, where reads and watches work and every write, the server's own included, fails with 429 Too Many Requests. The server doesn't serve until it has read a mode. Set it only for a move between storages.")
+	o.infraCluster.AddFlags(fs)
 	fs.Var(&o.dsn, "cockroachdb-dsn", "Connection string for the CockroachDB database, such as postgresql://milo@cockroachdb:26257/milo?sslmode=verify-full. Required with --storage-engine=cockroachdb.")
 	fs.BoolVar(&o.migrate, "cockroachdb-migrate-on-start", o.migrate, "Apply pending schema migrations when the server starts, as \"milo storage migrate\" does. Servers starting together take turns. The database user then needs permission to change the schema and cluster settings.")
 	fs.Var(&o.sink, "cockroachdb-changefeed-sink", "With --cockroachdb-migrate-on-start, keep one changefeed job writing every change to this kafka:// sink, for servers with --cockroachdb-watch-feed=kafka. \"none\" cancels the job. The database user also needs the EXTERNALIOIMPLICITACCESS privilege. Experimental.")
@@ -77,6 +86,11 @@ func (o *storageOptions) addFlags(fs *pflag.FlagSet) {
 }
 
 func (o storageOptions) validate() error {
+	if o.migration != "" {
+		if namespace, name, err := cache.SplitMetaNamespaceKey(o.migration); err != nil || namespace == "" || name == "" {
+			return fmt.Errorf("--storage-migration must be <namespace>/<name>, got %q", o.migration)
+		}
+	}
 	switch o.engine {
 	case storageEngineEtcd:
 		return nil
@@ -109,6 +123,36 @@ func (o storageOptions) validate() error {
 	default:
 		return fmt.Errorf("--storage-engine must be %s or %s, got %q", storageEngineEtcd, storageEngineCockroachDB, o.engine)
 	}
+}
+
+// storageMigrationFollowTimeout bounds how long a server waits for its mode
+// before it exits.
+const storageMigrationFollowTimeout = 2 * time.Minute
+
+// followStorageMigration keeps guard in the mode --storage-migration gives
+// this server's storage, when it is set.
+func (o storageOptions) followStorageMigration(ctx context.Context, guard *storagemode.Guard) error {
+	if o.migration == "" {
+		return nil
+	}
+	namespace, name, _ := cache.SplitMetaNamespaceKey(o.migration)
+	config, err := o.infraCluster.GetClient()
+	if err != nil {
+		return fmt.Errorf("infrastructure cluster config for --storage-migration: %w", err)
+	}
+	lw, err := storagemode.NewStorageMigrationListWatch(config, namespace, name)
+	if err != nil {
+		return err
+	}
+	t := infrav1alpha1.StorageTypeEtcd
+	if o.engine == storageEngineCockroachDB {
+		t = infrav1alpha1.StorageTypeCockroachDB
+	}
+	if err := storagemode.Follow(ctx, lw, namespace, name, t, guard, storageMigrationFollowTimeout); err != nil {
+		return err
+	}
+	klog.InfoS("Following the storage mode of a StorageMigration", "storageMigration", o.migration, "storage", t, "readOnly", guard.ReadOnly())
+	return nil
 }
 
 func (o storageOptions) withoutEtcdServersError(errs []error) []error {

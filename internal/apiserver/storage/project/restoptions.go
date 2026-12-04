@@ -20,6 +20,12 @@ func WithStorage(child generic.StorageDecorator) Option {
 	return func(g *roGetter) { g.storage = child }
 }
 
+// WithStorageWrapper wraps the storage of every resource, project-scoped and
+// shared, with wrap.
+func WithStorageWrapper(wrap func(generic.StorageDecorator) generic.StorageDecorator) Option {
+	return func(g *roGetter) { g.wrap = wrap }
+}
+
 // Wrap the upstream RESTOptionsGetter to install a per-project decorator that looks each request's
 // Project up in projects, and destroys a gone Project's children, and those unused for idle, after drain.
 func WithProjectAwareDecorator(inner generic.RESTOptionsGetter, projects ProjectLookup,
@@ -43,11 +49,20 @@ type roGetter struct {
 	projects     ProjectLookup
 	bootstrapper *NamespaceBootstrapper
 	storage      generic.StorageDecorator // the per-project child's storage; nil is the shared etcd cacher
+	wrap         func(generic.StorageDecorator) generic.StorageDecorator
 	drain        time.Duration
 	idle         time.Duration
 }
 
 func (g roGetter) GetRESTOptions(gr schema.GroupResource, example runtime.Object) (generic.RESTOptions, error) {
+	opts, err := g.getRESTOptions(gr, example)
+	if err == nil && g.wrap != nil {
+		opts.Decorator = g.wrap(opts.Decorator)
+	}
+	return opts, err
+}
+
+func (g roGetter) getRESTOptions(gr schema.GroupResource, example runtime.Object) (generic.RESTOptions, error) {
 	opts, err := g.inner.GetRESTOptions(gr, example)
 	if err != nil {
 		return opts, err

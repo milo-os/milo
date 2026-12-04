@@ -58,6 +58,7 @@ import (
 	useridentitiesbackend "go.miloapis.com/milo/internal/apiserver/identity/useridentities"
 	"go.miloapis.com/milo/internal/apiserver/projectstate"
 	identitystorage "go.miloapis.com/milo/internal/apiserver/storage/identity"
+	"go.miloapis.com/milo/internal/apiserver/storage/storagemode"
 	discoveryapi "go.miloapis.com/milo/pkg/apis/discovery"
 	identityapi "go.miloapis.com/milo/pkg/apis/identity"
 	identityopenapi "go.miloapis.com/milo/pkg/apis/identity/v1alpha1"
@@ -98,6 +99,9 @@ type Config struct {
 	// Storage builds the storage of every resource when set. Nil keeps etcd
 	// behind the shared watch cache.
 	Storage generic.StorageDecorator
+
+	// StorageGuard makes every resource's storage read-only while it is.
+	StorageGuard *storagemode.Guard
 
 	ExtraConfig
 }
@@ -178,7 +182,8 @@ type completedConfig struct {
 
 	ProjectStates *projectstate.Cache
 
-	Storage generic.StorageDecorator
+	Storage      generic.StorageDecorator
+	StorageGuard *storagemode.Guard
 
 	ExtraConfig
 }
@@ -403,7 +408,8 @@ func (c *Config) Complete() (CompletedConfig, error) {
 
 		ProjectStates: c.ProjectStates,
 
-		Storage: c.Storage,
+		Storage:      c.Storage,
+		StorageGuard: c.StorageGuard,
 
 		ExtraConfig: c.ExtraConfig,
 	}}, nil
@@ -417,6 +423,7 @@ func NewConfig(opts options.CompletedOptions) (*Config, error) {
 		Options:           opts,
 		DiscoveryRegistry: registry,
 		AccessRules:       accessRules,
+		StorageGuard:      &storagemode.Guard{},
 	}
 
 	miloScheme := runtime.NewScheme()
@@ -472,7 +479,7 @@ func NewConfig(opts options.CompletedOptions) (*Config, error) {
 	}
 	projectStates := projectstate.NewCache(projectClient)
 	c.ProjectStates = projectStates
-	miloInits := miloInitializers(genericConfig.LoopbackClientConfig, projectStates, accessRules)
+	miloInits := miloInitializers(genericConfig.LoopbackClientConfig, projectStates, accessRules, c.StorageGuard)
 
 	kubeAPIs, upstreamInits, err := controlplaneapiserver.CreateConfig(opts, genericConfig, versionedInformers, nil, storageFactory, serviceResolver, miloInits)
 	if err != nil {
@@ -516,6 +523,12 @@ func NewConfig(opts options.CompletedOptions) (*Config, error) {
 	// Add post-start hook to bootstrap CRDs from embedded filesystem
 	// This installs all CRDs EXCEPT infrastructure.miloapis.com group, which should remain in the infrastructure cluster
 	kubeAPIs.Generic.AddPostStartHookOrDie("bootstrap-crds", func(ctx server.PostStartHookContext) error {
+		// Read-only storage refuses the writes, and the CRDs are already
+		// stored. The next start with writable storage installs them.
+		if c.StorageGuard.ReadOnly() {
+			klog.FromContext(ctx).Info("Skipping CRD bootstrap while storage is read-only")
+			return nil
+		}
 		return bootstrapCRDsHook(ctx, kubeAPIs.Generic.LoopbackClientConfig)
 	})
 
@@ -703,11 +716,12 @@ func getSpanNameFromRequestInfo(info *request.RequestInfo, r *http.Request) stri
 // loopback client, the legacy scheme for converting internal types (quota),
 // the shared Project cache and the access rules. Every server in the chain
 // gets this one list.
-func miloInitializers(loopback *rest.Config, states *projectstate.Cache, rules *access.Rules) []admission.PluginInitializer {
+func miloInitializers(loopback *rest.Config, states *projectstate.Cache, rules *access.Rules, guard *storagemode.Guard) []admission.PluginInitializer {
 	return []admission.PluginInitializer{
 		initializer.LoopbackInitializer{Loopback: rest.CopyConfig(loopback)},
 		initializer.ObjectConvertorInitializer{Convertor: legacyscheme.Scheme},
 		initializer.ProjectStatesInitializer{States: states},
 		initializer.AccessRulesInitializer{Rules: rules},
+		initializer.StorageGuardInitializer{Guard: guard},
 	}
 }

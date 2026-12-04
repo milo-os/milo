@@ -114,6 +114,10 @@ type ResourceQuotaEnforcementPlugin struct {
 	// require conversion. Milo injects k8s.io/kubernetes legacyscheme.Scheme
 	// here; external hosts (e.g. IPAM) that only serve CRDs may leave it nil.
 	objectConvertor runtime.ObjectConvertor
+
+	// storageGuard refuses a claim write while the API server's storage is
+	// read-only. Nil means the storage takes writes.
+	storageGuard interface{ WriteErr() error }
 }
 
 // Ensure ResourceQuotaEnforcementPlugin implements the required initializer interfaces
@@ -144,6 +148,14 @@ func (p *ResourceQuotaEnforcementPlugin) SetDynamicClient(dynamicClient dynamic.
 	if dynamicClient != nil && p.policyEngine == nil {
 		p.initializeEngines()
 	}
+}
+
+// SetStorageGuard makes the plugin refuse a quota-checked create while the
+// API server's storage is read-only, rather than write a claim the storage
+// refuses. The loopback client retries that refusal past the request's own
+// deadline, so the caller would get a timeout instead.
+func (p *ResourceQuotaEnforcementPlugin) SetStorageGuard(g interface{ WriteErr() error }) {
+	p.storageGuard = g
 }
 
 // SetLoopbackConfig enables project virtualization by allowing dynamic client creation
@@ -494,9 +506,19 @@ func (p *ResourceQuotaEnforcementPlugin) processResourceWithPolicy(ctx context.C
 		return nil
 	}
 
+	if err == nil && p.storageGuard != nil {
+		if roErr := p.storageGuard.WriteErr(); roErr != nil {
+			return roErr
+		}
+	}
+
 	// Create the ResourceClaim and wait for it to be granted
 	if err == nil {
 		err = p.createAndWaitForResourceClaim(ctx, attrs, policy, evalContext)
+	}
+	if status, ok := tooManyRequests(err); ok {
+		// The storage refused a claim write, as it would the caller's own.
+		return status
 	}
 	if err != nil {
 		// ResourceClaim creation or granting failed - block the resource creation
