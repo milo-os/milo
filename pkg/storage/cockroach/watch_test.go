@@ -310,6 +310,26 @@ func TestWatchListFromFutureRevision(t *testing.T) {
 	require.Positive(t, status.Details.RetryAfterSeconds)
 }
 
+// A watch list from a resource version reads the revision from its list, not
+// with a query of its own, since every client that reconnects at once sends
+// one.
+func TestWatchListFromRevisionReadsNoRevision(t *testing.T) {
+	ctx, s := testSetup(t)
+	rv := createPod(ctx, t, s, "foo").ResourceVersion
+	before, err := testutil.GetHistogramMetricCount(dbOperations.WithLabelValues("revision"))
+	require.NoError(t, err)
+	initialEvents := true
+	w, err := s.Watch(ctx, "/pods/", storage.ListOptions{
+		ResourceVersion: rv, SendInitialEvents: &initialEvents, Predicate: storage.Everything, Recursive: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(w.Stop)
+	requireAdded(t, w, rv)
+	after, err := testutil.GetHistogramMetricCount(dbOperations.WithLabelValues("revision"))
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+}
+
 // A resource version past every revision is refused rather than taken as a
 // revision long gone.
 func TestWatchRejectsResourceVersionPastEveryRevision(t *testing.T) {
