@@ -151,7 +151,9 @@ start_move() {
 
 # finish_move CONDITION SERVERS NAME waits for the Job and the CONDITION, then
 # checks both Services select the SERVERS Deployment's servers and have
-# endpoints, writes resume, and no probe read failed since move_start. It keeps the probe log as probe-NAME.log.
+# endpoints, writes resume, no probe read failed since move_start, and the
+# probe's Lease went less than renew_deadline seconds without a renewal. It
+# keeps the probe log as probe-NAME.log.
 finish_move() {
   k wait --for=condition=Complete job/cutover --timeout=300s >/dev/null || fail "the cutover Job did not complete"
   wait_condition "$1" True 30
@@ -176,7 +178,15 @@ finish_move() {
       NR, failed, paused ? paused : "never", resumed ? resumed : "?"}' "$log"
   local failed; failed=$(grep -v 'read=200' "$log" | head -3 | tr '\n' ' ' || true)
   [ -z "$failed" ] || fail "reads failed during the move: $failed"
+  local gap; gap=$(awk 'function secs(t) { split(t, p, ":"); return p[1] * 3600 + p[2] * 60 + p[3] }
+    /lease=200/ { if (last != "" && secs($1) - last > gap) gap = secs($1) - last; last = secs($1) }
+    END { print gap + 0 }' "$log")
+  echo "  the Lease went at most ${gap}s without a renewal"
+  [ "$gap" -lt "$renew_deadline" ] || fail "the Lease went ${gap}s without a renewal, past leader election's ${renew_deadline}s deadline"
 }
+
+# renew_deadline is leader election's default renew deadline, in seconds.
+renew_deadline=10
 
 forward() {
   step "move from etcd to CockroachDB"

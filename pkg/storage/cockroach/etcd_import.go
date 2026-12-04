@@ -98,11 +98,12 @@ func CheckImportTarget(ctx context.Context, dsn string) error {
 
 // ResetImport removes what an import from etcd wrote to the database at dsn,
 // its objects and its floor, so an import can run again. It refuses a
-// database API servers have written to.
+// database API servers have written to, other than to Leases, which servers
+// write while a move hands leader election over to them.
 func ResetImport(ctx context.Context, dsn string) error {
 	return withPool(ctx, dsn, func(pool *pgxpool.Pool) error {
 		var written bool
-		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM objects WHERE key = '')`).Scan(&written); err != nil {
+		if err := pool.QueryRow(ctx, resetRefusedSQL).Scan(&written); err != nil {
 			return fmt.Errorf("check the database: %w", err)
 		}
 		if written {
@@ -126,6 +127,15 @@ func EmptyDatabase(ctx context.Context, dsn string) (int64, error) {
 	})
 	return live, err
 }
+
+// resetRefusedSQL is whether API servers wrote to the database other than to
+// Leases. Their writes are above the floor, and without a floor, no server
+// started on the import yet, so any write is theirs.
+const resetRefusedSQL = `SELECT CASE WHEN EXISTS (SELECT 1 FROM etcd_import_revision_floor)
+	THEN EXISTS (SELECT 1 FROM objects AS o, etcd_import_revision_floor AS f
+		WHERE o.key <> '' AND o.key NOT LIKE '/leases/%' AND o.rv > f.revision_before_first_write)
+	ELSE EXISTS (SELECT 1 FROM objects WHERE key = '')
+	END`
 
 // emptyTables removes every object and the revision floor.
 func emptyTables(ctx context.Context, pool *pgxpool.Pool) error {

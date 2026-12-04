@@ -52,3 +52,16 @@ func TestCompare(t *testing.T) {
 		{Project: "p", Key: "/missing", Source: 2},
 	}, diffs, "a new revision alone is no difference")
 }
+
+// Leases differ between the sides as leader election renews them, so the
+// compare leaves them out.
+func TestCompareLeavesOutLeases(t *testing.T) {
+	same := cockroach.Object{Key: "/pods/ns/a", Revision: 1, Value: []byte("a")}
+	n, diffs, err := Compare(
+		objects(same, cockroach.Object{Key: "/leases/ns/l", Revision: 2, Value: []byte("old")}),
+		objects(same, cockroach.Object{Key: "/leases/ns/l", Revision: 9, Value: []byte("renewed")}, cockroach.Object{Project: "p", Key: "/leases/ns/new", Revision: 10}),
+	)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.Empty(t, diffs)
+}

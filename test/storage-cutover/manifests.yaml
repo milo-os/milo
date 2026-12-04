@@ -187,8 +187,9 @@ metadata: {name: cutover, namespace: milo}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: cutover}
 subjects: [{kind: ServiceAccount, name: cutover, namespace: milo}]
 ---
-# Writes and reads through the Service every half second, logging each
-# result, so the write pause and any failed read show.
+# Writes, reads and renews a Lease through the Service every half second,
+# logging each result, so the write pause, any failed read, and how long
+# leader election would go without a renewal show.
 apiVersion: v1
 kind: Pod
 metadata: {name: probe, namespace: milo}
@@ -204,12 +205,16 @@ spec:
           -H "Authorization: Bearer $(cat /certs/token)" "$@"
       }
       api=https://milo-apiserver.milo.svc:6443/api/v1/namespaces
+      leases=https://milo-apiserver.milo.svc:6443/apis/coordination.k8s.io/v1/namespaces/default/leases
+      status -H 'Content-Type: application/json' -d '{"metadata":{"name":"probe"}}' $leases >/dev/null
       i=0
       while true; do
         i=$((i+1))
         w=$(status -H 'Content-Type: application/json' -d "{\"metadata\":{\"name\":\"probe-$i\"}}" $api)
         r=$(status "$api?limit=1")
-        echo "$(date -u +%H:%M:%S) write=$w read=$r"
+        l=$(status -X PATCH -H 'Content-Type: application/merge-patch+json' \
+          -d "{\"spec\":{\"renewTime\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000000Z)\"}}" $leases/probe)
+        echo "$(date -u +%H:%M:%S) write=$w read=$r lease=$l"
         sleep 0.5
       done
     volumeMounts: [{name: certs, mountPath: /certs}]

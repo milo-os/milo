@@ -151,7 +151,7 @@ func (o storageOptions) followStorageMigration(ctx context.Context, guard *stora
 	if err := storagemode.Follow(ctx, lw, namespace, name, t, guard, storageMigrationFollowTimeout); err != nil {
 		return err
 	}
-	klog.InfoS("Following the storage mode of a StorageMigration", "storageMigration", o.migration, "storage", t, "readOnly", guard.ReadOnly())
+	klog.InfoS("Following the storage mode of a StorageMigration", "storageMigration", o.migration, "storage", t, "mode", guard.Mode())
 	return nil
 }
 

@@ -30,9 +30,13 @@ import (
 
 // A ServerState is what one API server reports about its storage.
 type ServerState struct {
-	Name           string
+	Name string
+	// ReadOnly and WritesInFlight are about writes other than to Leases.
 	ReadOnly       bool
 	WritesInFlight int64
+	// LeaseWrites is whether the server's storage accepts writes to Leases.
+	LeaseWrites         bool
+	LeaseWritesInFlight int64
 	// Version and EtcdPrefix identify the server's binary and where in etcd
 	// it keeps shared resources.
 	Version, EtcdPrefix string
@@ -219,14 +223,28 @@ func (r *StorageMigrationReconciler) undo(ctx context.Context, m *infrav1alpha1.
 	if meta.IsStatusConditionTrue(m.Status.Conditions, string(infrav1alpha1.PhaseSwitch)) {
 		return 0, needsOperator("Switch is done, so clients have seen the destination's revisions; go back with a StorageMigration the other way")
 	}
-	if err := r.updateStatus(ctx, client.ObjectKeyFromObject(m), func(m *infrav1alpha1.StorageMigration) {
-		m.Status.SourceMode = infrav1alpha1.StorageModeReadWrite
+	key := client.ObjectKeyFromObject(m)
+	source, destination, err := r.deployments(ctx, m)
+	if err != nil {
+		return 0, err
+	}
+	// Switch may have moved Lease writes and some Services to the destination.
+	// The destination stops taking Lease writes before the source takes them
+	// again.
+	if err := r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
 		m.Status.DestinationMode = infrav1alpha1.StorageModeReadOnly
 	}); err != nil {
 		return 0, err
 	}
-	_, destination, err := r.deployments(ctx, m)
-	if err != nil {
+	if err := r.selectServers(ctx, m, source, "Pointing the Service back at the source servers"); err != nil {
+		return 0, err
+	}
+	if wait, err := r.leaseWriters(ctx, m, deploymentKey(m, m.Spec.Destination), false, 0); err != nil || wait > 0 {
+		return wait, err
+	}
+	if err := r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
+		m.Status.SourceMode = infrav1alpha1.StorageModeReadWrite
+	}); err != nil {
 		return 0, err
 	}
 	if err := r.scale(ctx, destination, 0); err != nil {
@@ -271,7 +289,7 @@ func (r *StorageMigrationReconciler) run(ctx context.Context, m *infrav1alpha1.S
 	case infrav1alpha1.PhaseStart:
 		return waitFor(r.start(ctx, m))
 	case infrav1alpha1.PhaseSwitch:
-		return outcome{}, r.switchService(ctx, m)
+		return waitFor(r.switchServers(ctx, m))
 	case infrav1alpha1.PhaseDrain:
 		return waitFor(r.drain(ctx, m))
 	case infrav1alpha1.PhaseCheck:
@@ -361,7 +379,7 @@ func (r *StorageMigrationReconciler) checkBackup(ctx context.Context, b *infrav1
 func (r *StorageMigrationReconciler) readOnly(ctx context.Context, m *infrav1alpha1.StorageMigration) (time.Duration, error) {
 	key := client.ObjectKeyFromObject(m)
 	if err := r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
-		m.Status.SourceMode = infrav1alpha1.StorageModeReadOnly
+		m.Status.SourceMode = infrav1alpha1.StorageModeReadOnlyExceptLeases
 		m.Status.DestinationMode = infrav1alpha1.StorageModeReadOnly
 	}); err != nil {
 		return 0, err
@@ -394,7 +412,8 @@ func (r *StorageMigrationReconciler) states(ctx context.Context, m *infrav1alpha
 	servers := slices.DeleteFunc(slices.Clone(m.Status.Servers), func(s infrav1alpha1.StorageMigrationServer) bool { return s.Deployment == deployment.Name })
 	for _, s := range states {
 		servers = append(servers, infrav1alpha1.StorageMigrationServer{
-			Name: s.Name, Deployment: deployment.Name, ReadOnly: s.ReadOnly, WritesInFlight: s.WritesInFlight, Version: s.Version,
+			Name: s.Name, Deployment: deployment.Name, ReadOnly: s.ReadOnly, WritesInFlight: s.WritesInFlight,
+			LeaseWrites: s.LeaseWrites, LeaseWritesInFlight: s.LeaseWritesInFlight, Version: s.Version,
 		})
 	}
 	slices.SortFunc(servers, func(a, b infrav1alpha1.StorageMigrationServer) int { return strings.Compare(a.Name, b.Name) })
@@ -518,14 +537,52 @@ func (r *StorageMigrationReconciler) start(ctx context.Context, m *infrav1alpha1
 	return 0, r.checkServers(slices.Concat(sources, destinations))
 }
 
-// switchService points every listed Service at the destination's servers.
-// The source's servers keep the connections they hold until Drain.
-func (r *StorageMigrationReconciler) switchService(ctx context.Context, m *infrav1alpha1.StorageMigration) error {
+// switchServers moves Lease writes from the source's servers to the
+// destination's, then points every listed Service at the destination's
+// servers. The source stops taking Lease writes before the destination starts,
+// since two leader election candidates, each on one side, would otherwise
+// each hold a Lease. The source's servers keep the connections they hold until
+// Drain, and a leader still on them can't renew.
+func (r *StorageMigrationReconciler) switchServers(ctx context.Context, m *infrav1alpha1.StorageMigration) (time.Duration, error) {
+	key := client.ObjectKeyFromObject(m)
+	if err := r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
+		m.Status.SourceMode = infrav1alpha1.StorageModeReadOnly
+	}); err != nil {
+		return 0, err
+	}
+	if wait, err := r.leaseWriters(ctx, m, deploymentKey(m, m.Spec.Source), false, 0); err != nil || wait > 0 {
+		return wait, err
+	}
+	if err := r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
+		m.Status.DestinationMode = infrav1alpha1.StorageModeReadOnlyExceptLeases
+	}); err != nil {
+		return 0, err
+	}
+	if wait, err := r.leaseWriters(ctx, m, deploymentKey(m, m.Spec.Destination), true, int(m.Status.SourceReplicas)); err != nil || wait > 0 {
+		return wait, err
+	}
 	_, destination, err := r.deployments(ctx, m)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return r.selectServers(ctx, m, destination, "Pointing the Service at the destination servers")
+	return 0, r.selectServers(ctx, m, destination, "Pointing the Service at the destination servers")
+}
+
+// leaseWriters returns how long to wait until at least want of deployment's
+// servers run, and every one accepts writes to Leases, when accept is set, or
+// rejects them with none under way.
+func (r *StorageMigrationReconciler) leaseWriters(ctx context.Context, m *infrav1alpha1.StorageMigration, deployment types.NamespacedName, accept bool, want int) (time.Duration, error) {
+	states, err := r.states(ctx, m, deployment)
+	if err != nil {
+		return 0, err
+	}
+	if len(states) < want || slices.ContainsFunc(states, func(s ServerState) bool {
+		return s.LeaseWrites != accept || !accept && s.LeaseWritesInFlight > 0
+	}) {
+		klog.V(2).InfoS("Waiting for the servers to change whether they accept Lease writes", "deployment", deployment, "accept", accept, "servers", states)
+		return r.ServerPoll, nil
+	}
+	return 0, nil
 }
 
 // selectServers sets every listed Service's selector to d's labels.

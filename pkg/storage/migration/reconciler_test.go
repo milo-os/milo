@@ -242,7 +242,8 @@ func (f *fixture) followModes(t *testing.T) {
 	m := f.get(t)
 	for deployment, mode := range map[string]infrav1alpha1.StorageMode{sourceServers: m.Status.SourceMode, destinationServers: m.Status.DestinationMode} {
 		for i := range f.servers[deployment] {
-			f.servers[deployment][i].ReadOnly = mode == infrav1alpha1.StorageModeReadOnly
+			f.servers[deployment][i].ReadOnly = mode != infrav1alpha1.StorageModeReadWrite
+			f.servers[deployment][i].LeaseWrites = mode != infrav1alpha1.StorageModeReadOnly
 		}
 	}
 }
@@ -260,9 +261,11 @@ func doneThrough(last infrav1alpha1.StorageMigrationPhase) func(*infrav1alpha1.S
 			meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{Type: string(phase), Status: metav1.ConditionTrue, Reason: "Done"})
 			switch phase {
 			case infrav1alpha1.PhaseReadOnly:
-				m.Status.SourceMode, m.Status.Revision = infrav1alpha1.StorageModeReadOnly, 500
+				m.Status.SourceMode, m.Status.Revision = infrav1alpha1.StorageModeReadOnlyExceptLeases, 500
 			case infrav1alpha1.PhaseCopy:
 				m.Status.RevisionFloor = 1500
+			case infrav1alpha1.PhaseSwitch:
+				m.Status.SourceMode, m.Status.DestinationMode = infrav1alpha1.StorageModeReadOnly, infrav1alpha1.StorageModeReadOnlyExceptLeases
 			}
 			if phase == last {
 				return
@@ -324,7 +327,7 @@ func TestReconcileWaitsForQuietServers(t *testing.T) {
 		{Name: sourceServers + "-a", Deployment: sourceServers, ReadOnly: true},
 		{Name: sourceServers + "-b", Deployment: sourceServers, ReadOnly: true, WritesInFlight: 1},
 	}, m.Status.Servers, "the status shows which server holds the phase up")
-	require.Equal(t, infrav1alpha1.StorageModeReadOnly, m.Status.SourceMode)
+	require.Equal(t, infrav1alpha1.StorageModeReadOnlyExceptLeases, m.Status.SourceMode)
 	require.Zero(t, m.Status.Revision)
 	require.Zero(t, f.stores.revReads)
 
@@ -592,6 +595,76 @@ func TestReconcileAbortsWhenStartTimesOut(t *testing.T) {
 		require.Equal(t, 1, f.stores.resets)
 		require.True(t, f.done)
 	})
+}
+
+// leaseWriters sets whether each of deployment's servers accepts Lease
+// writes, and how many it has under way.
+func (f *fixture) leaseWriters(deployment string, accept bool, inFlight int64) {
+	for i := range f.servers[deployment] {
+		f.servers[deployment][i].LeaseWrites, f.servers[deployment][i].LeaseWritesInFlight = accept, inFlight
+	}
+}
+
+// Switch stops the source's Lease writes, then starts the destination's,
+// then moves the Services, each once the servers report the step before.
+func TestReconcileSwitchHandsLeasesOver(t *testing.T) {
+	f := newFixture(t, doneThrough(infrav1alpha1.PhaseStart))
+	f.startDestination(t, 3)
+	f.leaseWriters(sourceServers, true, 0)
+	step := func() *infrav1alpha1.StorageMigration {
+		t.Helper()
+		_, err := f.reconcile(t)
+		require.NoError(t, err)
+		return f.get(t)
+	}
+	shared := map[string]string{"app.kubernetes.io/name": "milo-apiserver"}
+
+	m := step()
+	require.Equal(t, infrav1alpha1.StorageModeReadOnly, m.Status.SourceMode)
+	require.Equal(t, infrav1alpha1.StorageModeReadOnly, m.Status.DestinationMode, "the source's servers still take Lease writes")
+
+	f.leaseWriters(sourceServers, false, 1)
+	m = step()
+	require.Equal(t, infrav1alpha1.StorageModeReadOnly, m.Status.DestinationMode, "a Lease write is still under way on the source")
+
+	f.leaseWriters(sourceServers, false, 0)
+	m = step()
+	require.Equal(t, infrav1alpha1.StorageModeReadOnlyExceptLeases, m.Status.DestinationMode)
+	require.False(t, done(m, infrav1alpha1.PhaseSwitch))
+	f.requireSelectors(t, shared)
+
+	f.leaseWriters(destinationServers, true, 0)
+	m = step()
+	require.True(t, done(m, infrav1alpha1.PhaseSwitch))
+	f.requireSelectors(t, serverLabels[destinationServers])
+}
+
+// An abort during Switch stops the destination's Lease writes and points
+// the Services back at the source before the source takes writes again.
+func TestReconcileAbortsDuringSwitch(t *testing.T) {
+	f := newFixture(t, func(m *infrav1alpha1.StorageMigration) {
+		doneThrough(infrav1alpha1.PhaseStart)(m)
+		m.Status.SourceMode, m.Status.DestinationMode = infrav1alpha1.StorageModeReadOnly, infrav1alpha1.StorageModeReadOnlyExceptLeases
+		m.Spec.Abort = true
+	})
+	f.startDestination(t, 3)
+	f.leaseWriters(destinationServers, true, 0)
+	svc := &corev1.Service{}
+	require.NoError(t, f.client.Get(t.Context(), types.NamespacedName{Namespace: key.Namespace, Name: service}, svc))
+	svc.Spec.Selector = serverLabels[destinationServers]
+	require.NoError(t, f.client.Update(t.Context(), svc))
+
+	_, err := f.reconcile(t)
+	require.NoError(t, err)
+	m := f.get(t)
+	require.Equal(t, infrav1alpha1.StorageModeReadOnly, m.Status.DestinationMode)
+	require.Equal(t, infrav1alpha1.StorageModeReadOnly, m.Status.SourceMode, "the destination's servers still take Lease writes")
+	f.requireSelectors(t, serverLabels[sourceServers])
+
+	f.followModes(t)
+	_, err = f.reconcile(t)
+	require.NoError(t, err)
+	require.Equal(t, infrav1alpha1.StorageModeReadWrite, f.get(t).Status.SourceMode)
 }
 
 // Once Switch is done, an abort changes nothing and says to go back instead.

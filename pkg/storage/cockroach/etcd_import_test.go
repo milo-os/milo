@@ -100,6 +100,33 @@ func TestImportFromEtcd(t *testing.T) {
 	require.Zero(t, expiring)
 }
 
+// An import that API servers wrote only Leases to resets, since a move hands
+// leader election to its destination before it can still abort.
+func TestResetImportAfterLeaseWrites(t *testing.T) {
+	ctx := t.Context()
+	testBackend(t)
+	dsn, drop, err := createDatabase(ctx, baseDSN, fmt.Sprintf("milo_import_reset_test_%d", time.Now().UnixNano()))
+	require.NoError(t, err)
+	t.Cleanup(drop)
+	require.NoError(t, Migrate(ctx, dsn))
+	require.NoError(t, ImportFromEtcd(ctx, dsn, 1000, seqOf([]Object{
+		{Key: "/pods/test-ns/s", Revision: 50, Value: storedPod(t, "/datum-core/pods/test-ns/s", "s")},
+	})))
+
+	b, err := Open(ctx, dsn, testOptions())
+	require.NoError(t, err)
+	t.Cleanup(b.Close)
+	require.NoError(t, b.hub.waitReady(ctx))
+	leases := testConfig("")
+	leases.ResourcePrefix = "/leases/"
+	lease := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "l", Namespace: "test-ns"}}
+	require.NoError(t, newTestStore(t, b, leases).Create(ctx, "/leases/test-ns/l", lease, &example.Pod{}, 0))
+	b.Close()
+
+	require.NoError(t, ResetImport(ctx, dsn))
+	require.NoError(t, CheckImportTarget(ctx, dsn))
+}
+
 // storedPod is a pod's value as keyBoundTransformer stores it under etcdKey.
 func storedPod(t *testing.T, etcdKey, name string) []byte {
 	t.Helper()

@@ -131,8 +131,8 @@ func (s CockroachDBToEtcd) Import(ctx context.Context, _, floor int64) error {
 }
 
 // Compare compares CockroachDB's objects with etcd's by value, since the copy
-// gave each a new revision, and fails when a key under the layout changed
-// after the copy.
+// gave each a new revision, and fails when a key under the layout other than
+// a Lease changed after the copy.
 func (s CockroachDBToEtcd) Compare(ctx context.Context, _ int64) (int, []Difference, error) {
 	m, ok, err := readMarker(ctx, s.Etcd)
 	if err != nil {
@@ -144,7 +144,7 @@ func (s CockroachDBToEtcd) Compare(ctx context.Context, _ int64) (int, []Differe
 	var changed []string
 	etcd := func(yield func(cockroach.Object, error) bool) {
 		for o, err := range ReadEtcd(ctx, s.Etcd, s.Layout, 0) {
-			if err == nil && o.Revision > m.MirrorRevision {
+			if err == nil && o.Revision > m.MirrorRevision && !isLease(o.Key) {
 				changed = append(changed, s.Layout.etcdKey(o))
 			}
 			if !yield(o, err) {
@@ -249,9 +249,11 @@ func compacted(rev int64, err error) error {
 
 // Metric names the API servers export about their storage.
 const (
-	readOnlyMetric       = "milo_storage_read_only"
-	writesInFlightMetric = "milo_storage_writes_in_flight"
-	infoMetric           = "milo_storage_info"
+	readOnlyMetric            = "milo_storage_read_only"
+	writesInFlightMetric      = "milo_storage_writes_in_flight"
+	leaseWritesMetric         = "milo_storage_lease_writes"
+	leaseWritesInFlightMetric = "milo_storage_lease_writes_in_flight"
+	infoMetric                = "milo_storage_info"
 )
 
 // PodServers reads the storage state of a Deployment's API servers from
@@ -314,16 +316,23 @@ func (s PodServers) state(ctx context.Context, url string) (ServerState, error) 
 	if err != nil {
 		return ServerState{}, fmt.Errorf("parse the metrics of %s: %w", url, err)
 	}
-	var metrics [3]*dto.Metric
-	for i, name := range []string{readOnlyMetric, writesInFlightMetric, infoMetric} {
+	var metrics [5]*dto.Metric
+	for i, name := range []string{readOnlyMetric, writesInFlightMetric, leaseWritesMetric, leaseWritesInFlightMetric, infoMetric} {
 		f, ok := families[name]
 		if !ok || len(f.GetMetric()) != 1 {
 			return ServerState{}, fmt.Errorf("%s doesn't report %s; it runs a version without read-only mode", url, name)
 		}
 		metrics[i] = f.GetMetric()[0]
 	}
-	readOnly, writes, info := metrics[0], metrics[1], metrics[2]
-	state := ServerState{Name: url, ReadOnly: readOnly.GetGauge().GetValue() == 1, WritesInFlight: int64(writes.GetGauge().GetValue())}
+	value := func(m *dto.Metric) float64 { return m.GetGauge().GetValue() }
+	info := metrics[4]
+	state := ServerState{
+		Name:                url,
+		ReadOnly:            value(metrics[0]) == 1,
+		WritesInFlight:      int64(value(metrics[1])),
+		LeaseWrites:         value(metrics[2]) == 1,
+		LeaseWritesInFlight: int64(value(metrics[3])),
+	}
 	for _, l := range info.GetLabel() {
 		switch l.GetName() {
 		case "version":
