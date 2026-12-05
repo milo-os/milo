@@ -237,6 +237,7 @@ func (in *StorageMigrationSpec) DeepCopyInto(out *StorageMigrationSpec) {
 		copy(*out, *in)
 	}
 	out.StartTimeout = in.StartTimeout
+	out.CopyTimeout = in.CopyTimeout
 	if in.Gates != nil {
 		in, out := &in.Gates, &out.Gates
 		*out = make([]StorageMigrationPhase, len(*in))

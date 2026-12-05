@@ -298,6 +298,18 @@ way.<br/>
         </td>
         <td>false</td>
       </tr><tr>
+        <td><b>copyTimeout</b></td>
+        <td>string</td>
+        <td>
+          CopyTimeout is how long Copy may run before the move aborts on its own,
+so a copy that keeps failing or never finishes doesn't hold writes. A
+copy still under way when it runs out is canceled. A Copy that fails
+waits for an operator instead, and 0 waits without a limit.<br/>
+          <br/>
+            <i>Default</i>: 5m<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
         <td><b><a href="#storagemigrationspecetcdbackup">etcdBackup</a></b></td>
         <td>object</td>
         <td>

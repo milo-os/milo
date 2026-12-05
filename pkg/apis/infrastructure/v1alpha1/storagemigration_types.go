@@ -73,6 +73,14 @@ type StorageMigrationSpec struct {
 	// +optional
 	StartTimeout metav1.Duration `json:"startTimeout,omitempty"`
 
+	// CopyTimeout is how long Copy may run before the move aborts on its own,
+	// so a copy that keeps failing or never finishes doesn't hold writes. A
+	// copy still under way when it runs out is canceled. A Copy that fails
+	// waits for an operator instead, and 0 waits without a limit.
+	// +kubebuilder:default="5m"
+	// +optional
+	CopyTimeout metav1.Duration `json:"copyTimeout,omitempty"`
+
 	// Gates are phases the move doesn't start until they're removed.
 	// +optional
 	// +listType=set
@@ -120,7 +128,8 @@ const (
 	// records the source's revision once no other write is under way.
 	PhaseReadOnly StorageMigrationPhase = "ReadOnly"
 	// PhaseCopy copies the source's objects at that revision and compares
-	// the copy.
+	// the copy. Its condition is Unknown while it copies, since the time it
+	// began, which CopyTimeout counts from.
 	PhaseCopy StorageMigrationPhase = "Copy"
 	// PhaseStart starts as many destination servers as the source has, and
 	// waits until they are ready and read-only. Its condition is Unknown while
