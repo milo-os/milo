@@ -40,6 +40,9 @@ type ServerState struct {
 	// Version and EtcdPrefix identify the server's binary and where in etcd
 	// it keeps shared resources.
 	Version, EtcdPrefix string
+	// Storage is the engine the server serves from, as its --storage-engine
+	// flag names it.
+	Storage string
 }
 
 // Servers reports the API servers of a Deployment.
@@ -319,10 +322,10 @@ func (r *StorageMigrationReconciler) run(ctx context.Context, m *infrav1alpha1.S
 }
 
 // preflight checks what the move needs while writes still work: the source's
-// servers agree on their version and on the etcd prefix this move reads, the
-// Deployments don't overlap, the source isn't rolling out, every listed
-// Service routes to the source's servers, etcd was backed up recently, and
-// both storages can take the move.
+// servers agree on their version and on the etcd prefix this move reads, and
+// serve from the move's source storage, the Deployments don't overlap, the
+// source isn't rolling out, every listed Service routes to the source's
+// servers, etcd was backed up recently, and both storages can take the move.
 func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1alpha1.StorageMigration) (string, error) {
 	states, err := r.states(ctx, m, deploymentKey(m, m.Spec.Source))
 	if err != nil {
@@ -331,7 +334,7 @@ func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1al
 	if len(states) == 0 {
 		return "", errors.New("no source server reports its state yet")
 	}
-	if err := r.checkServers(states); err != nil {
+	if err := r.checkServers(m, states, nil); err != nil {
 		return "", err
 	}
 	source, _, err := r.deployments(ctx, m)
@@ -355,14 +358,26 @@ func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1al
 }
 
 // checkServers fails unless every server keeps shared resources under the etcd
-// prefix this move reads, and runs the same version as the first.
-func (r *StorageMigrationReconciler) checkServers(states []ServerState) error {
-	for _, s := range states {
+// prefix this move reads, runs the same version as the first, and serves the
+// storage the move names for its side.
+func (r *StorageMigrationReconciler) checkServers(m *infrav1alpha1.StorageMigration, sources, destinations []ServerState) error {
+	all := slices.Concat(sources, destinations)
+	for i, s := range all {
 		if layout, err := NewEtcdLayout(s.EtcdPrefix); err != nil || layout != r.EtcdLayout {
 			return needsOperator("server %s keeps shared resources under etcd prefix %q, and this move reads %q", s.Name, s.EtcdPrefix, r.EtcdLayout.shared)
 		}
-		if s.Version != states[0].Version {
-			return needsOperator("server %s runs version %s, and the others %s", s.Name, s.Version, states[0].Version)
+		if s.Version != all[0].Version {
+			return needsOperator("server %s runs version %s, and the others %s", s.Name, s.Version, all[0].Version)
+		}
+		side, want := "source", m.Spec.Source.Type
+		if i >= len(sources) {
+			side, want = "destination", m.Spec.Destination.Type
+		}
+		switch {
+		case s.Storage == "":
+			return needsOperator("server %s doesn't report the storage it serves from; it runs a version older than the move needs", s.Name)
+		case !strings.EqualFold(s.Storage, string(want)):
+			return needsOperator("server %s serves from %s, and this move's %s is %s; check the Deployments the move names", s.Name, s.Storage, side, want)
 		}
 	}
 	return nil
@@ -550,7 +565,7 @@ func (r *StorageMigrationReconciler) start(ctx context.Context, m *infrav1alpha1
 	if err != nil {
 		return 0, err
 	}
-	return 0, r.checkServers(slices.Concat(sources, destinations))
+	return 0, r.checkServers(m, sources, destinations)
 }
 
 // switchServers moves Lease writes from the source's servers to the

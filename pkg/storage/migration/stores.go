@@ -385,6 +385,8 @@ func (s PodServers) state(ctx context.Context, url string) (ServerState, error) 
 			state.Version = l.GetValue()
 		case "etcd_prefix":
 			state.EtcdPrefix = l.GetValue()
+		case "storage":
+			state.Storage = l.GetValue()
 		}
 	}
 	return state, nil
