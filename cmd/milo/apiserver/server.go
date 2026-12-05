@@ -336,7 +336,7 @@ func checkProjectStorageIdleTimeout(d time.Duration) error {
 // run runs the API server, keeping its resources where storageConfig says.
 func run(ctx context.Context, opts options.CompletedOptions, storageConfig storageOptions) error {
 	klog.Infof("Version: %+v", version.Get())
-	storagemode.SetServerInfo(version.Get().GitVersion, opts.Etcd.StorageConfig.Prefix)
+	storagemode.SetServerInfo(version.Get().GitVersion, opts.Etcd.StorageConfig.Prefix, storageConfig.engine)
 
 	klog.InfoS("Golang settings", "GOGC", os.Getenv("GOGC"), "GOMAXPROCS", os.Getenv("GOMAXPROCS"), "GOTRACEBACK", os.Getenv("GOTRACEBACK"))
 

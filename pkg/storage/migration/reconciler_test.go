@@ -105,10 +105,13 @@ func (s fakeServers) States(_ context.Context, d types.NamespacedName) ([]Server
 	return states, nil
 }
 
-func readOnly(n int) []ServerState {
+// readOnly returns n read-only servers that serve from storage, which the
+// fixture's move names "etcd" for its source and "cockroachdb" for its
+// destination.
+func readOnly(n int, storage string) []ServerState {
 	states := make([]ServerState, n)
 	for i := range states {
-		states[i] = ServerState{Name: fmt.Sprint(i), ReadOnly: true, Version: "v1", EtcdPrefix: "/datum-core"}
+		states[i] = ServerState{Name: fmt.Sprint(i), ReadOnly: true, Version: "v1", EtcdPrefix: "/datum-core", Storage: storage}
 	}
 	return states
 }
@@ -184,7 +187,7 @@ func newFixture(t *testing.T, change func(*infrav1alpha1.StorageMigration)) *fix
 	source := objects[1].(*appsv1.Deployment)
 	source.Status = appsv1.DeploymentStatus{ObservedGeneration: 1, Replicas: 3, UpdatedReplicas: 3, ReadyReplicas: 3}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(m).Build()
-	f := &fixture{client: c, stores: &fakeStores{rev: 500}, servers: fakeServers{sourceServers: readOnly(3)}}
+	f := &fixture{client: c, stores: &fakeStores{rev: 500}, servers: fakeServers{sourceServers: readOnly(3, "etcd")}}
 	layout, err := NewEtcdLayout("/datum-core")
 	require.NoError(t, err)
 	f.r = &StorageMigrationReconciler{
@@ -235,7 +238,7 @@ func (f *fixture) startDestination(t *testing.T, n int32) {
 	d := f.deployment(t, destinationServers)
 	d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation, UpdatedReplicas: n, ReadyReplicas: n}
 	require.NoError(t, f.client.Status().Update(t.Context(), d))
-	f.servers[destinationServers] = readOnly(int(n))
+	f.servers[destinationServers] = readOnly(int(n), "cockroachdb")
 }
 
 // requireSelectors checks every Service selects want.
@@ -351,7 +354,7 @@ func TestReconcileWaitsForQuietServers(t *testing.T) {
 	require.Zero(t, m.Status.Revision)
 	require.Zero(t, f.stores.revReads)
 
-	f.servers[sourceServers] = readOnly(2)
+	f.servers[sourceServers] = readOnly(2, "etcd")
 	_, err = f.reconcile(t)
 	require.NoError(t, err)
 	require.Equal(t, int64(500), f.get(t).Status.Revision)
@@ -447,7 +450,7 @@ func TestReconcileStartWaitsForTheDestination(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, time.Second, res.RequeueAfter)
 
-	f.servers[destinationServers] = readOnly(3)
+	f.servers[destinationServers] = readOnly(3, "cockroachdb")
 	_, err = f.reconcile(t)
 	require.NoError(t, err)
 	require.True(t, done(f.get(t), infrav1alpha1.PhaseStart))
@@ -505,8 +508,9 @@ func TestReconcileChecksTheFloor(t *testing.T) {
 }
 
 // Preflight checks the source's servers agree with each other and with the
-// move on their version and etcd prefix, that the source isn't rolling out,
-// and that etcd was backed up recently.
+// move on their version and etcd prefix, that they serve from the move's
+// source storage, that the source isn't rolling out, and that etcd was backed
+// up recently.
 func TestReconcilePreflight(t *testing.T) {
 	for name, tc := range map[string]struct {
 		servers      []ServerState
@@ -515,12 +519,14 @@ func TestReconcilePreflight(t *testing.T) {
 		preflightErr error
 		want         string
 	}{
-		"passes":         {servers: readOnly(2)},
-		"another prefix": {servers: []ServerState{{Name: "a", Version: "v1", EtcdPrefix: "/registry"}}, want: `etcd prefix "/registry"`},
-		"mixed versions": {servers: []ServerState{{Name: "a", Version: "v1", EtcdPrefix: "/datum-core"}, {Name: "b", Version: "v2", EtcdPrefix: "/datum-core"}}, want: "runs version v2"},
-		"rolling out":    {servers: readOnly(2), replicas: 4, want: "is rolling out"},
-		"an old backup":  {servers: readOnly(2), backup: 2 * time.Hour, want: "no Job of CronJob etcd-system/etcd-backup completed"},
-		"stores say no":  {servers: readOnly(2), preflightErr: needsOperator("CockroachDB isn't empty"), want: "CockroachDB isn't empty"},
+		"passes":              {servers: readOnly(2, "etcd")},
+		"another prefix":      {servers: []ServerState{{Name: "a", Version: "v1", EtcdPrefix: "/registry", Storage: "etcd"}}, want: `etcd prefix "/registry"`},
+		"mixed versions":      {servers: []ServerState{{Name: "a", Version: "v1", EtcdPrefix: "/datum-core", Storage: "etcd"}, {Name: "b", Version: "v2", EtcdPrefix: "/datum-core", Storage: "etcd"}}, want: "runs version v2"},
+		"swapped Deployments": {servers: readOnly(2, "cockroachdb"), want: "serves from cockroachdb, and this move's source is Etcd"},
+		"no storage label":    {servers: readOnly(2, ""), want: "doesn't report the storage it serves from"},
+		"rolling out":         {servers: readOnly(2, "etcd"), replicas: 4, want: "is rolling out"},
+		"an old backup":       {servers: readOnly(2, "etcd"), backup: 2 * time.Hour, want: "no Job of CronJob etcd-system/etcd-backup completed"},
+		"stores say no":       {servers: readOnly(2, "etcd"), preflightErr: needsOperator("CockroachDB isn't empty"), want: "CockroachDB isn't empty"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t, func(m *infrav1alpha1.StorageMigration) {
@@ -561,6 +567,15 @@ func TestReconcileStartChecksTheVersion(t *testing.T) {
 	f.startDestination(t, 3)
 	f.servers[destinationServers][2].Version = "v2"
 	f.requireFails(t, string(infrav1alpha1.PhaseStart), "runs version v2")
+}
+
+// Start refuses destination servers that serve from the source's storage, as
+// they do when the move names the wrong Deployment.
+func TestReconcileStartChecksTheStorage(t *testing.T) {
+	f := newFixture(t, doneThrough(infrav1alpha1.PhaseCopy))
+	f.startDestination(t, 3)
+	f.servers[destinationServers][1].Storage = "etcd"
+	f.requireFails(t, string(infrav1alpha1.PhaseStart), "serves from etcd, and this move's destination is CockroachDB")
 }
 
 // An abort before Switch makes the source read-write again, stops the

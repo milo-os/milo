@@ -49,19 +49,20 @@ var leaseWritesInFlightMetric = k8smetrics.NewGauge(&k8smetrics.GaugeOpts{
 
 var infoMetric = k8smetrics.NewGaugeVec(&k8smetrics.GaugeOpts{
 	Name: "milo_storage_info",
-	Help: "1, labelled with the API server's version and the etcd prefix it keeps shared resources under, " +
-		"which a storage migration checks are the same on both sides of the move.",
+	Help: "1, labelled with the API server's version, the etcd prefix it keeps shared resources under, " +
+		"and the storage engine it serves from. A storage migration checks the version and prefix are the same " +
+		"on both sides of the move, and that each side serves the engine the move names for it.",
 	StabilityLevel: k8smetrics.ALPHA,
-}, []string{"version", "etcd_prefix"})
+}, []string{"version", "etcd_prefix", "storage"})
 
 func init() {
 	legacyregistry.MustRegister(readOnlyMetric, writesInFlightMetric, leaseWritesMetric, leaseWritesInFlightMetric, infoMetric)
 }
 
-// SetServerInfo exports the server's version and the etcd prefix it keeps
-// shared resources under.
-func SetServerInfo(version, etcdPrefix string) {
-	infoMetric.WithLabelValues(version, etcdPrefix).Set(1)
+// SetServerInfo exports the server's version, the etcd prefix it keeps shared
+// resources under, and the storage engine it serves from.
+func SetServerInfo(version, etcdPrefix, storage string) {
+	infoMetric.WithLabelValues(version, etcdPrefix, storage).Set(1)
 }
 
 // A Guard rejects writes to the storage while it is read-only. The zero Guard
