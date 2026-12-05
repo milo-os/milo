@@ -20,8 +20,15 @@ type Object struct {
 	Value    []byte
 }
 
-// importBatch is how many objects one import transaction writes.
-const importBatch = 500
+// importBatch and importBatchBytes are how many objects, and how many bytes
+// of their keys and values, one import statement writes at most. CockroachDB
+// refuses a statement over 16 MiB by default
+// (sql.conn.max_read_buffer_message_size), and an object can be over 1 MiB,
+// so a batch closes at whichever limit it reaches first.
+const (
+	importBatch      = 500
+	importBatchBytes = 4 << 20
+)
 
 // withPool connects to the database at dsn for the length of f.
 func withPool(ctx context.Context, dsn string, f func(*pgxpool.Pool) error) error {
@@ -48,12 +55,13 @@ func ImportFromEtcd(ctx context.Context, dsn string, floor int64, objects iter.S
 		}
 		var batch upsertRows
 		var project string
+		var size int
 		flush := func() error {
 			if len(batch.keys) == 0 {
 				return nil
 			}
 			_, err := pool.Exec(ctx, importSQL, project, batch.keys, batch.revs, batch.values)
-			batch = upsertRows{}
+			batch, size = upsertRows{}, 0
 			if err != nil {
 				return fmt.Errorf("import objects of project %q: %w", project, err)
 			}
@@ -68,13 +76,14 @@ func ImportFromEtcd(ctx context.Context, dsn string, floor int64, objects iter.S
 			case o.Revision <= 0 || o.Revision >= floor:
 				return fmt.Errorf("object %q in project %q has revision %d, outside 1 to the floor %d", o.Key, o.Project, o.Revision, floor)
 			}
-			if o.Project != project || len(batch.keys) == importBatch {
+			if o.Project != project || len(batch.keys) == importBatch || size+len(o.Key)+len(o.Value) > importBatchBytes {
 				if err := flush(); err != nil {
 					return err
 				}
 				project = o.Project
 			}
 			batch.add(o.Key, o.Revision, false, o.Value)
+			size += len(o.Key) + len(o.Value)
 		}
 		if err := flush(); err != nil {
 			return err

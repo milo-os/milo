@@ -100,6 +100,31 @@ func TestImportFromEtcd(t *testing.T) {
 	require.Zero(t, expiring)
 }
 
+// A project whose objects add up to more than CockroachDB takes in one
+// statement imports in several.
+func TestImportFromEtcdSplitsALargeProject(t *testing.T) {
+	ctx := t.Context()
+	testBackend(t)
+	dsn, drop, err := createDatabase(ctx, baseDSN, fmt.Sprintf("milo_import_large_test_%d", time.Now().UnixNano()))
+	require.NoError(t, err)
+	t.Cleanup(drop)
+	require.NoError(t, Migrate(ctx, dsn))
+
+	// 200 objects of 100 KiB, 20 MiB in all, are fewer than one batch's
+	// count and more than CockroachDB's 16 MiB statement limit.
+	objects := make([]Object, 200)
+	for i := range objects {
+		objects[i] = Object{Project: "dns", Key: fmt.Sprintf("/dnsrecordsets/ns/r%03d", i), Revision: int64(i + 1), Value: bytes.Repeat([]byte{byte(i)}, 100<<10)}
+	}
+	require.NoError(t, ImportFromEtcd(ctx, dsn, 1000, seqOf(objects)))
+	var read []Object
+	for o, err := range ReadObjects(ctx, dsn) {
+		require.NoError(t, err)
+		read = append(read, o)
+	}
+	require.Equal(t, objects, read)
+}
+
 // An import that API servers wrote only Leases to resets, since a move hands
 // leader election to its destination before it can still abort.
 func TestResetImportAfterLeaseWrites(t *testing.T) {
