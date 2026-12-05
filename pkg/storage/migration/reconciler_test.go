@@ -3,6 +3,7 @@ package migration
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -46,6 +47,10 @@ type fakeStores struct {
 	resets       int
 	diffs        []Difference
 	preflightErr error
+	// importErr fails every import, and hangImport makes each one run until
+	// its context ends.
+	importErr  error
+	hangImport bool
 	// syncs are the sides Leases were synced to, in order.
 	syncs []string
 	// finishes counts the calls to Finish.
@@ -76,8 +81,15 @@ func (s *fakeStores) ImportedFloor(context.Context) (int64, bool, error) {
 	return s.floor, s.floor != 0, nil
 }
 
-func (s *fakeStores) Import(_ context.Context, _, floor int64) error {
+func (s *fakeStores) Import(ctx context.Context, _, floor int64) error {
 	s.imports++
+	if s.hangImport {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if s.importErr != nil {
+		return s.importErr
+	}
 	s.floor = floor
 	return nil
 }
@@ -647,6 +659,47 @@ func TestReconcileAbortsWhenStartTimesOut(t *testing.T) {
 		require.Equal(t, 1, f.stores.resets)
 		require.True(t, f.done)
 	})
+}
+
+// A Copy that keeps failing, or that hangs, aborts on its own at CopyTimeout,
+// so writes don't stay frozen until etcd compacts the revision it reads.
+func TestReconcileAbortsWhenCopyTimesOut(t *testing.T) {
+	for name, hang := range map[string]bool{"keeps failing": false, "hangs": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFixture(t, func(m *infrav1alpha1.StorageMigration) {
+					doneThrough(infrav1alpha1.PhaseReadOnly)(m)
+					m.Spec.CopyTimeout = metav1.Duration{Duration: 5 * time.Minute}
+				})
+				f.stores.importErr = errors.New("message size 30 MiB bigger than maximum allowed message size 16 MiB")
+				f.stores.hangImport = hang
+				if hang {
+					_, err := f.reconcile(t)
+					require.ErrorIs(t, err, context.DeadlineExceeded, "the import is canceled at the timeout")
+				} else {
+					for range 4 {
+						_, err := f.reconcile(t)
+						require.ErrorContains(t, err, "message size")
+						require.Equal(t, metav1.ConditionUnknown, f.condition(t, string(infrav1alpha1.PhaseCopy)).Status)
+						time.Sleep(time.Minute)
+					}
+					require.Equal(t, infrav1alpha1.StorageModeReadOnlyExceptLeases, f.get(t).Status.SourceMode, "Copy is still retrying")
+					time.Sleep(2 * time.Minute)
+				}
+
+				_, err := f.reconcile(t)
+				require.NoError(t, err)
+				require.Equal(t, infrav1alpha1.StorageModeReadWrite, f.get(t).Status.SourceMode)
+				f.followModes(t)
+				_, err = f.reconcile(t)
+				require.NoError(t, err)
+				aborted := f.condition(t, infrav1alpha1.ConditionAborted)
+				require.Equal(t, metav1.ConditionTrue, aborted.Status)
+				require.Equal(t, "CopyTimedOut", aborted.Reason)
+				require.True(t, f.done)
+			})
+		})
+	}
 }
 
 // leaseWriters sets whether each of deployment's servers accepts Lease

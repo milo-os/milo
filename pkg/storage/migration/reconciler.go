@@ -142,7 +142,7 @@ func (r *StorageMigrationReconciler) Reconcile(ctx context.Context, req reconcil
 			}
 		})
 	}
-	if m.Spec.Abort || startTimedOut(m) {
+	if m.Spec.Abort || timedOut(m) != "" {
 		return r.abort(ctx, m)
 	}
 	phase, ok := nextPhase(m)
@@ -210,7 +210,12 @@ func (r *StorageMigrationReconciler) abort(ctx context.Context, m *infrav1alpha1
 	}
 	reason, message := "Done", "The source's servers are read-write, and the destination's copy is removed"
 	if !m.Spec.Abort {
-		reason, message = "StartTimedOut", fmt.Sprintf("The destination's servers weren't ready within %s. %s", m.Spec.StartTimeout.Duration, message)
+		switch timedOut(m) {
+		case infrav1alpha1.PhaseCopy:
+			reason, message = "CopyTimedOut", fmt.Sprintf("The copy didn't finish within %s. %s", m.Spec.CopyTimeout.Duration, message)
+		case infrav1alpha1.PhaseStart:
+			reason, message = "StartTimedOut", fmt.Sprintf("The destination's servers weren't ready within %s. %s", m.Spec.StartTimeout.Duration, message)
+		}
 	}
 	klog.InfoS("Aborted the storage migration", "storageMigration", key, "reason", reason)
 	if err := r.setCondition(ctx, key, infrav1alpha1.ConditionAborted, metav1.ConditionTrue, reason, message); err != nil {
@@ -220,12 +225,31 @@ func (r *StorageMigrationReconciler) abort(ctx context.Context, m *infrav1alpha1
 	return reconcile.Result{}, nil
 }
 
-// startTimedOut reports whether Start has waited for the destination's
-// servers longer than the spec allows.
-func startTimedOut(m *infrav1alpha1.StorageMigration) bool {
-	c := meta.FindStatusCondition(m.Status.Conditions, string(infrav1alpha1.PhaseStart))
-	timeout := m.Spec.StartTimeout.Duration
-	return timeout > 0 && c != nil && c.Status == metav1.ConditionUnknown && time.Since(c.LastTransitionTime.Time) > timeout
+// timedOut returns the phase, Copy or Start, that has run longer than the spec
+// allows, or "" if neither has.
+func timedOut(m *infrav1alpha1.StorageMigration) infrav1alpha1.StorageMigrationPhase {
+	for _, p := range []struct {
+		phase   infrav1alpha1.StorageMigrationPhase
+		timeout time.Duration
+	}{
+		{infrav1alpha1.PhaseCopy, m.Spec.CopyTimeout.Duration},
+		{infrav1alpha1.PhaseStart, m.Spec.StartTimeout.Duration},
+	} {
+		if deadline, ok := phaseDeadline(m, p.phase, p.timeout); ok && !time.Now().Before(deadline) {
+			return p.phase
+		}
+	}
+	return ""
+}
+
+// phaseDeadline returns when phase runs out of timeout, counted from when its
+// condition became Unknown, and false while it isn't running or has no limit.
+func phaseDeadline(m *infrav1alpha1.StorageMigration, phase infrav1alpha1.StorageMigrationPhase, timeout time.Duration) (time.Time, bool) {
+	c := meta.FindStatusCondition(m.Status.Conditions, string(phase))
+	if timeout <= 0 || c == nil || c.Status != metav1.ConditionUnknown {
+		return time.Time{}, false
+	}
+	return c.LastTransitionTime.Add(timeout), true
 }
 
 // undo runs the steps of an abort, and returns how long to wait before looking
@@ -487,11 +511,28 @@ func (r *StorageMigrationReconciler) readOnlyServers(ctx context.Context, m *inf
 
 // copy imports the source at the recorded revision, unless an import already
 // set the floor, then compares the copy. It never imports twice: a copy that
-// doesn't match stops the move for an operator.
+// doesn't match stops the move for an operator. A copy still under way at the
+// CopyTimeout is canceled, and the move then aborts.
 func (r *StorageMigrationReconciler) copy(ctx context.Context, m *infrav1alpha1.StorageMigration) error {
 	rev := m.Status.Revision
 	if rev == 0 {
 		return needsOperator("no revision recorded to copy at")
+	}
+	key := client.ObjectKeyFromObject(m)
+	if c := meta.FindStatusCondition(m.Status.Conditions, string(infrav1alpha1.PhaseCopy)); c == nil || c.Status != metav1.ConditionUnknown {
+		if err := r.setCondition(ctx, key, string(infrav1alpha1.PhaseCopy), metav1.ConditionUnknown,
+			"Copying", fmt.Sprintf("Copying the source at revision %d", rev)); err != nil {
+			return err
+		}
+		var err error
+		if m, err = r.get(ctx, key); err != nil {
+			return err
+		}
+	}
+	if deadline, ok := phaseDeadline(m, infrav1alpha1.PhaseCopy, m.Spec.CopyTimeout.Duration); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
 	}
 	floor := rev + m.Spec.RevisionBuffer
 	existing, imported, err := r.Stores.ImportedFloor(ctx)

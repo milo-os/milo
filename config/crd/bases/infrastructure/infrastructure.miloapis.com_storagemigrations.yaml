@@ -63,6 +63,14 @@ spec:
                   removed. Once Switch is done, going back is a StorageMigration the other
                   way.
                 type: boolean
+              copyTimeout:
+                default: 5m
+                description: |-
+                  CopyTimeout is how long Copy may run before the move aborts on its own,
+                  so a copy that keeps failing or never finishes doesn't hold writes. A
+                  copy still under way when it runs out is canceled. A Copy that fails
+                  waits for an operator instead, and 0 waits without a limit.
+                type: string
               destination:
                 description: Destination is the storage the move ends on.
                 properties:
