@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	resourcemanagercontroller "go.miloapis.com/milo/internal/controllers/resourcemanager"
@@ -10,11 +11,15 @@ import (
 	"go.miloapis.com/milo/pkg/features"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
@@ -43,11 +48,33 @@ func organizationAdmissionContext(t *testing.T, userInfo authenticationv1.UserIn
 	return ctx
 }
 
+// provisionerClient answers SubjectAccessReviews for the provision verb on
+// organizations, allowing only the given usernames.
+func provisionerClient(scheme *runtime.Scheme, provisioners []string, objs ...client.Object) client.Client {
+	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			review, ok := obj.(*authorizationv1.SubjectAccessReview)
+			if !ok {
+				return c.Create(ctx, obj, opts...)
+			}
+			attrs := review.Spec.ResourceAttributes
+			review.Status.Allowed = attrs != nil &&
+				attrs.Group == resourcemanagerv1alpha1.GroupVersion.Group &&
+				attrs.Resource == "organizations" &&
+				attrs.Verb == OrganizationProvisionVerb &&
+				slices.Contains(provisioners, review.Spec.User)
+			return nil
+		},
+	}).Build()
+}
+
+const provisionerUsername = "system:control@crm.miloapis.com"
+
 func TestOrganizationMutator_Default(t *testing.T) {
 	scheme := runtime.NewScheme()
 	utilruntime.Must(resourcemanagerv1alpha1.AddToScheme(scheme))
 
-	mutator := &OrganizationMutator{}
+	mutator := &OrganizationMutator{client: provisionerClient(scheme, []string{provisionerUsername})}
 
 	t.Run("legacy mode leaves user-chosen name and type", func(t *testing.T) {
 		withFeatureGate(t, false)
@@ -117,6 +144,34 @@ func TestOrganizationMutator_Default(t *testing.T) {
 		}
 		assertHasOrganizationNamespaceFinalizer(t, org)
 	})
+
+	t.Run("unified mode leaves a provisioner's name and type", func(t *testing.T) {
+		withFeatureGate(t, true)
+		org := &resourcemanagerv1alpha1.Organization{
+			ObjectMeta: metav1.ObjectMeta{Name: "acme-corp"},
+			Spec: resourcemanagerv1alpha1.OrganizationSpec{
+				Type: resourcemanagerv1alpha1.OrganizationTypeStandard,
+			},
+		}
+		ctx := organizationAdmissionContext(t, authenticationv1.UserInfo{
+			Username: provisionerUsername,
+			Groups:   []string{"system:authenticated"},
+		})
+
+		if err := mutator.Default(ctx, org); err != nil {
+			t.Fatalf("Default() error = %v", err)
+		}
+		if org.Name != "acme-corp" || org.GenerateName != "" {
+			t.Fatalf("name/generateName = %q/%q, want acme-corp and none", org.Name, org.GenerateName)
+		}
+		if org.Spec.Type != resourcemanagerv1alpha1.OrganizationTypeStandard {
+			t.Fatalf("type = %q, want Standard", org.Spec.Type)
+		}
+		if _, ok := org.Annotations[resourcemanagerv1alpha1.OrganizationCreatorUserUIDAnnotation]; ok {
+			t.Fatal("creator annotation set on a provisioner's organization")
+		}
+		assertHasOrganizationNamespaceFinalizer(t, org)
+	})
 }
 
 // assertHasOrganizationNamespaceFinalizer fails the test unless org carries
@@ -138,6 +193,7 @@ func TestOrganizationValidator_ValidateCreate(t *testing.T) {
 	scheme := runtime.NewScheme()
 	utilruntime.Must(resourcemanagerv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(iamv1alpha1.AddToScheme(scheme))
+	utilruntime.Must(corev1.AddToScheme(scheme))
 
 	user := &iamv1alpha1.User{
 		ObjectMeta: metav1.ObjectMeta{
@@ -145,7 +201,7 @@ func TestOrganizationValidator_ValidateCreate(t *testing.T) {
 			UID:  "uid-123",
 		},
 	}
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(user).Build()
+	fakeClient := provisionerClient(scheme, []string{provisionerUsername}, user)
 	validator := &OrganizationValidator{client: fakeClient}
 
 	t.Run("legacy mode accepts user-chosen name and type", func(t *testing.T) {
@@ -224,6 +280,51 @@ func TestOrganizationValidator_ValidateCreate(t *testing.T) {
 
 		if _, err := validator.ValidateCreate(ctx, org); err != nil {
 			t.Fatalf("ValidateCreate() error = %v", err)
+		}
+	})
+
+	t.Run("unified mode lets a provisioner choose the name without becoming owner", func(t *testing.T) {
+		withFeatureGate(t, true)
+		org := &resourcemanagerv1alpha1.Organization{
+			ObjectMeta: metav1.ObjectMeta{Name: "acme-corp"},
+			Spec: resourcemanagerv1alpha1.OrganizationSpec{
+				Type: resourcemanagerv1alpha1.OrganizationTypeStandard,
+			},
+		}
+		ctx := organizationAdmissionContext(t, authenticationv1.UserInfo{
+			Username: provisionerUsername,
+			Groups:   []string{"system:authenticated"},
+		})
+
+		if _, err := validator.ValidateCreate(ctx, org); err != nil {
+			t.Fatalf("ValidateCreate() error = %v", err)
+		}
+		var memberships resourcemanagerv1alpha1.OrganizationMembershipList
+		if err := fakeClient.List(context.Background(), &memberships); err != nil {
+			t.Fatalf("listing memberships: %v", err)
+		}
+		if len(memberships.Items) != 0 {
+			t.Fatalf("memberships = %d, want none for a provisioner", len(memberships.Items))
+		}
+	})
+
+	t.Run("refuses the request when the access check fails", func(t *testing.T) {
+		withFeatureGate(t, true)
+		failing := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				return context.DeadlineExceeded
+			},
+		}).Build()
+		org := &resourcemanagerv1alpha1.Organization{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "org-"},
+		}
+		ctx := organizationAdmissionContext(t, authenticationv1.UserInfo{
+			Username: provisionerUsername,
+			Groups:   []string{"system:authenticated"},
+		})
+
+		if _, err := (&OrganizationValidator{client: failing}).ValidateCreate(ctx, org); err == nil {
+			t.Fatal("ValidateCreate() expected an error when the access check fails")
 		}
 	})
 }
