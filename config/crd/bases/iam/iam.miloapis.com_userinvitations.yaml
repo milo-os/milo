@@ -62,7 +62,9 @@ spec:
               expirationDate:
                 description: |-
                   ExpirationDate is the date and time when the UserInvitation will expire.
-                  If not specified, the UserInvitation will never expire.
+                  If not specified, it defaults to 7 days after creation, except on email
+                  domain offers, which do not expire. It must be no more than 30 days in
+                  the future, and cannot be removed once set.
                 format: date-time
                 type: string
                 x-kubernetes-validations:

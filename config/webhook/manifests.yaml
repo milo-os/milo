@@ -480,6 +480,7 @@ webhooks:
     operations:
     - CREATE
     - UPDATE
+    - DELETE
     resources:
     - organizations
   sideEffects: NoneOnDryRun
