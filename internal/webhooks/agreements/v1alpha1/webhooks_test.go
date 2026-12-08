@@ -86,13 +86,26 @@ func organization(name string) *resourcemanagerv1alpha1.Organization {
 	return o
 }
 
-func membership(org, userName string) *resourcemanagerv1alpha1.OrganizationMembership {
+const (
+	ownerRole          = "resourcemanager.miloapis.com-organizationowner"
+	ownerRoleNamespace = "milo-system"
+)
+
+func membership(org, userName string, roles ...resourcemanagerv1alpha1.RoleReference) *resourcemanagerv1alpha1.OrganizationMembership {
 	m := &resourcemanagerv1alpha1.OrganizationMembership{}
 	m.Name = "member-" + userName
 	m.Namespace = "organization-" + org
 	m.Spec.OrganizationRef.Name = org
 	m.Spec.UserRef.Name = userName
+	m.Spec.Roles = roles
 	return m
+}
+
+// ownerOf returns a membership that grants the organization owner role.
+func ownerOf(org, userName string) *resourcemanagerv1alpha1.OrganizationMembership {
+	return membership(org, userName,
+		resourcemanagerv1alpha1.RoleReference{Name: "viewer", Namespace: ownerRoleNamespace},
+		resourcemanagerv1alpha1.RoleReference{Name: ownerRole, Namespace: ownerRoleNamespace})
 }
 
 // acceptance returns a complete acceptance of rev by u1 for themselves, as the
@@ -307,15 +320,33 @@ func TestDocumentAcceptanceMutator(t *testing.T) {
 	})
 }
 
+// inContext returns a request context whose caller is userID, in the context
+// of the given parent kind and name, or in the platform context when kind is
+// empty.
+func inContext(userID, group, kind, name string) context.Context {
+	info := authenticationv1.UserInfo{UID: userID}
+	if kind != "" {
+		info.Extra = map[string]authenticationv1.ExtraValue{
+			iamv1alpha1.ParentAPIGroupExtraKey: {group},
+			iamv1alpha1.ParentKindExtraKey:     {kind},
+			iamv1alpha1.ParentNameExtraKey:     {name},
+		}
+	}
+	return admissionContext(info)
+}
+
 func TestDocumentAcceptanceValidator(t *testing.T) {
-	ctx := context.Background()
+	ctx := inContext("u1", "iam.miloapis.com", "User", "u1")
 	v1 := revision("terms-of-service-v1-0-0", "v1.0.0", now.Add(-48*time.Hour))
 	v2 := revision("terms-of-service-v2-0-0", "v2.0.0", now.Add(-time.Hour))     // current
 	v3 := revision("terms-of-service-v3-0-0", "v3.0.0", now.Add(7*24*time.Hour)) // scheduled
 	v := &DocumentAcceptanceValidator{
 		Reader: newReader(document("terms-of-service"), v1, v2, v3,
-			user("u1"), user("u2"), organization("acme"), membership("acme", "u1")),
-		Now: clock,
+			user("u1"), user("u2"), user("u3"), organization("acme"),
+			ownerOf("acme", "u1"), membership("acme", "u3", resourcemanagerv1alpha1.RoleReference{Name: "viewer"})),
+		Now:                clock,
+		OwnerRoleName:      ownerRole,
+		OwnerRoleNamespace: ownerRoleNamespace,
 	}
 
 	forOrg := func(org string) *agreementsv1alpha1.DocumentAcceptance {
@@ -333,10 +364,15 @@ func TestDocumentAcceptanceValidator(t *testing.T) {
 		acc     *agreementsv1alpha1.DocumentAcceptance
 		wantErr string
 	}{
-		"current revision":                     {acceptance(v2), ""},
-		"scheduled later revision":             {acceptance(v3), ""},
-		"outdated revision":                    {acceptance(v1), `revision v1.0.0 of document "terms-of-service" is outdated; accept the current revision "terms-of-service-v2-0-0" (v2.0.0) instead`},
-		"for an organization it's a member of": {forOrg("acme"), ""},
+		"current revision":            {acceptance(v2), ""},
+		"scheduled later revision":    {acceptance(v3), ""},
+		"outdated revision":           {acceptance(v1), `revision v1.0.0 of document "terms-of-service" is outdated; accept the current revision "terms-of-service-v2-0-0" (v2.0.0) instead`},
+		"for an organization it owns": {forOrg("acme"), ""},
+		"for an organization it's a plain member of": {func() *agreementsv1alpha1.DocumentAcceptance {
+			a := forOrg("acme")
+			a.Spec.AccepterRef.Name = "u3"
+			return renamed(a)
+		}(), `user "u3" is a member of organization "acme" but doesn't hold its owner role (milo-system/resourcemanager.miloapis.com-organizationowner)`},
 		"for an organization it isn't a member of": {func() *agreementsv1alpha1.DocumentAcceptance {
 			a := forOrg("acme")
 			a.Spec.AccepterRef.Name = "u2"
@@ -387,11 +423,51 @@ func TestDocumentAcceptanceValidator(t *testing.T) {
 		})
 	}
 
+	t.Run("in the organization's context, only an owner", func(t *testing.T) {
+		orgCtx := func(caller string) context.Context {
+			return inContext(caller, "resourcemanager.miloapis.com", "Organization", "acme")
+		}
+		_, err := v.ValidateCreate(orgCtx("u1"), forOrg("acme"))
+		expectErr(t, err, "")
+		a := forOrg("acme")
+		a.Spec.AccepterRef.Name = "u3"
+		_, err = v.ValidateCreate(orgCtx("u3"), renamed(a))
+		expectErr(t, err, `doesn't hold its owner role`)
+	})
+
+	t.Run("in the platform context, for any existing user", func(t *testing.T) {
+		platform := inContext("crm-service", "", "", "")
+		for _, accepter := range []string{"u1", "u2", "u3"} {
+			a := forOrg("acme")
+			a.Spec.AccepterRef.Name = accepter
+			_, err := v.ValidateCreate(platform, renamed(a))
+			expectErr(t, err, "")
+		}
+		a := forOrg("acme")
+		a.Spec.AccepterRef.Name = "ghost"
+		_, err := v.ValidateCreate(platform, renamed(a))
+		expectErr(t, err, `spec.accepterRef.name: Not found: "ghost"`)
+		_, err = v.ValidateCreate(platform, forOrg("missing"))
+		expectErr(t, err, `spec.subjectRef.name: Not found: "missing"`)
+	})
+
+	t.Run("owner role not configured", func(t *testing.T) {
+		unset := *v
+		unset.OwnerRoleName = ""
+		_, err := unset.ValidateCreate(ctx, forOrg("acme"))
+		expectErr(t, err, "the organization owner role isn't configured")
+	})
+
+	t.Run("no admission request", func(t *testing.T) {
+		_, err := v.ValidateCreate(context.Background(), acceptance(v2))
+		expectErr(t, err, "reading the admission request")
+	})
+
 	t.Run("subject kind the revision doesn't expect", func(t *testing.T) {
 		userOnly := revision("user-terms-v1-0-0", "v1.0.0", now.Add(-time.Hour))
 		userOnly.Spec.DocumentRef.Name = "user-terms"
 		userOnly.Spec.ExpectedSubjectKinds = []agreementsv1alpha1.SubjectKind{{APIGroup: "iam.miloapis.com", Kind: "User"}}
-		v := &DocumentAcceptanceValidator{Reader: newReader(userOnly, user("u1"), organization("acme"), membership("acme", "u1")), Now: clock}
+		v := &DocumentAcceptanceValidator{Reader: newReader(userOnly, user("u1"), organization("acme"), ownerOf("acme", "u1")), Now: clock}
 		a := acceptance(userOnly)
 		a.Spec.SubjectRef = agreementsv1alpha1.SubjectReference{APIGroup: "resourcemanager.miloapis.com", Kind: "Organization", Name: "acme"}
 		_, err := v.ValidateCreate(ctx, renamed(a))

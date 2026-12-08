@@ -146,7 +146,7 @@ func registerCoreControlPlaneWebhooksWithoutNotes(mgr controllerruntime.Manager)
 	if err := agreementsv1alpha1webhook.SetupDocumentRevisionWebhooksWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up documentrevision webhook: %w", err)
 	}
-	if err := agreementsv1alpha1webhook.SetupDocumentAcceptanceWebhooksWithManager(mgr); err != nil {
+	if err := agreementsv1alpha1webhook.SetupDocumentAcceptanceWebhooksWithManager(mgr, OrganizationOwnerRoleName, OrganizationOwnerRoleNamespace); err != nil {
 		return fmt.Errorf("setting up documentacceptance webhook: %w", err)
 	}
 	return nil

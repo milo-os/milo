@@ -122,7 +122,10 @@ of its text.<br/>
         <td><b><a href="#documentacceptancespecsubjectref">subjectRef</a></b></td>
         <td>object</td>
         <td>
-          SubjectRef is the user or organization the acceptance is on behalf of.<br/>
+          SubjectRef is the user or organization the acceptance is on behalf of.
+In the user and organization contexts, only a user who holds the
+organization's owner role may accept on an organization's behalf. A
+platform-context caller may name any existing user as the accepter.<br/>
           <br/>
             <i>Validations</i>:<li>(self.apiGroup == 'iam.miloapis.com' && self.kind == 'User') || (self.apiGroup == 'resourcemanager.miloapis.com' && self.kind == 'Organization'): subject must be an iam.miloapis.com/User or a resourcemanager.miloapis.com/Organization</li>
         </td>
@@ -282,6 +285,9 @@ Signature is the form the user's agreement took.
 
 
 SubjectRef is the user or organization the acceptance is on behalf of.
+In the user and organization contexts, only a user who holds the
+organization's owner role may accept on an organization's behalf. A
+platform-context caller may name any existing user as the accepter.
 
 <table>
     <thead>

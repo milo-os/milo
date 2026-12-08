@@ -172,8 +172,11 @@ spec:
                 - type
                 type: object
               subjectRef:
-                description: SubjectRef is the user or organization the acceptance
-                  is on behalf of.
+                description: |-
+                  SubjectRef is the user or organization the acceptance is on behalf of.
+                  In the user and organization contexts, only a user who holds the
+                  organization's owner role may accept on an organization's behalf. A
+                  platform-context caller may name any existing user as the accepter.
                 properties:
                   apiGroup:
                     description: APIGroup is the subject's API group.

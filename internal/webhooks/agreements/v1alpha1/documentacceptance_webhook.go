@@ -28,12 +28,18 @@ const (
 )
 
 // SetupDocumentAcceptanceWebhooksWithManager registers the DocumentAcceptance
-// webhooks.
-func SetupDocumentAcceptanceWebhooksWithManager(mgr ctrl.Manager) error {
+// webhooks. ownerRoleName and ownerRoleNamespace name the organization owner
+// role, the only role whose holders may accept on an organization's behalf.
+func SetupDocumentAcceptanceWebhooksWithManager(mgr ctrl.Manager, ownerRoleName, ownerRoleNamespace string) error {
 	documentAcceptanceLog.Info("Setting up agreements.miloapis.com documentacceptance webhooks")
 	return ctrl.NewWebhookManagedBy(mgr, &agreementsv1alpha1.DocumentAcceptance{}).
 		WithDefaulter(&DocumentAcceptanceMutator{Reader: mgr.GetAPIReader(), Now: time.Now}).
-		WithValidator(&DocumentAcceptanceValidator{Reader: mgr.GetAPIReader(), Now: time.Now}).
+		WithValidator(&DocumentAcceptanceValidator{
+			Reader:             mgr.GetAPIReader(),
+			Now:                time.Now,
+			OwnerRoleName:      ownerRoleName,
+			OwnerRoleNamespace: ownerRoleNamespace,
+		}).
 		Complete()
 }
 
@@ -110,6 +116,11 @@ type DocumentAcceptanceValidator struct {
 	Reader client.Reader
 	// Now returns the current time.
 	Now func() time.Time
+	// OwnerRoleName and OwnerRoleNamespace name the organization owner role.
+	// In the user and organization contexts, only a user whose membership
+	// grants this role may accept on an organization's behalf.
+	OwnerRoleName      string
+	OwnerRoleNamespace string
 }
 
 var _ admission.Validator[*agreementsv1alpha1.DocumentAcceptance] = &DocumentAcceptanceValidator{}
@@ -167,7 +178,11 @@ func (v *DocumentAcceptanceValidator) ValidateCreate(ctx context.Context, acc *a
 		return nil, err
 	}
 
-	errs, err := v.validatePeople(ctx, acc.Spec.SubjectRef, *acc.Spec.AccepterRef, spec)
+	req, err := admission.RequestFromContext(ctx)
+	if err != nil {
+		return nil, apierrors.NewInternalError(fmt.Errorf("reading the admission request: %w", err))
+	}
+	errs, err = v.validatePeople(ctx, acc.Spec.SubjectRef, *acc.Spec.AccepterRef, isPlatformContext(req), spec)
 	if err != nil {
 		return nil, err
 	}
@@ -205,8 +220,13 @@ func (v *DocumentAcceptanceValidator) validateRevisionIsAcceptable(ctx context.C
 }
 
 // validatePeople checks that the subject and accepter exist, and that a user
-// accepting for an organization is one of its members.
-func (v *DocumentAcceptanceValidator) validatePeople(ctx context.Context, subject agreementsv1alpha1.SubjectReference, accepter agreementsv1alpha1.AccepterReference, spec *field.Path) (field.ErrorList, error) {
+// accepting for an organization owns it.
+//
+// A platform-context caller, such as a service recording a customer's
+// acceptance at onboarding, may name any existing user as the accepter: the
+// user may not have joined the organization yet, and only callers granted
+// create in the platform context get this far.
+func (v *DocumentAcceptanceValidator) validatePeople(ctx context.Context, subject agreementsv1alpha1.SubjectReference, accepter agreementsv1alpha1.AccepterReference, platform bool, spec *field.Path) (field.ErrorList, error) {
 	var errs field.ErrorList
 
 	user := &iamv1alpha1.User{}
@@ -232,33 +252,62 @@ func (v *DocumentAcceptanceValidator) validatePeople(ctx context.Context, subjec
 			errs = append(errs, field.NotFound(spec.Child("subjectRef", "name"), subject.Name))
 			break
 		}
-		member, err := v.isMember(ctx, subject.Name, accepter.Name)
+		if platform {
+			break
+		}
+		member, owner, err := v.membership(ctx, subject.Name, accepter.Name)
 		if err != nil {
 			return nil, err
 		}
-		if !member {
+		switch {
+		case !member:
 			errs = append(errs, field.Forbidden(spec.Child("accepterRef", "name"), fmt.Sprintf(
-				"user %q isn't a member of organization %q, so can't accept on its behalf", accepter.Name, subject.Name)))
+				"user %q isn't a member of organization %q, so can't accept on its behalf; an owner of the organization must accept", accepter.Name, subject.Name)))
+		case !owner:
+			errs = append(errs, field.Forbidden(spec.Child("accepterRef", "name"), fmt.Sprintf(
+				"user %q is a member of organization %q but doesn't hold its owner role (%s/%s), so can't accept on its behalf; ask an owner of the organization to accept",
+				accepter.Name, subject.Name, v.OwnerRoleNamespace, v.OwnerRoleName)))
 		}
 	}
 	return errs, nil
 }
 
-// isMember reports whether the user has a membership in the organization.
-func (v *DocumentAcceptanceValidator) isMember(ctx context.Context, organization, user string) (bool, error) {
+// membership reports whether the user is a member of the organization, and
+// whether a membership grants the organization owner role.
+func (v *DocumentAcceptanceValidator) membership(ctx context.Context, organization, user string) (member, owner bool, err error) {
+	if v.OwnerRoleName == "" || v.OwnerRoleNamespace == "" {
+		return false, false, apierrors.NewInternalError(fmt.Errorf("the organization owner role isn't configured, so acceptances for organizations can't be checked"))
+	}
 	memberships := &resourcemanagerv1alpha1.OrganizationMembershipList{}
 	if err := v.Reader.List(ctx, memberships,
 		client.InNamespace("organization-"+organization),
 		client.MatchingFields{membershipUserField: user},
 	); err != nil {
-		return false, apierrors.NewInternalError(fmt.Errorf("listing memberships of organization %q: %w", organization, err))
+		return false, false, apierrors.NewInternalError(fmt.Errorf("listing memberships of organization %q: %w", organization, err))
 	}
 	for _, m := range memberships.Items {
-		if m.Spec.OrganizationRef.Name == organization && m.Spec.UserRef.Name == user {
-			return true, nil
+		if m.Spec.OrganizationRef.Name != organization || m.Spec.UserRef.Name != user || m.DeletionTimestamp != nil {
+			continue
+		}
+		member = true
+		for _, role := range m.Spec.Roles {
+			// An empty role namespace means the membership's own namespace.
+			ns := role.Namespace
+			if ns == "" {
+				ns = m.Namespace
+			}
+			if role.Name == v.OwnerRoleName && ns == v.OwnerRoleNamespace {
+				return true, true, nil
+			}
 		}
 	}
-	return false, nil
+	return member, false, nil
+}
+
+// isPlatformContext reports whether the request was made in the platform
+// context rather than in a user's or an organization's context.
+func isPlatformContext(req admission.Request) bool {
+	return len(req.UserInfo.Extra[iamv1alpha1.ParentKindExtraKey]) == 0
 }
 
 // ValidateUpdate has nothing to check: the CRD refuses any change to spec.
