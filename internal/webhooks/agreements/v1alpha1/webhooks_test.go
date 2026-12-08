@@ -2,7 +2,9 @@ package v1alpha1
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	"go.miloapis.com/milo/internal/agreements"
 	agreementsv1alpha1 "go.miloapis.com/milo/pkg/apis/agreements/v1alpha1"
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	resourcemanagerv1alpha1 "go.miloapis.com/milo/pkg/apis/resourcemanager/v1alpha1"
@@ -36,6 +39,12 @@ var (
 // newReader returns a fake API server reader that answers the same field
 // selectors the webhooks send.
 func newReader(objs ...client.Object) client.Reader {
+	return newStore(objs...)
+}
+
+// newStore is newReader that can also write, standing in for the API server's
+// storage, which refuses a second object with the same name.
+func newStore(objs ...client.Object) client.Client {
 	return fake.NewClientBuilder().WithScheme(testScheme).WithObjects(objs...).
 		WithIndex(&agreementsv1alpha1.DocumentRevision{}, documentRefField, func(o client.Object) []string {
 			return []string{o.(*agreementsv1alpha1.DocumentRevision).Spec.DocumentRef.Name}
@@ -216,14 +225,30 @@ func TestDocumentRevisionValidator(t *testing.T) {
 	}{
 		"higher version":     {revision("terms-of-service-v2-0-0", "v2.0.0", now), ""},
 		"numerically higher": {revision("terms-of-service-v1-10-0", "v1.10.0", now), ""},
-		"same version":       {revision("terms-of-service-v1-0-0-again", "v1.0.0", now), `must be higher than v1.0.0, the highest version of document "terms-of-service"`},
+		"same version":       {revision("terms-of-service-v1-0-0", "v1.0.0", now), `must be higher than v1.0.0, the highest version of document "terms-of-service"`},
 		"lower version":      {revision("terms-of-service-v0-9-0", "v0.9.0", now), "must be higher than v1.0.0"},
 		"missing document": {func() *agreementsv1alpha1.DocumentRevision {
-			r := revision("x", "v1.0.0", now)
+			r := revision("missing-v1-0-0", "v1.0.0", now)
 			r.Spec.DocumentRef.Name = "missing"
 			return r
 		}(), `spec.documentRef.name: Not found: "missing"`},
-		"name too long for acceptances": {revision(strings.Repeat("a", 243), "v3.0.0", now), "metadata.name: Too long"},
+		"name too long for acceptances": {func() *agreementsv1alpha1.DocumentRevision {
+			doc := strings.Repeat("a", 240)
+			r := revision(doc+"-v3-0-0", "v3.0.0", now)
+			r.Spec.DocumentRef.Name = doc
+			return r
+		}(), "metadata.name: Too long"},
+		"name with a suffix": {revision("terms-of-service-v2-0-0-again", "v2.0.0", now),
+			`metadata.name: Invalid value: "terms-of-service-v2-0-0-again": must be "terms-of-service-v2-0-0"`},
+		"name for another version": {revision("terms-of-service-v3-0-0", "v2.0.0", now),
+			`must be "terms-of-service-v2-0-0"`},
+		"name for another document": {revision("privacy-policy-v2-0-0", "v2.0.0", now),
+			`must be "terms-of-service-v2-0-0"`},
+		"generateName": {func() *agreementsv1alpha1.DocumentRevision {
+			r := revision("terms-of-service-x7k2p", "v2.0.0", now)
+			r.GenerateName = "terms-of-service-"
+			return r
+		}(), `metadata.generateName: Forbidden: a revision's name is fixed by its document and version; leave generateName unset and set metadata.name to "terms-of-service-v2-0-0"`},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -232,10 +257,112 @@ func TestDocumentRevisionValidator(t *testing.T) {
 		})
 	}
 
-	_, err := v.ValidateDelete(ctx, v1)
-	expectErr(t, err, "revisions are permanent records")
-	if !apierrors.IsForbidden(err) {
-		t.Errorf("delete: want Forbidden, got %v", err)
+	// Deletes are refused whether or not an acceptance names the revision,
+	// and the refusal says how to replace it instead.
+	for _, r := range []*agreementsv1alpha1.DocumentRevision{v1, revision("terms-of-service-v9-0-0", "v9.0.0", now.Add(time.Hour))} {
+		_, err := v.ValidateDelete(ctx, r)
+		expectErr(t, err, "revisions are permanent records of what users accepted and can't be deleted; to replace this one, publish a higher version whose effectiveDate is no later than "+r.Spec.EffectiveDate.UTC().Format(time.RFC3339))
+		if !apierrors.IsForbidden(err) {
+			t.Errorf("delete: want Forbidden, got %v", err)
+		}
+	}
+}
+
+// TestOverlappingPublishesStoreOneRevision is the regression test for two
+// publishes of one document and version racing. Both read the revision list
+// before either is stored, so both pass the version check; only the name
+// rule, enforced by storage, keeps the second out.
+func TestOverlappingPublishesStoreOneRevision(t *testing.T) {
+	ctx := context.Background()
+	v1 := revision("terms-of-service-v1-0-0", "v1.0.0", now.Add(-time.Hour))
+
+	t.Run("different requested names", func(t *testing.T) {
+		snapshot := &DocumentRevisionValidator{Reader: newReader(document("terms-of-service"), v1)}
+		store := newStore(document("terms-of-service"), v1)
+		stored := 0
+		for _, name := range []string{"terms-of-service-v2-0-0", "terms-of-service-v2-0-0-retry", "tos-v2"} {
+			r := revision(name, "v2.0.0", now)
+			if _, err := snapshot.ValidateCreate(ctx, r); err != nil {
+				continue
+			}
+			if err := store.Create(ctx, r); err != nil {
+				t.Fatalf("create %s: %v", name, err)
+			}
+			stored++
+		}
+		assertOneRevision(t, store, stored)
+	})
+
+	t.Run("racing creates of the same name", func(t *testing.T) {
+		store := newStore(document("terms-of-service"), v1)
+		// Every publisher passes admission against the list as it stood
+		// before any of them was stored.
+		snapshot := &DocumentRevisionValidator{Reader: newReader(document("terms-of-service"), v1)}
+		const publishers = 20
+		var (
+			wg            sync.WaitGroup
+			mu            sync.Mutex
+			stored        int
+			alreadyExists int
+		)
+		start := make(chan struct{})
+		for i := 0; i < publishers; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				r := revision(agreementsv1alpha1.RevisionName("terms-of-service", "v2.0.0"), "v2.0.0", now)
+				r.Spec.Content.Data = fmt.Sprintf("publisher %d", i)
+				if _, err := snapshot.ValidateCreate(ctx, r); err != nil {
+					t.Errorf("publisher %d refused in admission: %v", i, err)
+					return
+				}
+				<-start
+				err := store.Create(ctx, r)
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case err == nil:
+					stored++
+				case apierrors.IsAlreadyExists(err):
+					alreadyExists++
+				default:
+					t.Errorf("publisher %d: %v", i, err)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		if alreadyExists != publishers-1 {
+			t.Errorf("%d publishers got AlreadyExists, want %d", alreadyExists, publishers-1)
+		}
+		assertOneRevision(t, store, stored)
+	})
+
+	t.Run("a publish after the first is stored", func(t *testing.T) {
+		store := newStore(document("terms-of-service"), v1, revision("terms-of-service-v2-0-0", "v2.0.0", now))
+		live := &DocumentRevisionValidator{Reader: store}
+		_, err := live.ValidateCreate(ctx, revision("terms-of-service-v2-0-0", "v2.0.0", now))
+		expectErr(t, err, "must be higher than v2.0.0")
+	})
+}
+
+// assertOneRevision checks that storage holds exactly one v2.0.0 revision of
+// the document, and that HighestRevision picks it without ambiguity.
+func assertOneRevision(t *testing.T, store client.Client, stored int) {
+	t.Helper()
+	if stored != 1 {
+		t.Errorf("%d publishes were stored, want 1", stored)
+	}
+	revisions, err := listRevisions(context.Background(), store, "terms-of-service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	highest, err := agreements.HighestRevision(revisions)
+	if err != nil {
+		t.Fatalf("HighestRevision: %v", err)
+	}
+	if highest.Name != "terms-of-service-v2-0-0" || len(revisions) != 2 {
+		t.Errorf("highest = %s of %d revisions, want terms-of-service-v2-0-0 of 2", highest.Name, len(revisions))
 	}
 }
 

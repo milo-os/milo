@@ -381,10 +381,15 @@ request when it is omitted.
 
 
 DocumentRevision freezes one version of a Document's text. Its spec can't
-change after creation, and it can't be deleted.
+change after creation, and it can't be deleted: acceptances point to it as
+the text the user saw. To replace a mistaken revision, publish a higher
+version whose effectiveDate is no later than the mistaken one's.
 
 A revision whose spec.restricted is true is hidden from every caller that
 isn't allowed get on the documentrevisions/hidden subresource.
+The name must be the document name, a dash, and the version with its dots
+replaced by dashes, for example terms-of-service-v2-0-0, so the API server
+stores at most one revision per document and version.
 
 <table>
     <thead>

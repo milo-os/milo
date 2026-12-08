@@ -233,6 +233,21 @@ func TestDocumentRevisionRules(t *testing.T) {
 	large.Spec.Content.Data = strings.Repeat("x", 262144)
 	v.expect(t, "update largest content unchanged", large, large.DeepCopy(), "")
 
+	// The name carries the document and version, so the API server's name
+	// uniqueness allows one revision per document and version.
+	for _, name := range []string{"terms-of-service-v2-0-0-again", "terms-of-service-v2", "terms-of-service-v1-0-0", "other-v2-0-0", "terms-of-service-abc12"} {
+		misnamed := revision()
+		misnamed.Name = name
+		v.expect(t, "name "+name, misnamed, nil, "metadata.name must be <spec.documentRef.name>-<spec.version")
+	}
+	if got, want := agreementsv1alpha1.RevisionName("terms-of-service", "v2.10.0"), "terms-of-service-v2-10-0"; got != want {
+		t.Errorf("RevisionName = %q, want %q", got, want)
+	}
+	minor := revision()
+	minor.Spec.Version = "v2.10.0"
+	minor.Name = agreementsv1alpha1.RevisionName("terms-of-service", "v2.10.0")
+	v.expect(t, "name from RevisionName", minor, nil, "")
+
 	mismatched := revision()
 	mismatched.Spec.ExpectedSubjectKinds = []agreementsv1alpha1.SubjectKind{{APIGroup: "iam.miloapis.com", Kind: "Organization"}}
 	v.expect(t, "subject kind in the wrong group", mismatched, nil, "subject kind must be")
