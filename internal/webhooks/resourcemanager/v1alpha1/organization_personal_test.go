@@ -142,6 +142,12 @@ func TestOrganizationValidator_ValidateUpdate_PersonalOrganizationOwner(t *testi
 			users:       []client.Object{owningUser(nil)},
 			wantRefused: true,
 		},
+		"refuses renaming the owning user while it is live": {
+			oldOrg:      personalOrganization(owner),
+			newOrg:      personalOrganization(userOwnerReference("other", personalOrgOwnerUID)),
+			users:       []client.Object{owningUser(nil)},
+			wantRefused: true,
+		},
 		"allows removing the owning user while it is being deleted": {
 			oldOrg: personalOrganization(owner),
 			newOrg: personalOrganization(),

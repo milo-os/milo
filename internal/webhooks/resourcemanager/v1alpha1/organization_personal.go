@@ -52,7 +52,7 @@ func (v *OrganizationValidator) validatePersonalOrganizationOwnerUpdate(ctx cont
 	if oldOwner == nil {
 		return nil, nil
 	}
-	if newOwner := personalOrganizationOwner(newOrg); newOwner != nil && newOwner.UID == oldOwner.UID {
+	if newOwner := personalOrganizationOwner(newOrg); newOwner != nil && newOwner.UID == oldOwner.UID && newOwner.Name == oldOwner.Name {
 		return nil, nil
 	}
 	allowed, err := v.personalOrganizationReleased(ctx, oldOwner)
