@@ -41,8 +41,13 @@ func CompareVersions(a, b agreementsv1alpha1.DocumentVersion) (int, error) {
 
 // HighestRevision returns the revision with the highest version, or nil when
 // revisions is empty.
+//
+// The name rule makes two revisions of one version impossible to store. If
+// it still finds two, from data written before that rule, it refuses to pick
+// and returns an error naming both, because neither can be shown to users as
+// the text they accept. Callers fail closed on that error.
 func HighestRevision(revisions []agreementsv1alpha1.DocumentRevision) (*agreementsv1alpha1.DocumentRevision, error) {
-	var highest *agreementsv1alpha1.DocumentRevision
+	var highest, tied *agreementsv1alpha1.DocumentRevision
 	for i := range revisions {
 		r := &revisions[i]
 		if highest == nil {
@@ -53,9 +58,16 @@ func HighestRevision(revisions []agreementsv1alpha1.DocumentRevision) (*agreemen
 		if err != nil {
 			return nil, err
 		}
-		if cmp > 0 {
-			highest = r
+		switch {
+		case cmp > 0:
+			highest, tied = r, nil
+		case cmp == 0:
+			tied = r
 		}
+	}
+	if tied != nil {
+		return nil, fmt.Errorf("revisions %q and %q both have version %s, so neither is unambiguously the highest",
+			highest.Name, tied.Name, highest.Spec.Version)
 	}
 	return highest, nil
 }

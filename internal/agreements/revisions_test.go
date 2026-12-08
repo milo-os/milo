@@ -1,6 +1,7 @@
 package agreements
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -76,5 +77,38 @@ func TestCurrentRevision(t *testing.T) {
 	highest, err := HighestRevision(revisions)
 	if err != nil || highest.Name != "v3" {
 		t.Errorf("highest = %v, %v; want v3", highest, err)
+	}
+}
+
+func TestHighestRevisionRefusesDuplicateVersions(t *testing.T) {
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+
+	// Two revisions share the highest version: no answer.
+	_, err := HighestRevision([]agreementsv1alpha1.DocumentRevision{
+		rev("a", "v1.0.0", now), rev("b", "v2.0.0", now), rev("c", "v2.0.0", now),
+	})
+	if err == nil || !strings.Contains(err.Error(), `revisions "b" and "c" both have version v2.0.0`) {
+		t.Errorf("err = %v, want a refusal naming b and c", err)
+	}
+
+	// A duplicate below the highest doesn't matter.
+	highest, err := HighestRevision([]agreementsv1alpha1.DocumentRevision{
+		rev("a", "v1.0.0", now), rev("b", "v1.0.0", now), rev("c", "v2.0.0", now),
+	})
+	if err != nil || highest.Name != "c" {
+		t.Errorf("highest = %v, %v; want c", highest, err)
+	}
+
+	// A higher version after a tie clears it.
+	highest, err = HighestRevision([]agreementsv1alpha1.DocumentRevision{
+		rev("a", "v1.0.0", now), rev("b", "v1.0.0", now), rev("c", "v1.1.0", now),
+	})
+	if err != nil || highest.Name != "c" {
+		t.Errorf("highest = %v, %v; want c", highest, err)
+	}
+
+	// CurrentRevision inherits the refusal.
+	if _, err := CurrentRevision([]agreementsv1alpha1.DocumentRevision{rev("a", "v1.0.0", now), rev("b", "v1.0.0", now)}, now); err == nil {
+		t.Error("CurrentRevision picked one of two equal versions")
 	}
 }
