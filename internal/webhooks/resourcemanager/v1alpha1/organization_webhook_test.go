@@ -344,10 +344,10 @@ func TestValidateOrganizationUpdate_CreatorAnnotation(t *testing.T) {
 		old, new    map[string]string
 		expectError bool
 	}{
-		"absent on both":           {old: nil, new: map[string]string{"other": "x"}},
-		"unchanged before removal": {old: map[string]string{key: "creator"}, new: map[string]string{key: "creator"}},
-		"removed by the bootstrap": {old: map[string]string{key: "creator"}, new: map[string]string{}},
-		"added after creation":     {old: nil, new: map[string]string{key: "someone-else"}, expectError: true},
+		"absent on both":                                         {old: nil, new: map[string]string{"other": "x"}},
+		"unchanged before removal":                               {old: map[string]string{key: "creator"}, new: map[string]string{key: "creator"}},
+		"removed by the bootstrap":                               {old: map[string]string{key: "creator"}, new: map[string]string{}},
+		"added after creation":                                   {old: nil, new: map[string]string{key: "someone-else"}, expectError: true},
 		"added with an empty value, which the bootstrap ignores": {old: nil, new: map[string]string{key: ""}},
 		"changed to another user":                                {old: map[string]string{key: "creator"}, new: map[string]string{key: "someone-else"}, expectError: true},
 	}
