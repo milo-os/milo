@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -327,4 +328,45 @@ func TestOrganizationValidator_ValidateCreate(t *testing.T) {
 			t.Fatal("ValidateCreate() expected an error when the access check fails")
 		}
 	})
+}
+
+func TestValidateOrganizationUpdate_CreatorAnnotation(t *testing.T) {
+	const key = resourcemanagerv1alpha1.OrganizationCreatorUserUIDAnnotation
+
+	org := func(annotations map[string]string) *resourcemanagerv1alpha1.Organization {
+		return &resourcemanagerv1alpha1.Organization{
+			ObjectMeta: metav1.ObjectMeta{Name: "org-abc", Annotations: annotations},
+			Spec:       resourcemanagerv1alpha1.OrganizationSpec{Type: resourcemanagerv1alpha1.OrganizationTypeStandard},
+		}
+	}
+
+	tests := map[string]struct {
+		old, new    map[string]string
+		expectError bool
+	}{
+		"absent on both":           {old: nil, new: map[string]string{"other": "x"}},
+		"unchanged before removal": {old: map[string]string{key: "creator"}, new: map[string]string{key: "creator"}},
+		"removed by the bootstrap": {old: map[string]string{key: "creator"}, new: map[string]string{}},
+		"added after creation":     {old: nil, new: map[string]string{key: "someone-else"}, expectError: true},
+		"added with an empty value, which the bootstrap ignores": {old: nil, new: map[string]string{key: ""}},
+		"changed to another user":                                {old: map[string]string{key: "creator"}, new: map[string]string{key: "someone-else"}, expectError: true},
+	}
+
+	for _, unified := range []bool{true, false} {
+		for name, tt := range tests {
+			t.Run(fmt.Sprintf("unified=%t/%s", unified, name), func(t *testing.T) {
+				withFeatureGate(t, unified)
+				errs := validateOrganizationUpdate(org(tt.old), org(tt.new))
+				if tt.expectError {
+					if len(errs) != 1 || errs[0].Field != "metadata.annotations["+key+"]" {
+						t.Fatalf("expected one error on the creator annotation, got %v", errs)
+					}
+					return
+				}
+				if len(errs) != 0 {
+					t.Fatalf("expected no errors, got %v", errs)
+				}
+			})
+		}
+	}
 }

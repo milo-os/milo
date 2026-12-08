@@ -117,6 +117,36 @@ func TestProjectValidator_ValidateUpdate(t *testing.T) {
 		// A missing label counts as an empty value, so adding the label with an empty value is
 		// not a change. This pins that boundary of ValidateImmutableField; a real org value is
 		// refused by the case above.
+		"ownerRef moved to another organization": {
+			oldProject: project(withOrg()),
+			newProject: func() *v1alpha1.Project {
+				p := project(withOrg())
+				p.Spec.OwnerRef.Name = "other-org"
+				return p
+			}(),
+			expectError:   true,
+			errorContains: "spec.ownerRef",
+		},
+		"ownerRef kind changed": {
+			oldProject: project(withOrg()),
+			newProject: func() *v1alpha1.Project {
+				p := project(withOrg())
+				p.Spec.OwnerRef.Kind = "Folder"
+				return p
+			}(),
+			expectError:   true,
+			errorContains: "spec.ownerRef",
+		},
+		"ownerRef cleared": {
+			oldProject: project(withOrg()),
+			newProject: func() *v1alpha1.Project {
+				p := project(withOrg())
+				p.Spec.OwnerRef = v1alpha1.OwnerReference{}
+				return p
+			}(),
+			expectError:   true,
+			errorContains: "spec.ownerRef",
+		},
 		"label added with an empty value is unchanged": {
 			oldProject:  project(map[string]string{"other-label": "value"}),
 			newProject:  project(map[string]string{v1alpha1.OrganizationNameLabel: "", "other-label": "value"}),

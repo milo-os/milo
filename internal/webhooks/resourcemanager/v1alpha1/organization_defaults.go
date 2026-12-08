@@ -65,6 +65,7 @@ func validateOrganizationSpec(spec *resourcemanagerv1alpha1.OrganizationSpec, fl
 func validateOrganizationUpdate(oldOrg, newOrg *resourcemanagerv1alpha1.Organization) field.ErrorList {
 	var allErrs field.ErrorList
 	allErrs = append(allErrs, validateOrganizationSpec(&newOrg.Spec, field.NewPath("spec"))...)
+	allErrs = append(allErrs, validateCreatorAnnotationUpdate(oldOrg, newOrg)...)
 
 	if unifiedOrganizationsEnabled() {
 		if oldOrg.Spec.ContactInfo != nil && newOrg.Spec.ContactInfo == nil {
@@ -78,6 +79,21 @@ func validateOrganizationUpdate(oldOrg, newOrg *resourcemanagerv1alpha1.Organiza
 	}
 
 	return allErrs
+}
+
+// validateCreatorAnnotationUpdate keeps the creator annotation create-only.
+// The bootstrap controller makes whoever it names an owner, so an update may
+// keep or remove it but never add or change it.
+func validateCreatorAnnotationUpdate(oldOrg, newOrg *resourcemanagerv1alpha1.Organization) field.ErrorList {
+	key := resourcemanagerv1alpha1.OrganizationCreatorUserUIDAnnotation
+	newValue, ok := newOrg.Annotations[key]
+	if !ok || newValue == oldOrg.Annotations[key] {
+		return nil
+	}
+	return field.ErrorList{field.Forbidden(
+		field.NewPath("metadata", "annotations").Key(key),
+		"is set by the platform when the organization is created and cannot be added or changed",
+	)}
 }
 
 func organizationGenerateNamePrefix() string {
