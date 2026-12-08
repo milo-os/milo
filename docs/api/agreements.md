@@ -479,7 +479,12 @@ from the moment it is created.<br/>
         <td><b><a href="#documentrevisionspecexpectedsubjectkindsindex">expectedSubjectKinds</a></b></td>
         <td>[]object</td>
         <td>
-          ExpectedSubjectKinds lists the kinds an acceptance may be on behalf of.<br/>
+          ExpectedSubjectKinds lists the kinds an acceptance may be on behalf of.
+It also decides whose TermsAccepted condition the document counts
+toward: a document that requires acceptance counts for a User or an
+Organization only when its current revision lists that subject's kind.
+For example, Terms that bind the customer list Organization, and a
+Privacy Policy each person accepts lists User.<br/>
         </td>
         <td>true</td>
       </tr><tr>
@@ -894,7 +899,8 @@ for example US.<br/>
         <td>boolean</td>
         <td>
           RequiresAcceptance makes the document count toward the TermsAccepted
-condition of the users and organizations it applies to.<br/>
+condition of the users and organizations it applies to, limited to the
+subject kinds its current revision lists in expectedSubjectKinds.<br/>
         </td>
         <td>false</td>
       </tr><tr>

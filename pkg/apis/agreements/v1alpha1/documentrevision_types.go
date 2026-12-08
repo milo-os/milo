@@ -82,6 +82,11 @@ type DocumentRevisionSpec struct {
 	Content DocumentRevisionContent `json:"content"`
 
 	// ExpectedSubjectKinds lists the kinds an acceptance may be on behalf of.
+	// It also decides whose TermsAccepted condition the document counts
+	// toward: a document that requires acceptance counts for a User or an
+	// Organization only when its current revision lists that subject's kind.
+	// For example, Terms that bind the customer list Organization, and a
+	// Privacy Policy each person accepts lists User.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=2

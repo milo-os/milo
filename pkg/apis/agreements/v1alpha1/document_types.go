@@ -79,7 +79,8 @@ type DocumentSpec struct {
 	Jurisdiction string `json:"jurisdiction,omitempty"`
 
 	// RequiresAcceptance makes the document count toward the TermsAccepted
-	// condition of the users and organizations it applies to.
+	// condition of the users and organizations it applies to, limited to the
+	// subject kinds its current revision lists in expectedSubjectKinds.
 	// +kubebuilder:validation:Optional
 	RequiresAcceptance bool `json:"requiresAcceptance,omitempty"`
 
