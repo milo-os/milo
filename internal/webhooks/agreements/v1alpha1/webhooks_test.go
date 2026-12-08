@@ -293,10 +293,12 @@ func TestOverlappingPublishesStoreOneRevision(t *testing.T) {
 		assertOneRevision(t, store, stored)
 	})
 
-	t.Run("racing creates of the same name", func(t *testing.T) {
+	t.Run("racing publishes", func(t *testing.T) {
 		store := newStore(document("terms-of-service"), v1)
-		// Every publisher passes admission against the list as it stood
-		// before any of them was stored.
+		// Every publisher is admitted against the list as it stood before
+		// any of them was stored, so the version check can't tell them
+		// apart. Half ask for a name of their own; admission must refuse
+		// those, and storage must refuse all but one of the rest.
 		snapshot := &DocumentRevisionValidator{Reader: newReader(document("terms-of-service"), v1)}
 		const publishers = 20
 		var (
@@ -304,16 +306,26 @@ func TestOverlappingPublishesStoreOneRevision(t *testing.T) {
 			mu            sync.Mutex
 			stored        int
 			alreadyExists int
+			refused       int
 		)
 		start := make(chan struct{})
 		for i := 0; i < publishers; i++ {
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
-				r := revision(agreementsv1alpha1.RevisionName("terms-of-service", "v2.0.0"), "v2.0.0", now)
+				name := agreementsv1alpha1.RevisionName("terms-of-service", "v2.0.0")
+				if i%2 == 1 {
+					name = fmt.Sprintf("terms-of-service-v2-0-0-publisher-%d", i)
+				}
+				r := revision(name, "v2.0.0", now)
 				r.Spec.Content.Data = fmt.Sprintf("publisher %d", i)
 				if _, err := snapshot.ValidateCreate(ctx, r); err != nil {
-					t.Errorf("publisher %d refused in admission: %v", i, err)
+					mu.Lock()
+					refused++
+					mu.Unlock()
+					if i%2 == 0 {
+						t.Errorf("publisher %d refused in admission: %v", i, err)
+					}
 					return
 				}
 				<-start
@@ -332,8 +344,9 @@ func TestOverlappingPublishesStoreOneRevision(t *testing.T) {
 		}
 		close(start)
 		wg.Wait()
-		if alreadyExists != publishers-1 {
-			t.Errorf("%d publishers got AlreadyExists, want %d", alreadyExists, publishers-1)
+		if refused != publishers/2 || alreadyExists != publishers/2-1 {
+			t.Errorf("%d refused in admission and %d got AlreadyExists, want %d and %d",
+				refused, alreadyExists, publishers/2, publishers/2-1)
 		}
 		assertOneRevision(t, store, stored)
 	})
