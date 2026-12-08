@@ -83,6 +83,11 @@ func (m *OrganizationMutator) Default(ctx context.Context, org *resourcemanagerv
 		return err
 	}
 	if provisioner {
+		// A provisioner creates the organization for someone else and grants
+		// access through an OrganizationMembership. Drop a creator annotation it
+		// set itself, so the bootstrap controller can't make an arbitrary user
+		// owner on its behalf.
+		delete(org.Annotations, resourcemanagerv1alpha1.OrganizationCreatorUserUIDAnnotation)
 		return nil
 	}
 
@@ -266,6 +271,12 @@ func canProvisionOrganizations(ctx context.Context, c client.Client, userInfo au
 	}
 	if err := c.Create(ctx, review); err != nil {
 		return false, fmt.Errorf("failed to check whether the requester may provision organizations: %w", err)
+	}
+	// An authorizer that fails to evaluate the request reports an evaluation
+	// error with neither a decision to allow nor to deny. Refuse the create
+	// rather than treat the requester as an ordinary user.
+	if !review.Status.Allowed && !review.Status.Denied && review.Status.EvaluationError != "" {
+		return false, fmt.Errorf("failed to check whether the requester may provision organizations: %s", review.Status.EvaluationError)
 	}
 	return review.Status.Allowed, nil
 }
