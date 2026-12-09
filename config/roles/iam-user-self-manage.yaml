@@ -35,3 +35,8 @@ spec:
   - notification.miloapis.com/contactgroupmemberships.create
   - notification.miloapis.com/contactgroupmembershipremovals.create
   - notification.miloapis.com/contactgroupmembershipremovals.delete
+  # Record and read the user's own acceptances of legal documents. Milo's
+  # owner-field rule limits these to acceptances whose accepter is the user.
+  - agreements.miloapis.com/documentacceptances.create
+  - agreements.miloapis.com/documentacceptances.get
+  - agreements.miloapis.com/documentacceptances.list

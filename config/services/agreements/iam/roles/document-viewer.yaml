@@ -1,0 +1,20 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: agreements.miloapis.com-document-viewer
+  namespace: milo-system
+  annotations:
+    kubernetes.io/display-name: Agreement Document Viewer
+    kubernetes.io/description: "Read legal documents and their revisions. Bound to every signed-in user so the portals can show the text to accept."
+  labels:
+    agreements.miloapis.com/role-type: viewer
+    agreements.miloapis.com/service: agreements
+spec:
+  launchStage: Alpha
+  includedPermissions:
+    - agreements.miloapis.com/documents.get
+    - agreements.miloapis.com/documents.list
+    - agreements.miloapis.com/documents.watch
+    - agreements.miloapis.com/documentrevisions.get
+    - agreements.miloapis.com/documentrevisions.list
+    - agreements.miloapis.com/documentrevisions.watch

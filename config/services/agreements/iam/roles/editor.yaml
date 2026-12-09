@@ -1,0 +1,24 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: agreements.miloapis.com-editor
+  namespace: milo-system
+  annotations:
+    kubernetes.io/display-name: Agreements Editor
+    kubernetes.io/description: "Staff: publish documents and revisions and edit a document's title and description. Can't record acceptances."
+  labels:
+    agreements.miloapis.com/role-type: editor
+    agreements.miloapis.com/service: agreements
+spec:
+  launchStage: Alpha
+  inheritedRoles:
+    - name: agreements.miloapis.com-viewer
+      namespace: milo-system
+  # No documentacceptances.create: platform-context callers skip the
+  # organization owner check, so only the acceptance-recorder role, bound
+  # to platform services, may record acceptances.
+  includedPermissions:
+    - agreements.miloapis.com/documents.create
+    - agreements.miloapis.com/documents.update
+    - agreements.miloapis.com/documents.patch
+    - agreements.miloapis.com/documentrevisions.create
