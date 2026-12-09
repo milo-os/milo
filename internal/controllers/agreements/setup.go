@@ -9,11 +9,13 @@ import (
 	"fmt"
 	"time"
 
+	"k8s.io/component-base/featuregate"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"go.miloapis.com/milo/internal/agreements"
 	agreementsv1alpha1 "go.miloapis.com/milo/pkg/apis/agreements/v1alpha1"
+	"go.miloapis.com/milo/pkg/features"
 )
 
 const (
@@ -25,6 +27,16 @@ const (
 	// agreements.SubjectKey builds it.
 	acceptanceSubjectIndex = "agreements.miloapis.com/subject"
 )
+
+// SetupWithManagerIfEnabled calls SetupWithManager when the Agreements
+// feature gate is enabled, and registers nothing otherwise. It reports
+// whether it registered the controllers.
+func SetupWithManagerIfEnabled(mgr ctrl.Manager, gates featuregate.FeatureGate) (bool, error) {
+	if !gates.Enabled(features.Agreements) {
+		return false, nil
+	}
+	return true, SetupWithManager(mgr)
+}
 
 // SetupWithManager registers the cache indexes the agreements controllers
 // share and starts the revision, document, and TermsAccepted controllers.

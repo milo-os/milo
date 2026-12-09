@@ -63,6 +63,7 @@ spec:
           - --control-plane-scope=$(CONTROL_PLANE_SCOPE)
           # Feature gates controlled via FEATURE_GATES env var.
           # Enable unified organizations: FEATURE_GATES=UnifiedOrganizations=true
+          # Enable the agreements controllers (TermsAccepted): FEATURE_GATES=Agreements=true
           - --feature-gates=$(FEATURE_GATES)
           - --project-suspension-retention-window-days=$(PROJECT_SUSPENSION_RETENTION_WINDOW_DAYS)
           - --project-suspension-notification-days=$(PROJECT_SUSPENSION_NOTIFICATION_DAYS)

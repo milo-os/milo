@@ -66,7 +66,9 @@ func TestTermsAcceptedEndToEnd(t *testing.T) {
 		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
 	})
 	require.NoError(t, err)
-	require.NoError(t, SetupWithManager(mgr))
+	enabled, err := SetupWithManagerIfEnabled(mgr, enabledGates(t))
+	require.NoError(t, err)
+	require.True(t, enabled, "the agreements controllers were not registered with the gate on")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

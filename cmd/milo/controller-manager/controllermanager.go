@@ -862,10 +862,13 @@ func Run(ctx context.Context, c *config.CompletedConfig, opts *Options) error {
 			}
 
 			// Agreements: each revision's content hash, each document's current
-			// revision, and the TermsAccepted condition on users and organizations.
-			if err := agreementscontroller.SetupWithManager(ctrl); err != nil {
+			// revision, and the TermsAccepted condition on users and
+			// organizations. Off unless the Agreements feature gate is enabled.
+			if enabled, err := agreementscontroller.SetupWithManagerIfEnabled(ctrl, utilfeature.DefaultFeatureGate); err != nil {
 				logger.Error(err, "Error setting up agreements controllers")
 				klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+			} else if !enabled {
+				logger.Info("Agreements feature gate is disabled; not starting the agreements controllers")
 			}
 
 			reconciler := &remoteapiservicecontroller.RemoteAPIServiceAvailabilityReconciler{
