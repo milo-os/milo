@@ -387,3 +387,36 @@ spec:
                   value: "object.metadata.name"
                 - name: namespace
                   value: "object.metadata.namespace"
+
+    # iam.miloapis.com: User conditions. TermsAccepted is set by the
+    # agreements controller; status False counts the users who still owe a
+    # document.
+    - name: iam-users-status-condition
+      resource:
+        group: iam.miloapis.com
+        version: v1alpha1
+        resource: users
+      families:
+        - name: milo_users_status_condition
+          help: "Status conditions for IAM users"
+          type: gauge
+          metrics:
+            - value: |
+                object.status.conditions.exists(c, c.type == 'TermsAccepted') ?
+                  (object.status.conditions.filter(c, c.type == 'TermsAccepted')[0].status == 'True' ? 1.0 : 0.0) :
+                  0.0
+              labels:
+                - name: name
+                  value: "object.metadata.name"
+                - name: namespace
+                  value: "object.metadata.namespace"
+                - name: condition
+                  value: "'TermsAccepted'"
+                - name: reason
+                  value: |
+                    object.status.conditions.exists(c, c.type == 'TermsAccepted') ?
+                      object.status.conditions.filter(c, c.type == 'TermsAccepted')[0].reason : ''
+                - name: status
+                  value: |
+                    object.status.conditions.exists(c, c.type == 'TermsAccepted') ?
+                      object.status.conditions.filter(c, c.type == 'TermsAccepted')[0].status : ''

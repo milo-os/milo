@@ -141,6 +141,27 @@ spec:
                   value: |
                     object.status.conditions.exists(c, c.type == 'Ready') ?
                       object.status.conditions.filter(c, c.type == 'Ready')[0].status : ''
+            # Set by the agreements controller; status False counts the
+            # organizations that still owe a document.
+            - value: |
+                object.status.conditions.exists(c, c.type == 'TermsAccepted') ?
+                  (object.status.conditions.filter(c, c.type == 'TermsAccepted')[0].status == 'True' ? 1.0 : 0.0) :
+                  0.0
+              labels:
+                - name: name
+                  value: "object.metadata.name"
+                - name: namespace
+                  value: "object.metadata.namespace"
+                - name: condition
+                  value: "'TermsAccepted'"
+                - name: reason
+                  value: |
+                    object.status.conditions.exists(c, c.type == 'TermsAccepted') ?
+                      object.status.conditions.filter(c, c.type == 'TermsAccepted')[0].reason : ''
+                - name: status
+                  value: |
+                    object.status.conditions.exists(c, c.type == 'TermsAccepted') ?
+                      object.status.conditions.filter(c, c.type == 'TermsAccepted')[0].status : ''
 
     # resourcemanager.miloapis.com: Project
     - name: resourcemanager-projects-info
