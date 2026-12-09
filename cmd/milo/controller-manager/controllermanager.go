@@ -17,6 +17,7 @@ import (
 
 	"github.com/blang/semver/v4"
 	"github.com/spf13/cobra"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -222,6 +223,8 @@ func init() {
 	// Enable JSON logging support by default
 	utilfeature.DefaultMutableFeatureGate.Set("LoggingBetaOptions=true")
 	utilruntime.Must(corev1.AddToScheme(Scheme))
+	// The organization webhooks create SubjectAccessReviews through the manager's client.
+	utilruntime.Must(authorizationv1.AddToScheme(Scheme))
 
 	// Add Milo API types to the global scheme
 	utilruntime.Must(resourcemanagerv1alpha1.AddToScheme(Scheme))
