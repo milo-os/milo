@@ -53,6 +53,70 @@ webhooks:
     service:
       name: milo-controller-manager
       namespace: milo-system
+      path: /mutate-agreements-miloapis-com-v1alpha1-document
+      port: 9443
+  failurePolicy: Fail
+  name: mdocument.agreements.miloapis.com
+  rules:
+  - apiGroups:
+    - agreements.miloapis.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - documents
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  - v1beta1
+  clientConfig:
+    service:
+      name: milo-controller-manager
+      namespace: milo-system
+      path: /mutate-agreements-miloapis-com-v1alpha1-documentacceptance
+      port: 9443
+  failurePolicy: Fail
+  name: mdocumentacceptance.agreements.miloapis.com
+  rules:
+  - apiGroups:
+    - agreements.miloapis.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    resources:
+    - documentacceptances
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  - v1beta1
+  clientConfig:
+    service:
+      name: milo-controller-manager
+      namespace: milo-system
+      path: /mutate-agreements-miloapis-com-v1alpha1-documentrevision
+      port: 9443
+  failurePolicy: Fail
+  name: mdocumentrevision.agreements.miloapis.com
+  rules:
+  - apiGroups:
+    - agreements.miloapis.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    resources:
+    - documentrevisions
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  - v1beta1
+  clientConfig:
+    service:
+      name: milo-controller-manager
+      namespace: milo-system
       path: /mutate-notes-miloapis-com-v1alpha1-note
       port: 9443
   failurePolicy: Fail
@@ -371,6 +435,73 @@ webhooks:
     - UPDATE
     resources:
     - contactgroupmembershipremovals
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  - v1beta1
+  clientConfig:
+    service:
+      name: milo-controller-manager
+      namespace: milo-system
+      path: /validate-agreements-miloapis-com-v1alpha1-document
+      port: 9443
+  failurePolicy: Fail
+  name: vdocument.agreements.miloapis.com
+  rules:
+  - apiGroups:
+    - agreements.miloapis.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - UPDATE
+    - DELETE
+    resources:
+    - documents
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  - v1beta1
+  clientConfig:
+    service:
+      name: milo-controller-manager
+      namespace: milo-system
+      path: /validate-agreements-miloapis-com-v1alpha1-documentacceptance
+      port: 9443
+  failurePolicy: Fail
+  name: vdocumentacceptance.agreements.miloapis.com
+  rules:
+  - apiGroups:
+    - agreements.miloapis.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - DELETE
+    resources:
+    - documentacceptances
+  sideEffects: None
+- admissionReviewVersions:
+  - v1
+  - v1beta1
+  clientConfig:
+    service:
+      name: milo-controller-manager
+      namespace: milo-system
+      path: /validate-agreements-miloapis-com-v1alpha1-documentrevision
+      port: 9443
+  failurePolicy: Fail
+  name: vdocumentrevision.agreements.miloapis.com
+  rules:
+  - apiGroups:
+    - agreements.miloapis.com
+    apiVersions:
+    - v1alpha1
+    operations:
+    - CREATE
+    - DELETE
+    resources:
+    - documentrevisions
   sideEffects: None
 - admissionReviewVersions:
   - v1

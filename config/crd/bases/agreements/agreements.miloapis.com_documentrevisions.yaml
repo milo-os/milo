@@ -1,0 +1,291 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+    discovery.miloapis.com/parent-contexts: Platform,Organization,User
+    iam.miloapis.com/hidden-field: spec.restricted
+  name: documentrevisions.agreements.miloapis.com
+spec:
+  group: agreements.miloapis.com
+  names:
+    kind: DocumentRevision
+    listKind: DocumentRevisionList
+    plural: documentrevisions
+    singular: documentrevision
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.documentRef.name
+      name: Document
+      type: string
+    - jsonPath: .spec.version
+      name: Version
+      type: string
+    - jsonPath: .spec.effectiveDate
+      name: Effective
+      type: date
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          DocumentRevision freezes one version of a Document's text. Its spec can't
+          change after creation, and it can't be deleted: acceptances point to it as
+          the text the user saw. To replace a mistaken revision, publish a higher
+          version whose effectiveDate is no later than the mistaken one's.
+
+          A revision whose spec.restricted is true is hidden from every caller that
+          isn't allowed get on the documentrevisions/hidden subresource.
+          The name must be the document name, a dash, and the version with its dots
+          replaced by dashes, for example terms-of-service-v2-0-0, so the API server
+          stores at most one revision per document and version.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              DocumentRevisionSpec defines one version of a document's text, and who may
+              accept it on whose behalf.
+            properties:
+              changesSummary:
+                description: ChangesSummary tells users what changed since the previous
+                  revision.
+                maxLength: 2000
+                type: string
+              content:
+                description: Content is the revision's text.
+                properties:
+                  data:
+                    description: |-
+                      Data is the text, exactly as users see it. The content hash covers
+                      these bytes with no normalization.
+                    maxLength: 262144
+                    minLength: 1
+                    type: string
+                  format:
+                    description: Format is the markup the text is written in.
+                    enum:
+                    - Markdown
+                    - HTML
+                    type: string
+                required:
+                - data
+                - format
+                type: object
+              documentRef:
+                description: DocumentRef names the Document this revision belongs
+                  to.
+                properties:
+                  name:
+                    description: Name is the name of the Document.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              effectiveDate:
+                description: |-
+                  EffectiveDate is when the revision takes effect. Users may accept it
+                  from the moment it is created.
+                format: date-time
+                type: string
+              expectedAccepterKinds:
+                description: ExpectedAccepterKinds lists the kinds that may accept
+                  the revision.
+                items:
+                  description: AccepterKind is a kind that may accept a revision.
+                  properties:
+                    apiGroup:
+                      description: APIGroup is the kind's API group.
+                      enum:
+                      - iam.miloapis.com
+                      type: string
+                    kind:
+                      description: Kind is the kind's name.
+                      enum:
+                      - User
+                      type: string
+                  required:
+                  - apiGroup
+                  - kind
+                  type: object
+                maxItems: 1
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - apiGroup
+                - kind
+                x-kubernetes-list-type: map
+              expectedSubjectKinds:
+                description: |-
+                  ExpectedSubjectKinds lists the kinds an acceptance may be on behalf of.
+                  It also decides whose TermsAccepted condition the document counts
+                  toward: a document that requires acceptance counts for a User or an
+                  Organization only when its current revision lists that subject's kind.
+                  For example, Terms that bind the customer list Organization, and a
+                  Privacy Policy each person accepts lists User.
+                items:
+                  description: SubjectKind is a kind an acceptance may be on behalf
+                    of.
+                  properties:
+                    apiGroup:
+                      description: APIGroup is the kind's API group.
+                      enum:
+                      - iam.miloapis.com
+                      - resourcemanager.miloapis.com
+                      type: string
+                    kind:
+                      description: Kind is the kind's name.
+                      enum:
+                      - User
+                      - Organization
+                      type: string
+                  required:
+                  - apiGroup
+                  - kind
+                  type: object
+                  x-kubernetes-validations:
+                  - message: subject kind must be iam.miloapis.com/User or resourcemanager.miloapis.com/Organization
+                    rule: (self.apiGroup == 'iam.miloapis.com' && self.kind == 'User')
+                      || (self.apiGroup == 'resourcemanager.miloapis.com' && self.kind
+                      == 'Organization')
+                maxItems: 2
+                minItems: 1
+                type: array
+                x-kubernetes-list-map-keys:
+                - apiGroup
+                - kind
+                x-kubernetes-list-type: map
+              restricted:
+                description: |-
+                  Restricted hides the revision from callers that aren't allowed get on
+                  the documentrevisions/hidden subresource. The server copies it from the
+                  Document at creation. Clients should leave it unset.
+                type: boolean
+              version:
+                description: |-
+                  Version is this revision's semantic version. It must be higher than the
+                  version of every earlier revision of the same document.
+                maxLength: 32
+                pattern: ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$
+                type: string
+            required:
+            - content
+            - documentRef
+            - effectiveDate
+            - expectedAccepterKinds
+            - expectedSubjectKinds
+            - version
+            type: object
+            x-kubernetes-validations:
+            - message: spec is immutable
+              rule: self == oldSelf
+          status:
+            description: DocumentRevisionStatus defines the observed state of DocumentRevision.
+            properties:
+              conditions:
+                description: |-
+                  Conditions represent the latest available observations of the
+                  revision's state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              contentHash:
+                description: |-
+                  ContentHash is SHA-256 over spec.content.data, written as
+                  sha256:<hex>.
+                pattern: ^sha256:[0-9a-f]{64}$
+                type: string
+            type: object
+        type: object
+        x-kubernetes-validations:
+        - message: metadata.name must be <spec.documentRef.name>-<spec.version with
+            dots replaced by dashes>, for example terms-of-service-v2-0-0
+          rule: self.metadata.name == self.spec.documentRef.name + '-' + self.spec.version.replace('.',
+            '-')
+    selectableFields:
+    - jsonPath: .spec.documentRef.name
+    - jsonPath: .spec.version
+    - jsonPath: .spec.restricted
+    served: true
+    storage: true
+    subresources:
+      status: {}

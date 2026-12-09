@@ -1,0 +1,38 @@
+# A sample acceptance of the sample Terms of Service revision, by a user on
+# their own behalf.
+#
+# The name is the revision name, a dash, and the first 10 hexadecimal
+# characters of
+# sha256("iam.miloapis.com/User/3a1f9c2e-user-id/3a1f9c2e-user-id").
+# contentHash is SHA-256 of the revision's content.data. In Go, use
+# v1alpha1.AcceptanceName and v1alpha1.ContentHash.
+#
+# Create acceptances in the user's own context:
+#   /apis/iam.miloapis.com/v1alpha1/users/3a1f9c2e-user-id/control-plane
+apiVersion: agreements.miloapis.com/v1alpha1
+kind: DocumentAcceptance
+metadata:
+  name: terms-of-service-v1-0-0-879719dcc1
+spec:
+  documentRevisionRef:
+    name: terms-of-service-v1-0-0
+    version: v1.0.0
+    contentHash: sha256:7138c2af84abe17f68978419578b73398a10eeb74123fe80c906be2ce60881f4
+  subjectRef:
+    apiGroup: iam.miloapis.com
+    kind: User
+    name: 3a1f9c2e-user-id
+  accepterRef:
+    apiGroup: iam.miloapis.com
+    kind: User
+    name: 3a1f9c2e-user-id
+  # Until the agreements webhooks land, clients must send acceptedAt. After
+  # that, the server always overwrites it.
+  acceptedAt: "2026-12-02T09:30:00Z"
+  context:
+    method: Web
+    ipAddress: 192.0.2.10
+    userAgent: Mozilla/5.0
+    language: en-US
+  signature:
+    type: Checkbox

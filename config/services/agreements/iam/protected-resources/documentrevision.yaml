@@ -1,0 +1,28 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: ProtectedResource
+metadata:
+  name: agreements.miloapis.com-documentrevision
+spec:
+  serviceRef:
+    name: "agreements.miloapis.com"
+  kind: DocumentRevision
+  plural: documentrevisions
+  singular: documentrevision
+  subresources:
+    - name: status
+      permissions:
+        - get
+        - update
+        - patch
+    # Not served. Milo's hidden-field access rule asks whether the caller may
+    # get it before showing a restricted DocumentRevision.
+    - name: hidden
+      permissions:
+        - get
+  # Revisions can't be changed or deleted, so update, patch, and delete
+  # aren't permissions any role can grant.
+  permissions:
+    - list
+    - get
+    - create
+    - watch

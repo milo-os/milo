@@ -32,6 +32,19 @@ rules:
   - list
   - watch
 - apiGroups:
+  - agreements.miloapis.com
+  resources:
+  - documentrevisions
+  verbs:
+  - get
+  - list
+- apiGroups:
+  - agreements.miloapis.com
+  resources:
+  - documents
+  verbs:
+  - get
+- apiGroups:
   - apiregistration.k8s.io
   resources:
   - apiservices

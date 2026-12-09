@@ -1,0 +1,235 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+    discovery.miloapis.com/parent-contexts: Platform,Organization,User
+    iam.miloapis.com/owner-field: spec.accepterRef.name
+  name: documentacceptances.agreements.miloapis.com
+spec:
+  group: agreements.miloapis.com
+  names:
+    kind: DocumentAcceptance
+    listKind: DocumentAcceptanceList
+    plural: documentacceptances
+    singular: documentacceptance
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.documentRevisionRef.name
+      name: Revision
+      type: string
+    - jsonPath: .spec.subjectRef.kind
+      name: Subject Kind
+      type: string
+    - jsonPath: .spec.subjectRef.name
+      name: Subject
+      type: string
+    - jsonPath: .spec.accepterRef.name
+      name: Accepter
+      type: string
+    - jsonPath: .spec.acceptedAt
+      name: Accepted
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          DocumentAcceptance records one user accepting one DocumentRevision, on
+          their own behalf or for an organization. It can't be changed or deleted
+          after creation.
+
+          In the user and organization contexts, callers see and create only
+          acceptances whose spec.accepterRef.name is their own user ID.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              DocumentAcceptanceSpec is the frozen record of an acceptance.
+
+              accepterRef, acceptedAt, and documentRevisionRef.contentHash are optional
+              in requests because the server fills them in, but every stored acceptance
+              has them.
+            properties:
+              acceptedAt:
+                description: |-
+                  AcceptedAt is when the server recorded the acceptance. The server
+                  always sets it and overwrites any value the client sends.
+                format: date-time
+                type: string
+              accepterRef:
+                description: |-
+                  AccepterRef is the user who accepted. The server fills it in from the
+                  request when it is omitted.
+                properties:
+                  apiGroup:
+                    description: APIGroup is the accepter's API group.
+                    enum:
+                    - iam.miloapis.com
+                    type: string
+                  kind:
+                    description: Kind is the accepter's kind.
+                    enum:
+                    - User
+                    type: string
+                  name:
+                    description: Name is the accepter's user ID.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - apiGroup
+                - kind
+                - name
+                type: object
+              context:
+                description: |-
+                  Context describes how the acceptance was made. The values are reported
+                  by the caller.
+                properties:
+                  ipAddress:
+                    description: IPAddress is the end user's IP address as the client
+                      saw it.
+                    maxLength: 45
+                    type: string
+                    x-kubernetes-validations:
+                    - message: ipAddress must be an IPv4 or IPv6 address
+                      rule: isIP(self)
+                  language:
+                    description: |-
+                      Language is the language the document was shown in, as a BCP 47 tag
+                      such as en-US.
+                    maxLength: 35
+                    type: string
+                  method:
+                    description: Method is how the user reached the acceptance.
+                    enum:
+                    - Web
+                    - CLI
+                    - API
+                    type: string
+                  userAgent:
+                    description: UserAgent is the end user's user agent as the client
+                      saw it.
+                    maxLength: 1024
+                    type: string
+                required:
+                - method
+                type: object
+              documentRevisionRef:
+                description: |-
+                  DocumentRevisionRef identifies the revision accepted, down to the hash
+                  of its text.
+                properties:
+                  contentHash:
+                    description: |-
+                      ContentHash is SHA-256 of the text the user saw, written as
+                      sha256:<hex>. It must match the revision's content. The server fills
+                      it in when it is omitted.
+                    pattern: ^sha256:[0-9a-f]{64}$
+                    type: string
+                  name:
+                    description: Name is the name of the DocumentRevision.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  version:
+                    description: Version is the revision's version, which must match
+                      the revision.
+                    maxLength: 32
+                    pattern: ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$
+                    type: string
+                required:
+                - name
+                - version
+                type: object
+              signature:
+                description: Signature is the form the user's agreement took.
+                properties:
+                  type:
+                    description: Type is the kind of signature.
+                    enum:
+                    - Checkbox
+                    type: string
+                required:
+                - type
+                type: object
+              subjectRef:
+                description: |-
+                  SubjectRef is the user or organization the acceptance is on behalf of.
+                  In the user and organization contexts, only a user who holds the
+                  organization's owner role may accept on an organization's behalf. A
+                  platform-context caller may name any existing user as the accepter.
+                properties:
+                  apiGroup:
+                    description: APIGroup is the subject's API group.
+                    enum:
+                    - iam.miloapis.com
+                    - resourcemanager.miloapis.com
+                    type: string
+                  kind:
+                    description: Kind is the subject's kind.
+                    enum:
+                    - User
+                    - Organization
+                    type: string
+                  name:
+                    description: Name is the subject's name.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - apiGroup
+                - kind
+                - name
+                type: object
+                x-kubernetes-validations:
+                - message: subject must be an iam.miloapis.com/User or a resourcemanager.miloapis.com/Organization
+                  rule: (self.apiGroup == 'iam.miloapis.com' && self.kind == 'User')
+                    || (self.apiGroup == 'resourcemanager.miloapis.com' && self.kind
+                    == 'Organization')
+            required:
+            - context
+            - documentRevisionRef
+            - signature
+            - subjectRef
+            type: object
+            x-kubernetes-validations:
+            - message: spec is immutable
+              rule: self == oldSelf
+            - message: accepterRef is required
+              rule: has(self.accepterRef)
+            - message: acceptedAt is required
+              rule: has(self.acceptedAt)
+            - message: documentRevisionRef.contentHash is required
+              rule: has(self.documentRevisionRef.contentHash)
+            - message: 'a user can accept only on their own behalf: when subjectRef
+                is a User, it must name the accepter'
+              rule: '!has(self.accepterRef) || self.subjectRef.kind != ''User'' ||
+                self.subjectRef.name == self.accepterRef.name'
+        type: object
+    selectableFields:
+    - jsonPath: .spec.documentRevisionRef.name
+    - jsonPath: .spec.subjectRef.kind
+    - jsonPath: .spec.subjectRef.name
+    - jsonPath: .spec.accepterRef.name
+    served: true
+    storage: true
+    subresources: {}

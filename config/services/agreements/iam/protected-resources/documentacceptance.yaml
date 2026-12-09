@@ -1,0 +1,26 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: ProtectedResource
+metadata:
+  name: agreements.miloapis.com-documentacceptance
+spec:
+  serviceRef:
+    name: "agreements.miloapis.com"
+  kind: DocumentAcceptance
+  plural: documentacceptances
+  singular: documentacceptance
+  # Acceptances can't be changed or deleted, so update, patch, and delete
+  # aren't permissions any role can grant.
+  permissions:
+    - list
+    - get
+    - create
+    - watch
+  # Permissions granted on a User reach that user's acceptances (through
+  # iam-user-self-manage), and permissions granted on an Organization reach
+  # acceptances made in that organization's context. Milo's owner-field rule
+  # still limits each user to their own acceptances in both contexts.
+  parentResources:
+    - apiGroup: iam.miloapis.com
+      kind: User
+    - apiGroup: resourcemanager.miloapis.com
+      kind: Organization

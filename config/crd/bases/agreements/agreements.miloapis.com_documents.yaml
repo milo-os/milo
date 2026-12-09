@@ -1,0 +1,264 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+    discovery.miloapis.com/parent-contexts: Platform,Organization,User
+    iam.miloapis.com/hidden-field: spec.restricted
+  name: documents.agreements.miloapis.com
+spec:
+  group: agreements.miloapis.com
+  names:
+    kind: Document
+    listKind: DocumentList
+    plural: documents
+    singular: document
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.title
+      name: Title
+      type: string
+    - jsonPath: .spec.documentType
+      name: Type
+      type: string
+    - jsonPath: .spec.requiresAcceptance
+      name: Requires Acceptance
+      type: boolean
+    - jsonPath: .status.latestRevisionRef.version
+      name: Latest Version
+      type: string
+    - jsonPath: .status.conditions[?(@.type=='Ready')].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          Document names an agreement, such as the Terms of Service or the Privacy
+          Policy. Its text lives in DocumentRevisions; the Document points to the
+          revision currently in effect.
+
+          A Document whose spec.restricted is true is hidden from every caller that
+          isn't allowed get on the documents/hidden subresource.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              DocumentSpec defines the desired state of Document. Only title and
+              description can change after creation.
+            properties:
+              appliesTo:
+                description: |-
+                  AppliesTo limits the document to specific customers. When omitted, the
+                  document applies to every customer.
+
+                  Reserved for customer-specific agreements: v1 admission refuses a
+                  non-empty value.
+                properties:
+                  organizations:
+                    description: Organizations lists the organizations the document
+                      applies to, by name.
+                    items:
+                      type: string
+                    maxItems: 100
+                    type: array
+                    x-kubernetes-list-type: set
+                type: object
+              category:
+                description: Category is a free-form grouping, for example Legal.
+                maxLength: 63
+                type: string
+              description:
+                description: Description says briefly what the document covers.
+                maxLength: 1000
+                type: string
+              documentType:
+                description: |-
+                  DocumentType groups documents of the same kind, for example
+                  TermsOfService or PrivacyPolicy. It is free-form PascalCase.
+                maxLength: 63
+                pattern: ^[A-Z][A-Za-z0-9]*$
+                type: string
+              jurisdiction:
+                description: |-
+                  Jurisdiction is the legal jurisdiction the document is written for,
+                  for example US.
+                maxLength: 63
+                type: string
+              requiresAcceptance:
+                description: |-
+                  RequiresAcceptance makes the document count toward the TermsAccepted
+                  condition of the users and organizations it applies to, limited to the
+                  subject kinds its current revision lists in expectedSubjectKinds.
+                type: boolean
+              restricted:
+                description: |-
+                  Restricted hides the document from callers that aren't allowed get on
+                  the documents/hidden subresource. The server sets it: true exactly when
+                  appliesTo lists organizations. Clients should leave it unset.
+                type: boolean
+              supersedes:
+                description: |-
+                  Supersedes names the standard Document that this one replaces for the
+                  organizations in appliesTo.
+
+                  Reserved for customer-specific agreements: v1 admission refuses a
+                  value.
+                properties:
+                  name:
+                    description: Name is the name of the Document.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              title:
+                description: Title is the human-readable name of the document.
+                maxLength: 200
+                minLength: 1
+                type: string
+            required:
+            - documentType
+            - title
+            type: object
+            x-kubernetes-validations:
+            - message: documentType is immutable
+              rule: self.documentType == oldSelf.documentType
+            - message: category is immutable
+              rule: has(self.category) == has(oldSelf.category) && (!has(self.category)
+                || self.category == oldSelf.category)
+            - message: jurisdiction is immutable
+              rule: has(self.jurisdiction) == has(oldSelf.jurisdiction) && (!has(self.jurisdiction)
+                || self.jurisdiction == oldSelf.jurisdiction)
+            - message: requiresAcceptance is immutable
+              rule: (has(self.requiresAcceptance) && self.requiresAcceptance) == (has(oldSelf.requiresAcceptance)
+                && oldSelf.requiresAcceptance)
+            - message: appliesTo is immutable
+              rule: has(self.appliesTo) == has(oldSelf.appliesTo) && (!has(self.appliesTo)
+                || self.appliesTo == oldSelf.appliesTo)
+            - message: supersedes is immutable
+              rule: has(self.supersedes) == has(oldSelf.supersedes) && (!has(self.supersedes)
+                || self.supersedes == oldSelf.supersedes)
+            - message: restricted must be true exactly when appliesTo.organizations
+                is set
+              rule: (has(self.restricted) && self.restricted) == (has(self.appliesTo)
+                && has(self.appliesTo.organizations) && size(self.appliesTo.organizations)
+                > 0)
+          status:
+            description: DocumentStatus defines the observed state of Document.
+            properties:
+              conditions:
+                description: |-
+                  Conditions represent the latest available observations of the
+                  document's state.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              latestRevisionRef:
+                description: |-
+                  LatestRevisionRef points to the revision currently in effect: the
+                  highest version whose effectiveDate has passed.
+                properties:
+                  effectiveDate:
+                    description: EffectiveDate is when the revision took effect.
+                    format: date-time
+                    type: string
+                  name:
+                    description: Name is the name of the DocumentRevision.
+                    type: string
+                  version:
+                    description: Version is the revision's version.
+                    maxLength: 32
+                    pattern: ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$
+                    type: string
+                required:
+                - effectiveDate
+                - name
+                - version
+                type: object
+            type: object
+        type: object
+    selectableFields:
+    - jsonPath: .spec.documentType
+    - jsonPath: .spec.restricted
+    served: true
+    storage: true
+    subresources:
+      status: {}
