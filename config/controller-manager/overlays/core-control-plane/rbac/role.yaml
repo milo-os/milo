@@ -34,16 +34,21 @@ rules:
 - apiGroups:
   - agreements.miloapis.com
   resources:
+  - documentacceptances
   - documentrevisions
-  verbs:
-  - get
-  - list
-- apiGroups:
-  - agreements.miloapis.com
-  resources:
   - documents
   verbs:
   - get
+  - list
+  - watch
+- apiGroups:
+  - agreements.miloapis.com
+  resources:
+  - documentrevisions/status
+  - documents/status
+  verbs:
+  - get
+  - update
 - apiGroups:
   - apiregistration.k8s.io
   resources:
@@ -132,6 +137,7 @@ rules:
   resources:
   - groups/status
   - serviceaccounts/status
+  - users/status
   verbs:
   - get
   - patch
@@ -176,13 +182,6 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - iam.miloapis.com
-  resources:
-  - users/status
-  verbs:
-  - patch
-  - update
 - apiGroups:
   - infrastructure.miloapis.com
   resources:
