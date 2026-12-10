@@ -110,7 +110,12 @@ func registerCoreControlPlaneWebhooksWithoutNotes(mgr controllerruntime.Manager)
 	if err := notificationv1alpha1webhook.SetupEmailWebhooksWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up email webhook: %w", err)
 	}
-	if err := iamv1alpha1webhook.SetupUserInvitationWebhooksWithManager(mgr, SystemNamespace, AssignableRolesNamespace); err != nil {
+	if err := iamv1alpha1webhook.SetupUserInvitationWebhooksWithManager(mgr, SystemNamespace, AssignableRolesNamespace, iamv1alpha1webhook.UserInvitationEmailLimits{
+		TemplateName:       UserInvitationEmailTemplate,
+		RecipientInterval:  UserInvitationEmailRecipientInterval,
+		OrganizationLimit:  UserInvitationEmailOrganizationLimit,
+		OrganizationWindow: UserInvitationEmailOrganizationWindow,
+	}); err != nil {
 		return fmt.Errorf("setting up user invitation webhook: %w", err)
 	}
 	if err := notificationv1alpha1webhook.SetupContactWebhooksWithManager(mgr); err != nil {
