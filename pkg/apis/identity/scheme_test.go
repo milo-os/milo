@@ -30,18 +30,18 @@ func TestInstall_UserScopedFieldLabels(t *testing.T) {
 	}{
 		{
 			kind:        "Session",
-			supported:   append([]string{"status.active"}, userScopedLabels...),
+			supported:   append([]string{"status.active", "status.recent"}, userScopedLabels...),
 			unsupported: []string{"status.provider", "spec.userUID"},
 		},
 		{
 			kind:        "UserIdentity",
 			supported:   userScopedLabels,
-			unsupported: []string{"status.active", "status.providerName"},
+			unsupported: []string{"status.active", "status.recent", "status.providerName"},
 		},
 		{
 			kind:        "Passkey",
 			supported:   userScopedLabels,
-			unsupported: []string{"status.active", "status.displayName"},
+			unsupported: []string{"status.active", "status.recent", "status.displayName"},
 		},
 	}
 	for _, tt := range tests {
