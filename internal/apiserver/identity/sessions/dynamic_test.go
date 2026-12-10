@@ -7,7 +7,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
+	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
@@ -15,11 +18,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	identityv1alpha1 "go.miloapis.com/milo/pkg/apis/identity/v1alpha1"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	authuser "k8s.io/apiserver/pkg/authentication/user"
 	apirequest "k8s.io/apiserver/pkg/endpoints/request"
@@ -331,6 +337,167 @@ func TestListSessions_Retries(t *testing.T) {
 	}
 	if hits != 2 {
 		t.Fatalf("expected 2 hits (1 error + 1 success), got %d", hits)
+	}
+}
+
+// backendStep is one scripted answer from the fake backend.
+type backendStep struct {
+	status int
+	reason metav1.StatusReason
+}
+
+var sessionJSON = `{"apiVersion":"identity.miloapis.com/v1alpha1","kind":"Session","metadata":{"name":"s1"}}`
+
+// newScriptedProvider starts a TLS backend that answers every request with the
+// next step (the last step repeats) and returns a provider with Retries: 2 plus
+// a counter of requests that reached the backend.
+func newScriptedProvider(t *testing.T, steps ...backendStep) (*DynamicProvider, authuser.Info, context.Context, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idx := int(calls.Add(1)) - 1
+		if idx >= len(steps) {
+			idx = len(steps) - 1
+		}
+		step := steps[idx]
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(step.status)
+		if step.status < 300 {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/sessions") {
+				_, _ = w.Write([]byte(`{"apiVersion":"identity.miloapis.com/v1alpha1","kind":"SessionList","items":[]}`))
+				return
+			}
+			_, _ = w.Write([]byte(sessionJSON))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(metav1.Status{
+			TypeMeta: metav1.TypeMeta{Kind: "Status", APIVersion: "v1"},
+			Status:   metav1.StatusFailure,
+			Code:     int32(step.status),
+			Reason:   step.reason,
+		})
+	}))
+	t.Cleanup(ts.Close)
+
+	caFile, err := writePEM(t.TempDir(), "ca.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw}))
+	if err != nil {
+		t.Fatalf("writePEM: %v", err)
+	}
+	dp, err := NewDynamicProvider(Config{ProviderURL: ts.URL, CAFile: caFile, Retries: 2})
+	if err != nil {
+		t.Fatalf("NewDynamicProvider: %v", err)
+	}
+	u := &authuser.DefaultInfo{Name: "x"}
+	return dp, u, apirequest.WithUser(context.Background(), u), &calls
+}
+
+func TestSessionCalls_RetryOnlyTransientErrors(t *testing.T) {
+	tests := []struct {
+		name      string
+		steps     []backendStep
+		call      func(dp *DynamicProvider, ctx context.Context, u authuser.Info) error
+		wantCalls int32
+		wantErr   func(error) bool // nil means success expected
+	}{
+		{
+			name:  "get 404 is not retried",
+			steps: []backendStep{{http.StatusNotFound, metav1.StatusReasonNotFound}},
+			call: func(dp *DynamicProvider, ctx context.Context, u authuser.Info) error {
+				_, err := dp.GetSession(ctx, u, "s1")
+				return err
+			},
+			wantCalls: 1,
+			wantErr:   apierrors.IsNotFound,
+		},
+		{
+			name:  "get 403 is not retried",
+			steps: []backendStep{{http.StatusForbidden, metav1.StatusReasonForbidden}},
+			call: func(dp *DynamicProvider, ctx context.Context, u authuser.Info) error {
+				_, err := dp.GetSession(ctx, u, "s1")
+				return err
+			},
+			wantCalls: 1,
+			wantErr:   apierrors.IsForbidden,
+		},
+		{
+			name:  "delete 404 is not retried",
+			steps: []backendStep{{http.StatusNotFound, metav1.StatusReasonNotFound}},
+			call: func(dp *DynamicProvider, ctx context.Context, u authuser.Info) error {
+				return dp.DeleteSession(ctx, u, "s1")
+			},
+			wantCalls: 1,
+			wantErr:   apierrors.IsNotFound,
+		},
+		{
+			name:  "list 400 is not retried",
+			steps: []backendStep{{http.StatusBadRequest, metav1.StatusReasonBadRequest}},
+			call: func(dp *DynamicProvider, ctx context.Context, u authuser.Info) error {
+				_, err := dp.ListSessions(ctx, u, nil)
+				return err
+			},
+			wantCalls: 1,
+			wantErr:   apierrors.IsBadRequest,
+		},
+		{
+			name: "get 503 then 200 succeeds on the second call",
+			steps: []backendStep{
+				{http.StatusServiceUnavailable, metav1.StatusReasonServiceUnavailable},
+				{http.StatusOK, ""},
+			},
+			call: func(dp *DynamicProvider, ctx context.Context, u authuser.Info) error {
+				_, err := dp.GetSession(ctx, u, "s1")
+				return err
+			},
+			wantCalls: 2,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dp, u, ctx, calls := newScriptedProvider(t, tc.steps...)
+			err := tc.call(dp, ctx, u)
+			if tc.wantErr == nil && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantErr != nil && !tc.wantErr(err) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := calls.Load(); got != tc.wantCalls {
+				t.Fatalf("backend calls = %d, want %d", got, tc.wantCalls)
+			}
+		})
+	}
+}
+
+// A network failure (here an untrusted server certificate, which client-go does
+// not retry on its own) uses every try and returns the last error.
+func TestGetSession_RetriesNetworkErrors(t *testing.T) {
+	var handshakes atomic.Int32
+	ts := httptest.NewUnstartedServer(http.NotFoundHandler())
+	ts.TLS = &tls.Config{
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			handshakes.Add(1)
+			return nil, nil
+		},
+	}
+	ts.Config.ErrorLog = log.New(io.Discard, "", 0)
+	ts.StartTLS()
+	t.Cleanup(ts.Close)
+
+	// No CAFile: the client rejects the server certificate on every try.
+	dp, err := NewDynamicProvider(Config{ProviderURL: ts.URL, Retries: 2})
+	if err != nil {
+		t.Fatalf("NewDynamicProvider: %v", err)
+	}
+	u := &authuser.DefaultInfo{Name: "x"}
+	_, err = dp.GetSession(apirequest.WithUser(context.Background(), u), u, "s1")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if _, ok := err.(apierrors.APIStatus); ok {
+		t.Fatalf("expected a network error, got API status error: %v", err)
+	}
+	if got := handshakes.Load(); got != 3 {
+		t.Fatalf("connection attempts = %d, want 3", got)
 	}
 }
 
