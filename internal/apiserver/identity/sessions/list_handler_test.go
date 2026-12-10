@@ -86,6 +86,13 @@ func TestListHandler_FieldSelectors(t *testing.T) {
 			wantSelector: "status.active=true,status.userUID=user-123",
 		},
 		{
+			name:         "status.recent reaches the backend",
+			selector:     "status.userUID=user-123,status.recent=true",
+			wantStatus:   http.StatusOK,
+			wantBackend:  true,
+			wantSelector: "status.recent=true,status.userUID=user-123",
+		},
+		{
 			name:       "unsupported label is a bad request naming the label",
 			selector:   "status.userUID=user-123,status.provider=zitadel",
 			wantStatus: http.StatusBadRequest,

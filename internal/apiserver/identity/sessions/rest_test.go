@@ -64,6 +64,12 @@ func TestList_ForwardsStatusActiveSelector(t *testing.T) {
 			selector: "status.userUID=user-123,status.active=true",
 			want:     fields.Set{"status.userUID": "user-123", "status.active": "true"},
 		},
+		{name: "status.recent alone", selector: "status.recent=true", want: fields.Set{"status.recent": "true"}},
+		{
+			name:     "status.recent with status.userUID",
+			selector: "status.userUID=user-123,status.recent=true",
+			want:     fields.Set{"status.userUID": "user-123", "status.recent": "true"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
