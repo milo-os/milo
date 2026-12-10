@@ -1,0 +1,38 @@
+# A second user, who accepts nothing, for the cases that act on another user.
+apiVersion: iam.miloapis.com/v1alpha1
+kind: User
+metadata:
+  name: agreements-e2e-other
+spec:
+  email: agreements-e2e-other@test.local
+  givenName: Agreements
+  familyName: Other
+---
+# This environment has no authorization provider, so the agreements roles
+# and their system:authenticated bindings don't apply. RBAC gives test-user
+# what those roles give an ordinary user: read documents and revisions, and
+# create and read its own acceptances.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agreements-e2e-test-user
+rules:
+  - apiGroups: ["agreements.miloapis.com"]
+    resources: ["documents", "documentrevisions"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["agreements.miloapis.com"]
+    resources: ["documentacceptances"]
+    verbs: ["get", "list", "watch", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agreements-e2e-test-user
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: agreements-e2e-test-user
+subjects:
+  - kind: User
+    name: test-user
+    apiGroup: rbac.authorization.k8s.io

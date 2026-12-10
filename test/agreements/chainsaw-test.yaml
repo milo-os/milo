@@ -1,0 +1,280 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: agreements
+  labels:
+    requires: agreements
+spec:
+  description: |
+    End-to-end test for the agreements API (agreements.miloapis.com) and the
+    TermsAccepted condition, with the Agreements feature gate on in the
+    controller manager.
+
+    Staff publish a document and its first revision in the platform context.
+    test-user (token test-user-token, UID test-user) reads them and accepts in
+    its own user context, through RBAC granted here, because this
+    environment has no authorization provider.
+
+    Covers:
+      - TermsAccepted on test-user turning False when a required document is
+        published, True once test-user accepts, and False again when a new
+        revision takes effect;
+      - reading the document and its revision in the user context;
+      - refusing a duplicate acceptance, an outdated revision, an acceptance
+        for another user, a wrong name, a wrong content hash, and a document
+        that sets appliesTo.
+
+    Revisions and acceptances can never be deleted, so the test deletes
+    nothing (skipDelete). CI runs this suite alone, in the agreements
+    environment of test-environment-validation, on a KinD cluster it tears
+    down afterwards. Don't run it against a cluster you keep.
+
+  clusters:
+    root:
+      kubeconfig: kubeconfig-root
+
+  cluster: root
+  concurrent: false
+  namespace: default
+  # Revisions and acceptances refuse deletes, and a document with revisions
+  # can't be deleted either. The throwaway cluster is the cleanup.
+  skipDelete: true
+
+  steps:
+    - name: setup
+      description: A second user, and RBAC letting test-user read documents and create acceptances.
+      try:
+        - apply:
+            file: 01-setup.yaml
+
+    - name: publish
+      description: Staff publish a required document and its first revision in the platform context.
+      try:
+        - apply:
+            file: 02-document.yaml
+        - apply:
+            file: 03-revision-v1.yaml
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: agreements.miloapis.com/v1alpha1
+              kind: DocumentRevision
+              metadata:
+                name: e2e-terms-v1-0-0
+              status:
+                (conditions[?type == 'Ready']):
+                  - status: "True"
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: agreements.miloapis.com/v1alpha1
+              kind: Document
+              metadata:
+                name: e2e-terms
+              status:
+                latestRevisionRef:
+                  name: e2e-terms-v1-0-0
+                  version: v1.0.0
+
+    - name: terms-pending
+      description: test-user owes the new document, so TermsAccepted is False.
+      try:
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: iam.miloapis.com/v1alpha1
+              kind: User
+              metadata:
+                name: test-user
+              status:
+                (conditions[?type == 'TermsAccepted']):
+                  - status: "False"
+                    reason: AcceptancePending
+
+    - name: read-from-user-context
+      description: test-user reads the document and its revision in its own user context.
+      try:
+        - script:
+            timeout: 60s
+            content: |
+              set -e
+              BASE="https://localhost:30443/apis/iam.miloapis.com/v1alpha1/users/test-user/control-plane/apis/agreements.miloapis.com/v1alpha1"
+              OUT=$(mktemp)
+              req() { curl -sk -o "$OUT" -w '%{http_code}' -H "Authorization: Bearer test-user-token" "$@"; }
+              expect() { # expect <code> <what> <curl args...>
+                want=$1; what=$2; shift 2
+                got=$(req "$@")
+                [ "$got" = "$want" ] || { echo "FAIL: $what: got $got, want $want"; cat "$OUT"; exit 1; }
+                echo "ok: $what ($got)"
+              }
+
+              expect 200 "get the document" "$BASE/documents/e2e-terms"
+              [ "$(jq -r .spec.title "$OUT")" = "E2E Terms" ] || { echo "FAIL: wrong document"; cat "$OUT"; exit 1; }
+
+              expect 200 "get the revision" "$BASE/documentrevisions/e2e-terms-v1-0-0"
+              [ "$(jq -r .spec.version "$OUT")" = "v1.0.0" ] || { echo "FAIL: wrong revision"; cat "$OUT"; exit 1; }
+
+              expect 200 "list revisions" "$BASE/documentrevisions"
+              jq -e '[.items[].metadata.name] | index("e2e-terms-v1-0-0")' "$OUT" >/dev/null \
+                || { echo "FAIL: revision missing from the list"; cat "$OUT"; exit 1; }
+              echo "PASS: read from the user context"
+
+    - name: refuse-bad-acceptances
+      description: |
+        The webhooks, the CRD, and the owner rule refuse a wrong name, a wrong
+        content hash, and an acceptance for another user.
+      try:
+        - script:
+            timeout: 60s
+            content: |
+              set -e
+              BASE="https://localhost:30443/apis/iam.miloapis.com/v1alpha1/users/test-user/control-plane/apis/agreements.miloapis.com/v1alpha1"
+              OUT=$(mktemp)
+              # acceptance_name <revision> <subject kind> <subject name> <accepter>
+              # mirrors v1alpha1.AcceptanceName.
+              acceptance_name() {
+                case "$2" in User) group=iam.miloapis.com ;; *) group=resourcemanager.miloapis.com ;; esac
+                echo "$1-$(printf '%s' "$group/$2/$3/$4" | sha256sum | cut -c1-10)"
+              }
+              # body <name> <subject> <accepter, or empty to let the server fill it> <content hash, or empty>
+              body() {
+                accepter=""; [ -n "$3" ] && accepter=",\"accepterRef\":{\"apiGroup\":\"iam.miloapis.com\",\"kind\":\"User\",\"name\":\"$3\"}"
+                hash=""; [ -n "$4" ] && hash=",\"contentHash\":\"$4\""
+                printf '%s' "{\"apiVersion\":\"agreements.miloapis.com/v1alpha1\",\"kind\":\"DocumentAcceptance\",\"metadata\":{\"name\":\"$1\"},\"spec\":{\"documentRevisionRef\":{\"name\":\"e2e-terms-v1-0-0\",\"version\":\"v1.0.0\"$hash},\"subjectRef\":{\"apiGroup\":\"iam.miloapis.com\",\"kind\":\"User\",\"name\":\"$2\"}$accepter,\"context\":{\"method\":\"Web\"},\"signature\":{\"type\":\"Checkbox\"}}}"
+              }
+              # expect <code> <message substring> <what> <body>
+              expect() {
+                got=$(curl -sk -o "$OUT" -w '%{http_code}' -X POST -H "Authorization: Bearer test-user-token" \
+                  -H 'Content-Type: application/json' -d "$4" "$BASE/documentacceptances")
+                [ "$got" = "$1" ] || { echo "FAIL: $3: got $got, want $1"; cat "$OUT"; exit 1; }
+                grep -qF -- "$2" "$OUT" || { echo "FAIL: $3: response lacks \"$2\""; cat "$OUT"; exit 1; }
+                echo "ok: $3 ($got)"
+              }
+
+              MINE=$(acceptance_name e2e-terms-v1-0-0 User test-user test-user)
+
+              expect 422 "$MINE" "wrong name" \
+                "$(body e2e-terms-v1-0-0-0000000000 test-user "" "")"
+              expect 422 "doesn't match the text of revision" "wrong content hash" \
+                "$(body "$MINE" test-user "" sha256:0000000000000000000000000000000000000000000000000000000000000000)"
+
+              OTHER=$(acceptance_name e2e-terms-v1-0-0 User agreements-e2e-other agreements-e2e-other)
+              # The owner rule ties accepterRef to the user whose context the
+              # request is in.
+              expect 403 "" "accept as another user" \
+                "$(body "$OTHER" agreements-e2e-other agreements-e2e-other "")"
+              # The CRD requires a User subject to be the accepter.
+              FOR_OTHER=$(acceptance_name e2e-terms-v1-0-0 User agreements-e2e-other test-user)
+              expect 422 "a user can accept only on their own behalf" "accept on another user's behalf" \
+                "$(body "$FOR_OTHER" agreements-e2e-other test-user "")"
+
+              echo "PASS: bad acceptances refused"
+        - script:
+            timeout: 30s
+            content: |
+              set -e
+              # Nothing was recorded for either user.
+              N=$(kubectl --kubeconfig=kubeconfig-root get documentacceptances.agreements.miloapis.com -o json | jq '.items | length')
+              [ "$N" = "0" ] || { echo "FAIL: $N acceptances exist, want 0"; exit 1; }
+              echo "PASS: no acceptances recorded"
+
+    - name: accept
+      description: test-user accepts the current revision; the server fills in the accepter, the hash, and the time.
+      try:
+        - script:
+            timeout: 60s
+            content: |
+              set -e
+              BASE="https://localhost:30443/apis/iam.miloapis.com/v1alpha1/users/test-user/control-plane/apis/agreements.miloapis.com/v1alpha1"
+              OUT=$(mktemp)
+              NAME="e2e-terms-v1-0-0-$(printf '%s' iam.miloapis.com/User/test-user/test-user | sha256sum | cut -c1-10)"
+              BODY="{\"apiVersion\":\"agreements.miloapis.com/v1alpha1\",\"kind\":\"DocumentAcceptance\",\"metadata\":{\"name\":\"$NAME\"},\"spec\":{\"documentRevisionRef\":{\"name\":\"e2e-terms-v1-0-0\",\"version\":\"v1.0.0\"},\"subjectRef\":{\"apiGroup\":\"iam.miloapis.com\",\"kind\":\"User\",\"name\":\"test-user\"},\"context\":{\"method\":\"Web\",\"ipAddress\":\"192.0.2.10\"},\"signature\":{\"type\":\"Checkbox\"}}}"
+              post() { curl -sk -o "$OUT" -w '%{http_code}' -X POST -H "Authorization: Bearer test-user-token" \
+                -H 'Content-Type: application/json' -d "$BODY" "$BASE/documentacceptances"; }
+
+              got=$(post)
+              [ "$got" = "201" ] || { echo "FAIL: accept: got $got, want 201"; cat "$OUT"; exit 1; }
+              [ "$(jq -r .spec.accepterRef.name "$OUT")" = "test-user" ] || { echo "FAIL: accepterRef not filled in"; cat "$OUT"; exit 1; }
+              WANT="sha256:$(kubectl --kubeconfig=kubeconfig-root get documentrevision.agreements.miloapis.com e2e-terms-v1-0-0 -o json | jq -j .spec.content.data | sha256sum | cut -d' ' -f1)"
+              [ "$(jq -r .spec.documentRevisionRef.contentHash "$OUT")" = "$WANT" ] || { echo "FAIL: contentHash isn't $WANT"; cat "$OUT"; exit 1; }
+              [ "$(jq -r .spec.acceptedAt "$OUT")" != "null" ] || { echo "FAIL: acceptedAt not set"; cat "$OUT"; exit 1; }
+              echo "ok: accepted ($got)"
+
+              got=$(post)
+              [ "$got" = "409" ] || { echo "FAIL: duplicate acceptance: got $got, want 409"; cat "$OUT"; exit 1; }
+              [ "$(jq -r .reason "$OUT")" = "AlreadyExists" ] || { echo "FAIL: duplicate acceptance not AlreadyExists"; cat "$OUT"; exit 1; }
+              echo "ok: duplicate refused ($got)"
+              echo "PASS: accept"
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: iam.miloapis.com/v1alpha1
+              kind: User
+              metadata:
+                name: test-user
+              status:
+                (conditions[?type == 'TermsAccepted']):
+                  - status: "True"
+                    reason: AllAccepted
+
+    - name: refuse-applies-to
+      description: A document limited to some customers through appliesTo is refused.
+      try:
+        - script:
+            timeout: 30s
+            content: |
+              set -e
+              if OUT=$(kubectl --kubeconfig=kubeconfig-root create -f 05-document-applies-to.yaml 2>&1); then
+                echo "FAIL: a document with appliesTo was created"; exit 1
+              fi
+              echo "$OUT" | grep -qF "customer-specific agreements aren't supported yet" \
+                || { echo "FAIL: unexpected error: $OUT"; exit 1; }
+              echo "PASS: appliesTo refused"
+
+    - name: new-revision
+      description: A second revision takes effect, so test-user's TermsAccepted turns False again.
+      try:
+        - apply:
+            file: 04-revision-v2.yaml
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: agreements.miloapis.com/v1alpha1
+              kind: Document
+              metadata:
+                name: e2e-terms
+              status:
+                latestRevisionRef:
+                  name: e2e-terms-v2-0-0
+                  version: v2.0.0
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: iam.miloapis.com/v1alpha1
+              kind: User
+              metadata:
+                name: test-user
+              status:
+                (conditions[?type == 'TermsAccepted']):
+                  - status: "False"
+                    reason: NewRevisionPending
+
+    - name: refuse-outdated-revision
+      description: The second user can't accept the first revision now that the second is in effect.
+      try:
+        - script:
+            timeout: 60s
+            content: |
+              set -e
+              OUT=$(mktemp)
+              # agreements-e2e-other has accepted nothing, so only the outdated
+              # revision can refuse this acceptance. The admin token acts in the
+              # second user's own context.
+              BASE="https://localhost:30443/apis/iam.miloapis.com/v1alpha1/users/agreements-e2e-other/control-plane/apis/agreements.miloapis.com/v1alpha1"
+              NAME="e2e-terms-v1-0-0-$(printf '%s' iam.miloapis.com/User/agreements-e2e-other/agreements-e2e-other | sha256sum | cut -c1-10)"
+              BODY="{\"apiVersion\":\"agreements.miloapis.com/v1alpha1\",\"kind\":\"DocumentAcceptance\",\"metadata\":{\"name\":\"$NAME\"},\"spec\":{\"documentRevisionRef\":{\"name\":\"e2e-terms-v1-0-0\",\"version\":\"v1.0.0\"},\"subjectRef\":{\"apiGroup\":\"iam.miloapis.com\",\"kind\":\"User\",\"name\":\"agreements-e2e-other\"},\"context\":{\"method\":\"Web\"},\"signature\":{\"type\":\"Checkbox\"}}}"
+              got=$(curl -sk -o "$OUT" -w '%{http_code}' -X POST -H "Authorization: Bearer test-admin-token" \
+                -H 'Content-Type: application/json' -d "$BODY" "$BASE/documentacceptances")
+              [ "$got" = "422" ] || { echo "FAIL: outdated revision: got $got, want 422"; cat "$OUT"; exit 1; }
+              grep -qF "is outdated" "$OUT" || { echo "FAIL: response doesn't say the revision is outdated"; cat "$OUT"; exit 1; }
+              echo "PASS: outdated revision refused ($got)"

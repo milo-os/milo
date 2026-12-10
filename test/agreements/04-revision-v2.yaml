@@ -1,0 +1,23 @@
+# Takes effect at once: its effective date is in the past too.
+apiVersion: agreements.miloapis.com/v1alpha1
+kind: DocumentRevision
+metadata:
+  name: e2e-terms-v2-0-0
+spec:
+  documentRef:
+    name: e2e-terms
+  version: v2.0.0
+  effectiveDate: "2025-06-01T00:00:00Z"
+  changesSummary: Second version.
+  content:
+    format: Markdown
+    data: |
+      # E2E Terms
+
+      Version 2.
+  expectedSubjectKinds:
+    - apiGroup: iam.miloapis.com
+      kind: User
+  expectedAccepterKinds:
+    - apiGroup: iam.miloapis.com
+      kind: User
