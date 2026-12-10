@@ -1,0 +1,161 @@
+# agreements.miloapis.com: document acceptances and revisions.
+policy_files:
+- ../../config/services/activity/policies
+tests:
+- name: 'agreements.miloapis.com-documentacceptance: a user accepts for themselves'
+  audit:
+    verb: create
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: agreements.miloapis.com
+      resource: documentacceptances
+      name: privacy-policy-v1-0-0-1a2b3c4d5e
+    responseStatus:
+      code: 201
+    requestObject:
+      metadata:
+        name: privacy-policy-v1-0-0-1a2b3c4d5e
+      spec:
+        documentRevisionRef:
+          name: privacy-policy-v1-0-0
+          version: v1.0.0
+        subjectRef:
+          apiGroup: iam.miloapis.com
+          kind: User
+          name: alice
+  exp_rule: accept
+  exp_summary: alice@example.com accepted privacy-policy-v1-0-0 on behalf of User alice
+  exp_policy: agreements.miloapis.com-documentacceptance
+- name: 'agreements.miloapis.com-documentacceptance: a platform service accepts for an organization'
+  audit:
+    verb: create
+    user:
+      username: system:serviceaccount:crm-system:crm
+    objectRef:
+      apiGroup: agreements.miloapis.com
+      resource: documentacceptances
+      name: terms-of-service-v2-0-0-0f9e8d7c6b
+    responseStatus:
+      code: 201
+    requestObject:
+      spec:
+        documentRevisionRef:
+          name: terms-of-service-v2-0-0
+          version: v2.0.0
+        subjectRef:
+          apiGroup: resourcemanager.miloapis.com
+          kind: Organization
+          name: acme
+  exp_rule: accept
+  exp_summary: system:serviceaccount:crm-system:crm accepted terms-of-service-v2-0-0 on behalf of Organization acme
+- name: 'agreements.miloapis.com-documentacceptance: accept without a subject in the request'
+  audit:
+    verb: create
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: agreements.miloapis.com
+      resource: documentacceptances
+      name: privacy-policy-v1-0-0-1a2b3c4d5e
+    responseStatus:
+      code: 201
+    requestObject:
+      metadata:
+        name: privacy-policy-v1-0-0-1a2b3c4d5e
+  exp_rule: accept-fallback
+  exp_summary: alice@example.com accepted a legal document
+- name: 'agreements.miloapis.com-documentacceptance: a refused acceptance is not an activity'
+  policy: agreements.miloapis.com-documentacceptance
+  audit:
+    verb: create
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: agreements.miloapis.com
+      resource: documentacceptances
+      name: privacy-policy-v1-0-0-1a2b3c4d5e
+    responseStatus:
+      code: 403
+  exp_no_match: true
+- name: 'agreements.miloapis.com-documentacceptance: reading is not an activity'
+  policy: agreements.miloapis.com-documentacceptance
+  audit:
+    verb: list
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: agreements.miloapis.com
+      resource: documentacceptances
+    responseStatus:
+      code: 200
+  exp_no_match: true
+- name: 'agreements.miloapis.com-documentrevision: staff publish a version'
+  audit:
+    verb: create
+    user:
+      username: staff@example.com
+    objectRef:
+      apiGroup: agreements.miloapis.com
+      resource: documentrevisions
+      name: terms-of-service-v2-0-0
+    responseStatus:
+      code: 201
+    requestObject:
+      metadata:
+        name: terms-of-service-v2-0-0
+      spec:
+        documentRef:
+          name: terms-of-service
+        version: v2.0.0
+  exp_rule: publish
+  exp_summary: staff@example.com published terms-of-service v2.0.0
+  exp_policy: agreements.miloapis.com-documentrevision
+- name: 'agreements.miloapis.com-documentrevision: publish without a spec in the request'
+  audit:
+    verb: create
+    user:
+      username: staff@example.com
+    objectRef:
+      apiGroup: agreements.miloapis.com
+      resource: documentrevisions
+      name: terms-of-service-v2-0-0
+    responseStatus:
+      code: 201
+    requestObject:
+      metadata:
+        name: terms-of-service-v2-0-0
+  exp_rule: publish-fallback
+  exp_summary: staff@example.com published a legal document revision
+- name: 'agreements.miloapis.com-documentrevision: the controller''s status write is not an activity'
+  policy: agreements.miloapis.com-documentrevision
+  audit:
+    verb: update
+    user:
+      username: system:serviceaccount:milo-system:controller-manager
+    objectRef:
+      apiGroup: agreements.miloapis.com
+      resource: documentrevisions
+      name: terms-of-service-v2-0-0
+      subresource: status
+    responseStatus:
+      code: 200
+  exp_no_match: true
+- name: 'agreements.miloapis.com-documentrevision: a GitOps apply publishes too'
+  audit:
+    verb: create
+    user:
+      username: system:serviceaccount:flux-system:kustomize-controller
+    objectRef:
+      apiGroup: agreements.miloapis.com
+      resource: documentrevisions
+      name: privacy-policy-v1-0-0
+    responseStatus:
+      code: 201
+    requestObject:
+      spec:
+        documentRef:
+          name: privacy-policy
+        version: v1.0.0
+  exp_rule: publish
+  exp_summary: system:serviceaccount:flux-system:kustomize-controller published privacy-policy v1.0.0

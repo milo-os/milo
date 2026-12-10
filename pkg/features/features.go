@@ -156,6 +156,19 @@ const (
 	// owner: @datum-cloud/platform
 	// alpha: v0.40.0
 	OrganizationOnboardingGate featuregate.Feature = "OrganizationOnboardingGate"
+
+	// Agreements starts the controller manager's agreements controllers: each
+	// DocumentRevision's content hash, each Document's current revision, and
+	// the TermsAccepted condition on every User and Organization. The
+	// agreements API, its roles, and its policies are served either way.
+	//
+	// Enable it once the documents users must accept are loaded. Until then
+	// every User and Organization would read TermsAccepted=True with reason
+	// NoneRequired.
+	//
+	// owner: @datum-cloud/platform
+	// alpha: v0.43.0
+	Agreements featuregate.Feature = "Agreements"
 )
 
 func init() {
@@ -165,6 +178,10 @@ func init() {
 // defaultFeatureGates defines the default state of Milo feature gates.
 // Features are listed in alphabetical order.
 var defaultFeatureGates = map[featuregate.Feature]featuregate.FeatureSpec{
+	Agreements: {
+		Default:    false,
+		PreRelease: featuregate.Alpha,
+	},
 	DiscoveryContextFilter: {
 		Default:    false,
 		PreRelease: featuregate.Alpha,

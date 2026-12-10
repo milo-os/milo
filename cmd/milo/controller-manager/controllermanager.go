@@ -87,6 +87,7 @@ import (
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
 	controlplane "go.miloapis.com/milo/internal/control-plane"
+	agreementscontroller "go.miloapis.com/milo/internal/controllers/agreements"
 	iamcontroller "go.miloapis.com/milo/internal/controllers/iam"
 	notescontroller "go.miloapis.com/milo/internal/controllers/notes"
 	notificationcontroller "go.miloapis.com/milo/internal/controllers/notification"
@@ -858,6 +859,16 @@ func Run(ctx context.Context, c *config.CompletedConfig, opts *Options) error {
 			if err := clusterNoteCtrl.SetupWithManager(ctrl); err != nil {
 				logger.Error(err, "Error setting up clusternote controller")
 				klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+			}
+
+			// Agreements: each revision's content hash, each document's current
+			// revision, and the TermsAccepted condition on users and
+			// organizations. Off unless the Agreements feature gate is enabled.
+			if enabled, err := agreementscontroller.SetupWithManagerIfEnabled(ctrl, utilfeature.DefaultFeatureGate); err != nil {
+				logger.Error(err, "Error setting up agreements controllers")
+				klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+			} else if !enabled {
+				logger.Info("Agreements feature gate is disabled; not starting the agreements controllers")
 			}
 
 			reconciler := &remoteapiservicecontroller.RemoteAPIServiceAvailabilityReconciler{

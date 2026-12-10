@@ -1,0 +1,140 @@
+apiVersion: resourcemetrics.miloapis.com/v1alpha1
+kind: ResourceMetricsPolicy
+metadata:
+  name: milo-agreements-metrics
+spec:
+  # Info and creation-time gauges for each agreements kind. Revisions
+  # published per document come from milo_document_revisions_info by
+  # document; acceptances recorded per document, version, and method from
+  # milo_document_acceptances_info. Subjects still pending come from the
+  # TermsAccepted condition metrics in the iam and resourcemanager policies.
+  generators:
+    # agreements.miloapis.com: Document
+    - name: agreements-documents-info
+      resource:
+        group: agreements.miloapis.com
+        version: v1alpha1
+        resource: documents
+      families:
+        - name: milo_documents_info
+          help: "Information about legal documents"
+          type: gauge
+          metrics:
+            - labels:
+                - name: name
+                  value: "object.metadata.name"
+                - name: uid
+                  value: "object.metadata.uid"
+                - name: document_type
+                  value: "object.spec.documentType"
+                - name: requires_acceptance
+                  value: "has(object.spec.requiresAcceptance) && object.spec.requiresAcceptance ? 'true' : 'false'"
+                - name: latest_version
+                  value: "has(object.status) && has(object.status.latestRevisionRef) ? object.status.latestRevisionRef.version : ''"
+
+    - name: agreements-documents-created-timestamp
+      resource:
+        group: agreements.miloapis.com
+        version: v1alpha1
+        resource: documents
+      families:
+        - name: milo_documents_created_timestamp
+          help: "Creation timestamp of legal documents"
+          type: gauge
+          metrics:
+            - value: "double(int(timestamp(object.metadata.creationTimestamp)))"
+              labels:
+                - name: name
+                  value: "object.metadata.name"
+                - name: document_type
+                  value: "object.spec.documentType"
+                - name: requires_acceptance
+                  value: "has(object.spec.requiresAcceptance) && object.spec.requiresAcceptance ? 'true' : 'false'"
+
+    # agreements.miloapis.com: DocumentRevision
+    - name: agreements-documentrevisions-info
+      resource:
+        group: agreements.miloapis.com
+        version: v1alpha1
+        resource: documentrevisions
+      families:
+        - name: milo_document_revisions_info
+          help: "Information about legal document revisions"
+          type: gauge
+          metrics:
+            - labels:
+                - name: name
+                  value: "object.metadata.name"
+                - name: uid
+                  value: "object.metadata.uid"
+                - name: document
+                  value: "object.spec.documentRef.name"
+                - name: version
+                  value: "object.spec.version"
+
+    - name: agreements-documentrevisions-created-timestamp
+      resource:
+        group: agreements.miloapis.com
+        version: v1alpha1
+        resource: documentrevisions
+      families:
+        - name: milo_document_revisions_created_timestamp
+          help: "Creation timestamp of legal document revisions"
+          type: gauge
+          metrics:
+            - value: "double(int(timestamp(object.metadata.creationTimestamp)))"
+              labels:
+                - name: name
+                  value: "object.metadata.name"
+                - name: document
+                  value: "object.spec.documentRef.name"
+                - name: version
+                  value: "object.spec.version"
+
+    # agreements.miloapis.com: DocumentAcceptance
+    - name: agreements-documentacceptances-info
+      resource:
+        group: agreements.miloapis.com
+        version: v1alpha1
+        resource: documentacceptances
+      families:
+        - name: milo_document_acceptances_info
+          help: "Information about legal document acceptances"
+          type: gauge
+          metrics:
+            - labels:
+                - name: name
+                  value: "object.metadata.name"
+                - name: uid
+                  value: "object.metadata.uid"
+                - name: revision
+                  value: "object.spec.documentRevisionRef.name"
+                - name: version
+                  value: "object.spec.documentRevisionRef.version"
+                - name: subject_kind
+                  value: "object.spec.subjectRef.kind"
+                - name: method
+                  value: "object.spec.context.method"
+
+    - name: agreements-documentacceptances-created-timestamp
+      resource:
+        group: agreements.miloapis.com
+        version: v1alpha1
+        resource: documentacceptances
+      families:
+        - name: milo_document_acceptances_created_timestamp
+          help: "Creation timestamp of legal document acceptances"
+          type: gauge
+          metrics:
+            - value: "double(int(timestamp(object.metadata.creationTimestamp)))"
+              labels:
+                - name: name
+                  value: "object.metadata.name"
+                - name: revision
+                  value: "object.spec.documentRevisionRef.name"
+                - name: version
+                  value: "object.spec.documentRevisionRef.version"
+                - name: subject_kind
+                  value: "object.spec.subjectRef.kind"
+                - name: method
+                  value: "object.spec.context.method"

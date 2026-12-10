@@ -141,6 +141,28 @@ spec:
                   value: |
                     object.status.conditions.exists(c, c.type == 'Ready') ?
                       object.status.conditions.filter(c, c.type == 'Ready')[0].status : ''
+            # Set by the agreements controller; status False counts the
+            # organizations that still owe a document.
+            # One series per TermsAccepted condition, so a subject without
+            # the condition, such as every subject while the Agreements
+            # feature gate is off, emits nothing rather than a 0.
+            - forEach: |
+                has(object.status) && has(object.status.conditions) ?
+                  object.status.conditions.filter(c, c.type == 'TermsAccepted') : []
+              value: "item.status == 'True' ? 1.0 : 0.0"
+              labels:
+                - name: name
+                  value: "object.metadata.name"
+                - name: namespace
+                  # Users and organizations are cluster-scoped, so the key
+                  # may be absent; reading it would drop the series.
+                  value: "has(object.metadata.namespace) ? object.metadata.namespace : ''"
+                - name: condition
+                  value: "'TermsAccepted'"
+                - name: reason
+                  value: "item.reason"
+                - name: status
+                  value: "item.status"
 
     # resourcemanager.miloapis.com: Project
     - name: resourcemanager-projects-info

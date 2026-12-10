@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# ActivityPolicy for DocumentAcceptance resources (milo-os/milo#697).
+# Records a user or platform service accepting a legal document revision on
+# behalf of a user or organization. Acceptances can't be changed or deleted,
+# so create is the only activity.
+#
+# Unlike most policies, these rules don't skip system: actors. No controller
+# creates acceptances; the only non-user callers are platform services such
+# as crm, and their acceptances belong on the timeline too.
+apiVersion: activity.miloapis.com/v1alpha1
+kind: ActivityPolicy
+metadata:
+  name: agreements.miloapis.com-documentacceptance
+spec:
+  resource:
+    apiGroup: agreements.miloapis.com
+    kind: DocumentAcceptance
+
+  auditRules:
+    - name: accept
+      match: "audit.verb == 'create' && has(audit.requestObject.spec) && has(audit.requestObject.spec.documentRevisionRef) && has(audit.requestObject.spec.subjectRef) && has(audit.responseStatus.code) && audit.responseStatus.code >= 200 && audit.responseStatus.code < 300 && !(has(audit.requestURI) && audit.requestURI.contains('dryRun='))"
+      summary: "{{ actor }} accepted {{ audit.requestObject.spec.documentRevisionRef.name }} on behalf of {{ audit.requestObject.spec.subjectRef.kind }} {{ audit.requestObject.spec.subjectRef.name }}"
+
+    - name: accept-fallback
+      match: "audit.verb == 'create' && has(audit.responseStatus.code) && audit.responseStatus.code >= 200 && audit.responseStatus.code < 300 && !(has(audit.requestURI) && audit.requestURI.contains('dryRun='))"
+      summary: "{{ actor }} accepted a legal document"
