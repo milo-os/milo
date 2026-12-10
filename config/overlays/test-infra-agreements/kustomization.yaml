@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# The test-infra environment with the Agreements feature gate on in the
+# controller manager, for the agreements end-to-end suite. The suite publishes
+# revisions and acceptances, which can never be deleted, so CI runs it alone on
+# a cluster it tears down afterwards.
+resources:
+  - ../test-infra
+
+patches:
+  - path: controller-manager-feature-gates.yaml
+    target:
+      kind: Deployment
+      name: milo-controller-manager

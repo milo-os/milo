@@ -32,20 +32,27 @@ jobs:
     # gate decides what a project's discovery lists, so the suites run in both
     # configurations. The discovery-context-filter suite needs the gate on. The
     # cockroachdb environment runs them again on the CockroachDB storage engine.
+    # The agreements environment turns the Agreements feature gate on and runs
+    # only the agreements suite, which publishes revisions and acceptances that
+    # can never be deleted. The cluster is torn down after the job, so those
+    # records never reach another suite.
     strategy:
       fail-fast: false
       matrix:
         include:
           - environment: test-infra
             overlay: config/overlays/test-infra/
-            selector: requires notin (authorization-provider,discovery-context-filter)
+            selector: requires notin (authorization-provider,discovery-context-filter,agreements)
           - environment: discovery-context-filter
             overlay: config/overlays/test-infra-discovery-context-filter/
-            selector: requires!=authorization-provider
+            selector: requires notin (authorization-provider,agreements)
           # The same suites with the API server's resources in CockroachDB.
           - environment: cockroachdb
             overlay: config/overlays/test-infra-cockroachdb/
-            selector: requires notin (authorization-provider,discovery-context-filter)
+            selector: requires notin (authorization-provider,discovery-context-filter,agreements)
+          - environment: agreements
+            overlay: config/overlays/test-infra-agreements/
+            selector: requires=agreements
 
     steps:
       - name: Checkout code

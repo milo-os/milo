@@ -1,0 +1,11 @@
+apiVersion: agreements.miloapis.com/v1alpha1
+kind: Document
+metadata:
+  name: e2e-terms
+spec:
+  title: E2E Terms
+  description: Terms published by the agreements end-to-end test.
+  documentType: TermsOfService
+  category: Legal
+  jurisdiction: US
+  requiresAcceptance: true
