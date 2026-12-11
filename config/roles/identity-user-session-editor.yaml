@@ -1,0 +1,13 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: identity-user-session-editor
+  annotations:
+    kubernetes.io/display-name: Identity User-Session Editor
+    kubernetes.io/description: "Allows ending a user's sessions, on top of viewing them."
+spec:
+  launchStage: Beta
+  inheritedRoles:
+    - name: identity-user-session-viewer
+  includedPermissions:
+    - identity.miloapis.com/sessions.delete
