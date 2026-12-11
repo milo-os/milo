@@ -2179,7 +2179,17 @@ the declared variables.
         <td>object</td>
         <td>
           EmailTemplateSpec defines the desired state of EmailTemplate.
-It contains the subject, content, and declared variables.<br/>
+
+A template works in one of two modes:
+
+  - Inline mode (providerTemplateRef unset): subject, htmlBody, and textBody hold Go
+    templates that the email provider renders. All three are required.
+  - Provider template mode (providerTemplateRef set): the email provider renders a
+    template it hosts. subject, htmlBody, and textBody are optional and serve as the
+    inline copy, for example to roll back. A body that is set must still be a valid Go
+    template that uses the declared variables.<br/>
+          <br/>
+            <i>Validations</i>:<li>has(self.providerTemplateRef) || has(self.subject): subject is required unless providerTemplateRef is set</li><li>has(self.providerTemplateRef) || has(self.htmlBody): htmlBody is required unless providerTemplateRef is set</li><li>has(self.providerTemplateRef) || has(self.textBody): textBody is required unless providerTemplateRef is set</li>
         </td>
         <td>false</td>
       </tr><tr>
@@ -2201,7 +2211,15 @@ determine whether the template is ready for use.<br/>
 
 
 EmailTemplateSpec defines the desired state of EmailTemplate.
-It contains the subject, content, and declared variables.
+
+A template works in one of two modes:
+
+  - Inline mode (providerTemplateRef unset): subject, htmlBody, and textBody hold Go
+    templates that the email provider renders. All three are required.
+  - Provider template mode (providerTemplateRef set): the email provider renders a
+    template it hosts. subject, htmlBody, and textBody are optional and serve as the
+    inline copy, for example to roll back. A body that is set must still be a valid Go
+    template that uses the declared variables.
 
 <table>
     <thead>
@@ -2216,30 +2234,90 @@ It contains the subject, content, and declared variables.
         <td><b>htmlBody</b></td>
         <td>string</td>
         <td>
-          HTMLBody is the string for the HTML representation of the message.<br/>
+          HTMLBody is the string for the HTML representation of the message.
+Required unless providerTemplateRef is set.<br/>
         </td>
-        <td>true</td>
+        <td>false</td>
+      </tr><tr>
+        <td><b><a href="#emailtemplatespecprovidertemplateref">providerTemplateRef</a></b></td>
+        <td>object</td>
+        <td>
+          ProviderTemplateRef points at a template hosted by the email delivery provider.
+When set, the provider renders that template instead of subject, htmlBody, and textBody.<br/>
+        </td>
+        <td>false</td>
       </tr><tr>
         <td><b>subject</b></td>
         <td>string</td>
         <td>
-          Subject is the string that composes the email subject line.<br/>
+          Subject is the string that composes the email subject line.
+Required unless providerTemplateRef is set.<br/>
         </td>
-        <td>true</td>
+        <td>false</td>
       </tr><tr>
         <td><b>textBody</b></td>
         <td>string</td>
         <td>
-          TextBody is the Go template string for the plain-text representation of the message.<br/>
+          TextBody is the Go template string for the plain-text representation of the message.
+Required unless providerTemplateRef is set.<br/>
         </td>
-        <td>true</td>
+        <td>false</td>
       </tr><tr>
         <td><b><a href="#emailtemplatespecvariablesindex">variables</a></b></td>
         <td>[]object</td>
         <td>
-          Variables enumerates all variables that can be referenced inside the template expressions.<br/>
+          Variables enumerates all variables that can be referenced inside the template expressions.
+Variables are the contract for every Email that uses this template, in either mode:
+Milo rejects an Email that omits a required variable, passes an undeclared one,
+or passes a value that does not match the declared type.<br/>
         </td>
         <td>false</td>
+      </tr></tbody>
+</table>
+
+
+### EmailTemplate.spec.providerTemplateRef
+<sup><sup>[↩ Parent](#emailtemplatespec)</sup></sup>
+
+
+
+ProviderTemplateRef points at a template hosted by the email delivery provider.
+When set, the provider renders that template instead of subject, htmlBody, and textBody.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b>id</b></td>
+        <td>string</td>
+        <td>
+          ID is the provider's identifier for the template: a template ID or an alias.
+The provider resolves it at send time, so Milo does not check that it exists.
+
+For Resend, prefer an alias such as "user-welcome" over a generated template ID.
+Each environment uses its own Resend account, so an alias keeps the manifest
+the same across environments.
+
+The provider owns rendering in this mode and matches an Email's variables to the
+provider-side template by name, so the names in spec.variables must match the
+variable names declared on the provider-side template exactly.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>provider</b></td>
+        <td>enum</td>
+        <td>
+          Provider names the email delivery provider that hosts the template.<br/>
+          <br/>
+            <i>Enum</i>: Resend<br/>
+        </td>
+        <td>true</td>
       </tr></tbody>
 </table>
 

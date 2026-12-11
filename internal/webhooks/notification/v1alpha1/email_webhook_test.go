@@ -143,6 +143,81 @@ func TestEmailValidator_ValidateCreate(t *testing.T) {
 	}
 }
 
+// A provider template mode EmailTemplate carries no bodies, but its declared variables are still the
+// contract an Email must meet.
+func TestEmailValidator_ProviderTemplateModeEnforcesVariables(t *testing.T) {
+	tmpl := &notificationv1alpha1.EmailTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "welcome-hosted"},
+		Spec: notificationv1alpha1.EmailTemplateSpec{
+			ProviderTemplateRef: &notificationv1alpha1.EmailTemplateProviderTemplateRef{
+				Provider: notificationv1alpha1.EmailTemplateProviderResend,
+				ID:       "user-welcome",
+			},
+			Variables: []notificationv1alpha1.TemplateVariable{
+				{Name: "FirstName", Required: true, Type: notificationv1alpha1.EmailTemplateVariableTypeString},
+				{Name: "ActionURL", Required: false, Type: notificationv1alpha1.EmailTemplateVariableTypeURL},
+			},
+		},
+	}
+	email := func(vars ...notificationv1alpha1.EmailVariable) *notificationv1alpha1.Email {
+		return &notificationv1alpha1.Email{
+			ObjectMeta: metav1.ObjectMeta{Name: "welcome-john"},
+			Spec: notificationv1alpha1.EmailSpec{
+				TemplateRef: notificationv1alpha1.TemplateReference{Name: tmpl.Name},
+				Recipient:   notificationv1alpha1.EmailRecipient{EmailAddress: "john@example.com"},
+				Variables:   vars,
+			},
+		}
+	}
+
+	tests := map[string]struct {
+		email         *notificationv1alpha1.Email
+		errorContains string // empty means the Email is valid
+	}{
+		"required variable supplied": {
+			email: email(notificationv1alpha1.EmailVariable{Name: "FirstName", Value: "John"}),
+		},
+		"required variable missing": {
+			email:         email(notificationv1alpha1.EmailVariable{Name: "ActionURL", Value: "https://example.com"}),
+			errorContains: `required variable "FirstName" is missing`,
+		},
+		"undeclared variable": {
+			email: email(
+				notificationv1alpha1.EmailVariable{Name: "FirstName", Value: "John"},
+				notificationv1alpha1.EmailVariable{Name: "Extra", Value: "foo"},
+			),
+			errorContains: "Extra",
+		},
+		"url variable with the wrong type": {
+			email: email(
+				notificationv1alpha1.EmailVariable{Name: "FirstName", Value: "John"},
+				notificationv1alpha1.EmailVariable{Name: "ActionURL", Value: "http://example.com"},
+			),
+			errorContains: "URL must use https scheme",
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().WithScheme(emailRuntimeScheme).WithObjects(tmpl).Build()
+			validator := &EmailValidator{Client: fakeClient}
+			_, err := validator.ValidateCreate(context.Background(), tt.email)
+			if tt.errorContains == "" {
+				if err != nil {
+					t.Fatalf("expected no error, got %v", err)
+				}
+				return
+			}
+			if !apierrors.IsInvalid(err) {
+				t.Fatalf("expected invalid error, got %v", err)
+			}
+			if !contains(err.Error(), tt.errorContains) {
+				t.Fatalf("error message %q does not contain %q", err.Error(), tt.errorContains)
+			}
+		})
+	}
+}
+
 func TestEmailValidator_ValidateUpdateDelete(t *testing.T) {
 	fakeClient := fake.NewClientBuilder().WithScheme(emailRuntimeScheme).Build()
 	validator := &EmailValidator{Client: fakeClient}
