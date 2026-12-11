@@ -96,6 +96,7 @@ import (
 	"go.miloapis.com/milo/internal/emaildomain"
 	infracluster "go.miloapis.com/milo/internal/infra-cluster"
 	quotacontroller "go.miloapis.com/milo/internal/quota/controllers"
+	iamv1alpha1webhook "go.miloapis.com/milo/internal/webhooks/iam/v1alpha1"
 	agreementsv1alpha1 "go.miloapis.com/milo/pkg/apis/agreements/v1alpha1"
 	crmv1alpha1 "go.miloapis.com/milo/pkg/apis/crm/v1alpha1"
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
@@ -139,6 +140,10 @@ var (
 
 	// UserInvitationEmailTemplate is the template for the user invitation email.
 	UserInvitationEmailTemplate string
+
+	UserInvitationEmailRecipientInterval  time.Duration
+	UserInvitationEmailOrganizationLimit  int
+	UserInvitationEmailOrganizationWindow time.Duration
 
 	// OrganizationMemberJoinedEmailTemplate is the template for the email that tells organization owners someone joined.
 	OrganizationMemberJoinedEmailTemplate string
@@ -352,6 +357,9 @@ func NewCommand() *cobra.Command {
 	fs.StringVar(&GetInvitationRoleName, "get-invitation-role-name", "iam.miloapis.com-getinvitation", "The name of the role that will be used to grant get invitation permissions.")
 	fs.StringVar(&AcceptInvitationRoleName, "accept-invitation-role-name", "iam.miloapis.com-acceptinvitation", "The name of the role that will be used to grant accept invitation permissions.")
 	fs.StringVar(&UserInvitationEmailTemplate, "user-invitation-email-template", "emailtemplates.notification.miloapis.com-userinvitationemailtemplate", "The name of the template that will be used to send the user invitation email.")
+	fs.DurationVar(&UserInvitationEmailRecipientInterval, "user-invitation-email-recipient-interval", iamv1alpha1webhook.DefaultUserInvitationEmailRecipientInterval, "The shortest time between two invitation emails an organization sends to the same address. Creating a UserInvitation sooner is refused with 429 Too Many Requests. Set to 0 to disable.")
+	fs.IntVar(&UserInvitationEmailOrganizationLimit, "user-invitation-email-organization-limit", iamv1alpha1webhook.DefaultUserInvitationEmailOrganizationLimit, "The most invitation emails an organization can send within --user-invitation-email-organization-window. Creating a UserInvitation over the limit is refused with 429 Too Many Requests. Set to 0 to disable.")
+	fs.DurationVar(&UserInvitationEmailOrganizationWindow, "user-invitation-email-organization-window", iamv1alpha1webhook.DefaultUserInvitationEmailOrganizationWindow, "The rolling window --user-invitation-email-organization-limit counts invitation emails over.")
 	fs.DurationVar(&EmailDomainJoiningRecheckInterval, "email-domain-joining-recheck-interval", iamcontroller.DefaultEmailDomainRecheckInterval, "How often an organization that offers membership by email domain has its project Domains checked again, plus up to a fifth more at random so rechecks spread out. Only used when the EmailDomainJoining feature gate is enabled.")
 	fs.IntVar(&EmailDomainJoiningMaxConcurrentReconciles, "email-domain-joining-max-concurrent-reconciles", iamcontroller.DefaultEmailDomainJoiningMaxConcurrentReconciles, "How many organizations the email domain joining controller reconciles at once. Only used when the EmailDomainJoining feature gate is enabled.")
 	fs.StringVar(&OrganizationMemberJoinedEmailTemplate, "organization-member-joined-email-template", "emailtemplates.notification.miloapis.com-organizationmemberjoinedemailtemplate", "The name of the template that will be used to tell organization owners that someone joined. Only used when the MemberJoinedEmails feature gate is enabled; set to an empty string to send no such emails.")
