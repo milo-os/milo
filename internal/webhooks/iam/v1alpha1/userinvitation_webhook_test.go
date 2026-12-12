@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"go.miloapis.com/milo/internal/emaildomain"
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	resourcemanagerv1alpha1 "go.miloapis.com/milo/pkg/apis/resourcemanager/v1alpha1"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -50,11 +51,79 @@ func TestUserInvitationMutator_Default(t *testing.T) {
 	assert.Equal(t, "requester", ui.Spec.InvitedBy.Name, "invitedBy should be set to the requester username")
 }
 
+func TestUserInvitationMutator_Default_ExpirationDate(t *testing.T) {
+	explicit := metav1.NewTime(time.Now().UTC().Add(24 * time.Hour).Truncate(time.Second))
+	inviterUser := &iamv1alpha1.User{ObjectMeta: metav1.ObjectMeta{Name: "requester", UID: "requester"}}
+	mutator := &UserInvitationMutator{client: fake.NewClientBuilder().WithScheme(runtimeScheme).WithObjects(inviterUser).Build()}
+
+	tests := map[string]struct {
+		labels      map[string]string
+		expiry      *metav1.Time
+		userInfo    authenticationv1.UserInfo
+		wantDefault bool
+		wantExpiry  *metav1.Time
+	}{
+		"defaults an absent expiration date": {
+			userInfo:    authenticationv1.UserInfo{Username: "requester", UID: "requester"},
+			wantDefault: true,
+		},
+		"keeps an explicit expiration date": {
+			expiry:     &explicit,
+			userInfo:   authenticationv1.UserInfo{Username: "requester", UID: "requester"},
+			wantExpiry: &explicit,
+		},
+		"defaults an absent expiration date for the platform": {
+			userInfo:    authenticationv1.UserInfo{Username: "admin", Groups: []string{systemMastersGroup}},
+			wantDefault: true,
+		},
+		"leaves an email domain offer without an expiration date": {
+			labels: map[string]string{
+				emaildomain.JoinMethodLabel:  emaildomain.JoinMethodEmailDomain,
+				emaildomain.EmailDomainLabel: "example.com",
+			},
+			userInfo: authenticationv1.UserInfo{Username: "admin", Groups: []string{systemMastersGroup}},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ui := &iamv1alpha1.UserInvitation{
+				ObjectMeta: metav1.ObjectMeta{Name: "invite-user", Labels: tc.labels},
+				Spec: iamv1alpha1.UserInvitationSpec{
+					Email:          "invitee@example.com",
+					State:          iamv1alpha1.UserInvitationStatePending,
+					ExpirationDate: tc.expiry,
+				},
+			}
+			ctx := admission.NewContextWithRequest(context.Background(), admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{UserInfo: tc.userInfo},
+			})
+
+			before := time.Now().UTC().Truncate(time.Second)
+			assert.NoError(t, mutator.Default(ctx, ui))
+
+			switch {
+			case tc.wantDefault:
+				if assert.NotNil(t, ui.Spec.ExpirationDate) {
+					assert.WithinRange(t, ui.Spec.ExpirationDate.Time,
+						before.Add(userInvitationDefaultLifetime), time.Now().UTC().Add(userInvitationDefaultLifetime))
+				}
+			case tc.wantExpiry != nil:
+				assert.True(t, tc.wantExpiry.Equal(ui.Spec.ExpirationDate), "expirationDate = %v, want %v", ui.Spec.ExpirationDate, tc.wantExpiry)
+			default:
+				assert.Nil(t, ui.Spec.ExpirationDate)
+			}
+		})
+	}
+}
+
 // TestUserInvitationValidator_ValidateCreate covers expiration date validation.
 func TestUserInvitationValidator_ValidateCreate(t *testing.T) {
 	now := time.Now().UTC()
 	past := metav1.NewTime(now.Add(-1 * time.Hour))
 	future := metav1.NewTime(now.Add(1 * time.Hour))
+	withinLimit := metav1.NewTime(now.Add(userInvitationMaxLifetime - time.Hour))
+	beyondLimit := metav1.NewTime(now.Add(userInvitationMaxLifetime + time.Hour))
 
 	tests := map[string]struct {
 		existing       []client.Object
@@ -97,6 +166,31 @@ func TestUserInvitationValidator_ValidateCreate(t *testing.T) {
 			},
 			expectError:    true,
 			errorSubstring: "expirationDate must be in the future",
+		},
+		"valid when expirationDate is just within the maximum lifetime": {
+			invitation: &iamv1alpha1.UserInvitation{
+				ObjectMeta: metav1.ObjectMeta{Name: "within-limit"},
+				Spec: iamv1alpha1.UserInvitationSpec{
+					Email:           "within@example.com",
+					State:           "Pending",
+					ExpirationDate:  &withinLimit,
+					OrganizationRef: resourcemanagerv1alpha1.OrganizationReference{Name: "testorg"},
+				},
+			},
+			expectError: false,
+		},
+		"error when expirationDate is beyond the maximum lifetime": {
+			invitation: &iamv1alpha1.UserInvitation{
+				ObjectMeta: metav1.ObjectMeta{Name: "beyond-limit"},
+				Spec: iamv1alpha1.UserInvitationSpec{
+					Email:           "beyond@example.com",
+					State:           "Pending",
+					ExpirationDate:  &beyondLimit,
+					OrganizationRef: resourcemanagerv1alpha1.OrganizationReference{Name: "testorg"},
+				},
+			},
+			expectError:    true,
+			errorSubstring: "expirationDate must be within 30 days from now",
 		},
 		"error when organizationRef is not set": {
 			invitation: &iamv1alpha1.UserInvitation{
@@ -516,6 +610,64 @@ func TestUserInvitationValidator_ValidateUpdate(t *testing.T) {
 				assert.NoError(t, err)
 			}
 			assert.Empty(t, warnings)
+		})
+	}
+}
+
+func TestUserInvitationValidator_ValidateUpdate_ExpirationDate(t *testing.T) {
+	now := time.Now().UTC()
+	withinLimit := metav1.NewTime(now.Add(24 * time.Hour))
+	beyondLimit := metav1.NewTime(now.Add(userInvitationMaxLifetime + time.Hour))
+	legacy := metav1.NewTime(now.Add(365 * 24 * time.Hour))
+
+	invitation := func(expiry *metav1.Time) *iamv1alpha1.UserInvitation {
+		return &iamv1alpha1.UserInvitation{
+			ObjectMeta: metav1.ObjectMeta{Name: "inv"},
+			Spec: iamv1alpha1.UserInvitationSpec{
+				Email:           "test@example.com",
+				State:           iamv1alpha1.UserInvitationStatePending,
+				ExpirationDate:  expiry,
+				OrganizationRef: resourcemanagerv1alpha1.OrganizationReference{Name: "testorg"},
+			},
+		}
+	}
+
+	tests := map[string]struct {
+		oldExpiry      *metav1.Time
+		newExpiry      *metav1.Time
+		errorSubstring string
+	}{
+		"allow an update that leaves no expiration date":             {},
+		"allow an update that keeps an expiration date beyond limit": {oldExpiry: &legacy, newExpiry: &legacy},
+		"allow setting an expiration date within the limit":          {newExpiry: &withinLimit},
+		"reject setting an expiration date beyond the limit": {
+			newExpiry:      &beyondLimit,
+			errorSubstring: "expirationDate must be within 30 days from now",
+		},
+		"reject removing an expiration date": {
+			oldExpiry:      &withinLimit,
+			errorSubstring: "expirationDate cannot be removed",
+		},
+	}
+
+	validator := &UserInvitationValidator{client: inviteeClient("test@example.com")}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ctx := admission.NewContextWithRequest(context.Background(), admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Namespace: "organization-testorg",
+					UserInfo:  authenticationv1.UserInfo{Username: "tester", UID: inviteeUserName},
+				},
+			})
+
+			_, err := validator.ValidateUpdate(ctx, invitation(tc.oldExpiry), invitation(tc.newExpiry))
+			if tc.errorSubstring == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.True(t, kerrors.IsInvalid(err), "expected an Invalid API error, got: %v", err)
+			assert.Contains(t, err.Error(), tc.errorSubstring)
 		})
 	}
 }

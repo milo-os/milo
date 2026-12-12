@@ -32,6 +32,7 @@ func SetupOrganizationWebhooksWithManager(mgr ctrl.Manager, systemNamespace stri
 	return ctrl.NewWebhookManagedBy(mgr, &resourcemanagerv1alpha1.Organization{}).
 		WithValidator(&OrganizationValidator{
 			client:             mgr.GetClient(),
+			apiReader:          mgr.GetAPIReader(),
 			systemNamespace:    systemNamespace,
 			ownerRoleName:      organizationOwnerRoleName,
 			ownerRoleNamespace: organizationOwnerRoleNamespace,
@@ -103,11 +104,12 @@ func (m *OrganizationMutator) Default(ctx context.Context, org *resourcemanagerv
 	return nil
 }
 
-// +kubebuilder:webhook:path=/validate-resourcemanager-miloapis-com-v1alpha1-organization,mutating=false,failurePolicy=fail,sideEffects=NoneOnDryRun,groups=resourcemanager.miloapis.com,resources=organizations,verbs=create;update,versions=v1alpha1,name=vorganization.datum.net,admissionReviewVersions={v1,v1beta1},serviceName=milo-controller-manager,servicePort=9443,serviceNamespace=milo-system
+// +kubebuilder:webhook:path=/validate-resourcemanager-miloapis-com-v1alpha1-organization,mutating=false,failurePolicy=fail,sideEffects=NoneOnDryRun,groups=resourcemanager.miloapis.com,resources=organizations,verbs=create;update;delete,versions=v1alpha1,name=vorganization.datum.net,admissionReviewVersions={v1,v1beta1},serviceName=milo-controller-manager,servicePort=9443,serviceNamespace=milo-system
 
 // OrganizationValidator validates Organizations
 type OrganizationValidator struct {
 	client             client.Client
+	apiReader          client.Reader
 	decoder            admission.Decoder
 	systemNamespace    string
 	ownerRoleName      string
@@ -219,6 +221,11 @@ func (v *OrganizationValidator) ValidateUpdate(ctx context.Context, oldObj, newO
 		return nil, err
 	}
 	errs = append(errs, emailDomainErrs...)
+	ownerErrs, err := v.validatePersonalOrganizationOwnerUpdate(ctx, oldObj, newOrg)
+	if err != nil {
+		return nil, err
+	}
+	errs = append(errs, ownerErrs...)
 
 	// Validate organization name length
 	if len(newOrg.Name) > 50 {
@@ -241,7 +248,7 @@ func (v *OrganizationValidator) ValidateUpdate(ctx context.Context, oldObj, newO
 }
 
 func (v *OrganizationValidator) ValidateDelete(ctx context.Context, obj *resourcemanagerv1alpha1.Organization) (admission.Warnings, error) {
-	return nil, nil
+	return nil, v.validatePersonalOrganizationDelete(ctx, obj)
 }
 
 // canProvisionOrganizations reports whether the requester may create an
