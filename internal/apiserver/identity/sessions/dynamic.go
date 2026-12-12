@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -9,6 +10,7 @@ import (
 
 	identityv1alpha1 "go.miloapis.com/milo/pkg/apis/identity/v1alpha1"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -147,7 +149,7 @@ func (b *DynamicProvider) ListSessions(ctx context.Context, _ authuser.Info, opt
 	var ul *unstructured.UnstructuredList
 	for i := 0; i <= b.retries; i++ {
 		ul, lastErr = dyn.Resource(b.gvr).List(ctx, *opts)
-		if lastErr == nil {
+		if lastErr == nil || !isRetryable(lastErr) {
 			break
 		}
 	}
@@ -170,7 +172,7 @@ func (b *DynamicProvider) GetSession(ctx context.Context, _ authuser.Info, name 
 	var uobj *unstructured.Unstructured
 	for i := 0; i <= b.retries; i++ {
 		uobj, lastErr = dyn.Resource(b.gvr).Get(ctx, name, metav1.GetOptions{})
-		if lastErr == nil {
+		if lastErr == nil || !isRetryable(lastErr) {
 			break
 		}
 	}
@@ -195,8 +197,26 @@ func (b *DynamicProvider) DeleteSession(ctx context.Context, _ authuser.Info, na
 		if lastErr == nil {
 			return nil
 		}
+		if !isRetryable(lastErr) {
+			break
+		}
 	}
 	return lastErr
+}
+
+// isRetryable reports whether another try could change the outcome. Network
+// failures and a backend that is overloaded or unavailable may recover; any other
+// API status (not found, forbidden, bad request, ...) is a definite answer.
+func isRetryable(err error) bool {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return true
+	}
+	return apierrors.IsServerTimeout(err) ||
+		apierrors.IsServiceUnavailable(err) ||
+		apierrors.IsTimeout(err) ||
+		apierrors.IsTooManyRequests(err) ||
+		apierrors.IsInternalError(err)
 }
 
 // small util

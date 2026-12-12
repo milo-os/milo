@@ -78,6 +78,7 @@ resources:
   - notes-creator-editor.yaml
   - notes-admin.yaml
   - identity-user-session-viewer.yaml
+  - identity-user-session-editor.yaml
   - iam-service-accounts-viewer.yaml
   - iam-service-accounts-editor.yaml
   - iam-service-accounts-admin.yaml
