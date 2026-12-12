@@ -3,6 +3,7 @@ package v1alpha1
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -61,7 +62,7 @@ func (m *PlatformAccessMutator) Default(ctx context.Context, pa *iamv1alpha1.Pla
 	return nil
 }
 
-// +kubebuilder:webhook:path=/validate-iam-miloapis-com-v1alpha1-platformaccess,mutating=false,failurePolicy=fail,sideEffects=None,groups=iam.miloapis.com,resources=platformaccesses,verbs=create;delete,versions=v1alpha1,name=vplatformaccess.iam.miloapis.com,admissionReviewVersions={v1,v1beta1},serviceName=milo-controller-manager,servicePort=9443,serviceNamespace=milo-system
+// +kubebuilder:webhook:path=/validate-iam-miloapis-com-v1alpha1-platformaccess,mutating=false,failurePolicy=fail,sideEffects=None,groups=iam.miloapis.com,resources=platformaccesses,verbs=create;update;delete,versions=v1alpha1,name=vplatformaccess.iam.miloapis.com,admissionReviewVersions={v1,v1beta1},serviceName=milo-controller-manager,servicePort=9443,serviceNamespace=milo-system
 
 // PlatformAccessValidator validates PlatformAccess resources.
 type PlatformAccessValidator struct {
@@ -78,6 +79,10 @@ func (v *PlatformAccessValidator) ValidateCreate(ctx context.Context, pa *iamv1a
 	}
 
 	if err := v.validateUniquePlatformAccess(ctx, pa); err != nil {
+		errs = append(errs, err)
+	}
+
+	if err := validateStateReason("", pa); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -127,7 +132,29 @@ func (v *PlatformAccessValidator) validateUniquePlatformAccess(ctx context.Conte
 }
 
 func (v *PlatformAccessValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *iamv1alpha1.PlatformAccess) (admission.Warnings, error) {
+	if oldObj.Spec.State == newObj.Spec.State {
+		return nil, nil
+	}
+
+	if err := validateStateReason(oldObj.Spec.Reason, newObj); err != nil {
+		return nil, errors.NewInvalid(iamv1alpha1.SchemeGroupVersion.WithKind("PlatformAccess").GroupKind(), newObj.Name, field.ErrorList{err})
+	}
+
 	return nil, nil
+}
+
+func validateStateReason(previousReason string, pa *iamv1alpha1.PlatformAccess) *field.Error {
+	state := pa.Spec.State
+	if state != iamv1alpha1.PlatformAccessStateSuspended && state != iamv1alpha1.PlatformAccessStateRejected {
+		return nil
+	}
+
+	reason := strings.TrimSpace(pa.Spec.Reason)
+	if reason != "" && reason != strings.TrimSpace(previousReason) {
+		return nil
+	}
+
+	return field.Required(field.NewPath("spec").Child("reason"), fmt.Sprintf("set spec.reason to why the user is %s, in the same write that sets spec.state to %s; the reason for the previous state does not carry over", strings.ToLower(string(state)), state))
 }
 
 func (v *PlatformAccessValidator) ValidateDelete(ctx context.Context, obj *iamv1alpha1.PlatformAccess) (admission.Warnings, error) {

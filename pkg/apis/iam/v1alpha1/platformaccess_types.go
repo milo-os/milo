@@ -31,12 +31,16 @@ type PlatformAccessSpec struct {
 	UserRef UserReference `json:"userRef"`
 
 	// State is the desired platform access state for the user.
-	// Valid transitions:
+	// The usual lifecycle:
 	//   Pending  → Approved  (fraud accepts, or admin approves)
 	//   Pending  → Rejected  (fraud or admin rejects)
 	//   Approved → Suspended (fraud deactivates, or admin suspends)
 	//   Approved → Rejected  (admin disapproves)
 	//   Suspended → Approved (admin reactivates)
+	// Any other change between states is also allowed, because staff and a
+	// fraud re-evaluation can move a user from any state to any other.
+	// A write that changes the state to Suspended or Rejected must also set a
+	// new spec.reason; the reason for the previous state does not carry over.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:default=Pending
 	// +kubebuilder:validation:Enum=Pending;Approved;Rejected;Suspended

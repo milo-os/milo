@@ -48,9 +48,7 @@ func (m *ProjectSuspensionMutator) Default(ctx context.Context, ps *resourcemana
 		return fmt.Errorf("failed to get request from context: %w", err)
 	}
 
-	if ps.Spec.RequestedBy == "" {
-		ps.Spec.RequestedBy = req.UserInfo.Username
-	}
+	ps.Spec.RequestedBy = req.UserInfo.Username
 
 	// Set owner reference so ProjectSuspension is garbage collected when Project is deleted.
 	project := &resourcemanagerv1alpha1.Project{}
