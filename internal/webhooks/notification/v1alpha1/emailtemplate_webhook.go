@@ -30,14 +30,7 @@ type EmailTemplateValidator struct{}
 func (v *EmailTemplateValidator) ValidateCreate(ctx context.Context, emailTemplate *notificationv1alpha1.EmailTemplate) (admission.Warnings, error) {
 	emailTemplateLog.Info("Validating EmailTemplate", "name", emailTemplate.Name)
 
-	errs := field.ErrorList{}
-
-	htmlBody := emailTemplate.Spec.HTMLBody
-	textBody := emailTemplate.Spec.TextBody
-	variables := emailTemplate.Spec.Variables
-
-	errs = append(errs, templating.ValidateHTMLTemplate(htmlBody, variables)...)
-	errs = append(errs, templating.ValidateTextTemplate(textBody, variables)...)
+	errs := validateEmailTemplateSpec(&emailTemplate.Spec)
 
 	if len(errs) > 0 {
 		validationErr := errors.NewInvalid(notificationv1alpha1.SchemeGroupVersion.WithKind("EmailTemplate").GroupKind(), emailTemplate.Name, errs)
@@ -56,4 +49,23 @@ func (v *EmailTemplateValidator) ValidateUpdate(ctx context.Context, oldObj, new
 func (v *EmailTemplateValidator) ValidateDelete(ctx context.Context, obj *notificationv1alpha1.EmailTemplate) (admission.Warnings, error) {
 	// No special validation on delete.
 	return nil, nil
+}
+
+// validateEmailTemplateSpec checks the bodies a template carries against its declared variables.
+// In inline mode it checks both bodies exactly as it did before providerTemplateRef existed; the
+// CRD's CEL rules require subject, htmlBody, and textBody to be present. In provider template mode
+// the provider renders its own template, so the bodies are optional: a body that is set must still
+// be a valid Go template that references only declared variables and every required one.
+func validateEmailTemplateSpec(spec *notificationv1alpha1.EmailTemplateSpec) field.ErrorList {
+	errs := field.ErrorList{}
+	inline := spec.ProviderTemplateRef == nil
+
+	if inline || spec.HTMLBody != "" {
+		errs = append(errs, templating.ValidateHTMLTemplate(spec.HTMLBody, spec.Variables)...)
+	}
+	if inline || spec.TextBody != "" {
+		errs = append(errs, templating.ValidateTextTemplate(spec.TextBody, spec.Variables)...)
+	}
+
+	return errs
 }
