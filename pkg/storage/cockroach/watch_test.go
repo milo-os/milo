@@ -5,14 +5,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/apis/example"
 	"k8s.io/apiserver/pkg/storage"
@@ -343,12 +347,14 @@ func (failingHandler) reset(map[string]int64) {}
 
 func (failingHandler) write(*feedRow, *feedRow, hlc) error { return errors.New("handler failed") }
 
+func (failingHandler) resolved(hlc) error { return nil }
+
 // A row the handler can't take ends the changefeed at once, so the feed
 // resets without waiting out the stall watchdog.
 func TestFeedStopsPromptlyOnHandlerFailure(t *testing.T) {
 	b := testBackend(t)
 	ctx := t.Context()
-	f := &feed{pool: b.pool, balancer: newFeedBalancer(b.pool, b.pool.Config().ConnConfig), handler: failingHandler{}}
+	f := &feed{pool: b.pool, source: sinkless{balancer: newFeedBalancer(b.pool, b.pool.Config().ConnConfig)}, handler: failingHandler{}}
 	done := make(chan feedFailure, 1)
 	go func() {
 		_, kind, _ := f.follow(ctx, hlc{}, 0)
@@ -371,11 +377,131 @@ func TestWatchNotReadyUntilTheFeedDelivers(t *testing.T) {
 	broken := b.pool.Config().ConnConfig.Copy()
 	broken.Database = "missing"
 	h := memoryHubWith(defaultHubConfig())
-	other := &Backend{hub: h, feed: &feed{pool: b.pool, balancer: newFeedBalancer(b.pool, broken), handler: h}}
+	other := &Backend{hub: h, feed: &feed{pool: b.pool, source: sinkless{balancer: newFeedBalancer(b.pool, broken)}, handler: h}}
 	_, kind, err := other.feed.follow(ctx, hlc{}, 0)
 	require.Error(t, err)
 	require.NotEqual(t, feedReset, kind)
 	require.ErrorContains(t, other.WatchReady(), "hasn't caught up")
+}
+
+// lostOnceHandler reports a lost revision at the first resolved timestamp
+// after the first baseline, and counts the baselines it gets.
+type lostOnceHandler struct {
+	resets   atomic.Int32
+	reported atomic.Bool
+}
+
+func (h *lostOnceHandler) reset(map[string]int64) { h.resets.Add(1) }
+
+func (*lostOnceHandler) write(*feedRow, *feedRow, hlc) error { return nil }
+
+func (h *lostOnceHandler) resolved(hlc) error {
+	if h.reported.CompareAndSwap(false, true) {
+		return fmt.Errorf("%w: test", errLost)
+	}
+	return nil
+}
+
+// A lost revision starts the feed over from a new baseline, counted as lost.
+func TestFeedStartsOverWhenARevisionIsLost(t *testing.T) {
+	b := testBackend(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	h := &lostOnceHandler{}
+	f := &feed{pool: b.pool, source: sinkless{balancer: newFeedBalancer(b.pool, b.pool.Config().ConnConfig)}, handler: h}
+	lost := func() float64 {
+		v, err := testutil.GetCounterMetricValue(feedRestarts.WithLabelValues("lost"))
+		require.NoError(t, err)
+		return v
+	}
+	before := lost()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f.run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	require.Eventually(t, func() bool { return h.resets.Load() >= 2 }, wait.ForeverTestTimeout, 50*time.Millisecond, "a second baseline")
+	require.Equal(t, before+1, lost())
+}
+
+// Revisions of many projects, written at once and grouped into shared
+// commits, all arrive without the hub taking any for lost.
+func TestConcurrentProjectsLoseNoRevisions(t *testing.T) {
+	b := testBackend(t)
+	ctx := t.Context()
+	lost := func() float64 {
+		v, err := testutil.GetCounterMetricValue(feedRestarts.WithLabelValues("lost"))
+		require.NoError(t, err)
+		return v
+	}
+	before := lost()
+	const projects, writes = 8, 25
+	stores := make([]testStore, projects)
+	errs := make(chan error, projects*writes)
+	var wg sync.WaitGroup
+	for p := range projects {
+		stores[p] = newTestStore(t, b, testConfig(fmt.Sprintf("%s-%d-%d", t.Name(), time.Now().UnixNano(), p)))
+		for i := range writes {
+			wg.Go(func() {
+				pod := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pod-%d", i), Namespace: "test-ns"}}
+				errs <- stores[p].Create(ctx, "/pods/test-ns/"+pod.Name, pod, &example.Pod{}, 0)
+			})
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	var lastCommit hlc
+	for _, s := range stores {
+		_, err := b.hub.waitReleased(ctx, s.project, writes)
+		require.NoError(t, err, s.project)
+		committed, ok := b.revTS.get(s.project, writes)
+		require.True(t, ok, s.project)
+		if lastCommit.before(committed) {
+			lastCommit = committed
+		}
+	}
+	// The hub checks for lost revisions as the feed resolves past them.
+	require.Eventually(t, func() bool { return b.feed.resolved.Load() > lastCommit.wallNanos },
+		wait.ForeverTestTimeout, 50*time.Millisecond, "the feed resolves past every write")
+	require.Equal(t, before, lost())
+}
+
+// A node that turns the feed's connection away, as a draining one does, drops
+// the feed, which resumes from its cursor. Only an error from the changefeed
+// itself counts toward starting over.
+func TestFeedCountsOnlyChangefeedErrorsAsRefused(t *testing.T) {
+	b := testBackend(t)
+	cases := []struct {
+		name   string
+		config func(*pgx.ConnConfig)
+		want   feedFailure
+	}{{
+		name:   "connection refused by the node",
+		config: func(c *pgx.ConnConfig) { c.User = "nobody" },
+		want:   feedDropped,
+	}, {
+		name:   "changefeed refused",
+		config: func(c *pgx.ConnConfig) { c.Database = "missing" },
+		want:   feedRefused,
+	}}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			config := b.pool.Config().ConnConfig.Copy()
+			c.config(config)
+			h := memoryHubWith(defaultHubConfig())
+			f := &feed{pool: b.pool, source: sinkless{balancer: newFeedBalancer(b.pool, config)}, handler: h}
+			_, kind, err := f.follow(t.Context(), hlc{}, 0)
+			_, isDB := errors.AsType[*pgconn.PgError](err)
+			require.True(t, isDB, "want a database error, got %v", err)
+			require.Equal(t, c.want, kind, "%v", err)
+		})
+	}
 }
 
 // Only the changefeed's resolved messages show progress, so a fresh baseline
@@ -383,7 +509,7 @@ func TestWatchNotReadyUntilTheFeedDelivers(t *testing.T) {
 func TestBaselineKeepsTheFeedsLag(t *testing.T) {
 	b := testBackend(t)
 	h := memoryHubWith(defaultHubConfig())
-	f := &feed{pool: b.pool, balancer: newFeedBalancer(b.pool, b.pool.Config().ConnConfig), handler: h}
+	f := &feed{pool: b.pool, source: sinkless{balancer: newFeedBalancer(b.pool, b.pool.Config().ConnConfig)}, handler: h}
 	f.resolved.Store(time.Now().Add(-time.Hour).UnixNano())
 	_, err := f.loadBaseline(t.Context(), 0)
 	require.NoError(t, err)
