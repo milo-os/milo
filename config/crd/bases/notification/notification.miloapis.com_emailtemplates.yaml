@@ -19,6 +19,10 @@ spec:
     - jsonPath: .spec.subject
       name: Subject
       type: string
+    - jsonPath: .spec.providerTemplateRef.id
+      name: Provider Template
+      priority: 1
+      type: string
     - jsonPath: .status.conditions[?(@.type=='Ready')].status
       name: Ready
       type: string
@@ -53,23 +57,67 @@ spec:
           spec:
             description: |-
               EmailTemplateSpec defines the desired state of EmailTemplate.
-              It contains the subject, content, and declared variables.
+
+              A template works in one of two modes:
+
+                - Inline mode (providerTemplateRef unset): subject, htmlBody, and textBody hold Go
+                  templates that the email provider renders. All three are required.
+                - Provider template mode (providerTemplateRef set): the email provider renders a
+                  template it hosts. subject, htmlBody, and textBody are optional and serve as the
+                  inline copy, for example to roll back. A body that is set must still be a valid Go
+                  template that uses the declared variables.
             properties:
               htmlBody:
-                description: HTMLBody is the string for the HTML representation of
-                  the message.
+                description: |-
+                  HTMLBody is the string for the HTML representation of the message.
+                  Required unless providerTemplateRef is set.
                 type: string
+              providerTemplateRef:
+                description: |-
+                  ProviderTemplateRef points at a template hosted by the email delivery provider.
+                  When set, the provider renders that template instead of subject, htmlBody, and textBody.
+                properties:
+                  id:
+                    description: |-
+                      ID is the provider's identifier for the template: a template ID or an alias.
+                      The provider resolves it at send time, so Milo does not check that it exists.
+
+                      For Resend, prefer an alias such as "user-welcome" over a generated template ID.
+                      Each environment uses its own Resend account, so an alias keeps the manifest
+                      the same across environments.
+
+                      The provider owns rendering in this mode and matches an Email's variables to the
+                      provider-side template by name, so the names in spec.variables must match the
+                      variable names declared on the provider-side template exactly.
+                    maxLength: 256
+                    minLength: 1
+                    type: string
+                  provider:
+                    description: Provider names the email delivery provider that hosts
+                      the template.
+                    enum:
+                    - Resend
+                    type: string
+                required:
+                - id
+                - provider
+                type: object
               subject:
-                description: Subject is the string that composes the email subject
-                  line.
+                description: |-
+                  Subject is the string that composes the email subject line.
+                  Required unless providerTemplateRef is set.
                 type: string
               textBody:
-                description: TextBody is the Go template string for the plain-text
-                  representation of the message.
+                description: |-
+                  TextBody is the Go template string for the plain-text representation of the message.
+                  Required unless providerTemplateRef is set.
                 type: string
               variables:
-                description: Variables enumerates all variables that can be referenced
-                  inside the template expressions.
+                description: |-
+                  Variables enumerates all variables that can be referenced inside the template expressions.
+                  Variables are the contract for every Email that uses this template, in either mode:
+                  Milo rejects an Email that omits a required variable, passes an undeclared one,
+                  or passes a value that does not match the declared type.
                 items:
                   description: |-
                     TemplateVariable declares a variable that can be referenced in the template body or subject.
@@ -97,11 +145,14 @@ spec:
                   type: object
                 maxItems: 100
                 type: array
-            required:
-            - htmlBody
-            - subject
-            - textBody
             type: object
+            x-kubernetes-validations:
+            - message: subject is required unless providerTemplateRef is set
+              rule: has(self.providerTemplateRef) || has(self.subject)
+            - message: htmlBody is required unless providerTemplateRef is set
+              rule: has(self.providerTemplateRef) || has(self.htmlBody)
+            - message: textBody is required unless providerTemplateRef is set
+              rule: has(self.providerTemplateRef) || has(self.textBody)
           status:
             description: |-
               EmailTemplateStatus captures the observed state of an EmailTemplate.
