@@ -9,6 +9,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -498,6 +500,81 @@ func TestGetSession_RetriesNetworkErrors(t *testing.T) {
 	}
 	if got := handshakes.Load(); got != 3 {
 		t.Fatalf("connection attempts = %d, want 3", got)
+	}
+}
+
+func TestDeleteSession_RetriedNotFoundCountsAsDeleted(t *testing.T) {
+	dp, u, ctx, calls := newScriptedProvider(t,
+		backendStep{http.StatusServiceUnavailable, metav1.StatusReasonServiceUnavailable},
+		backendStep{http.StatusNotFound, metav1.StatusReasonNotFound},
+	)
+	dp.retryDelay = 0
+	if err := dp.DeleteSession(ctx, u, "s1"); err != nil {
+		t.Fatalf("DeleteSession() = %v, want success: the first try may have removed it", err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("backend calls = %d, want 2", got)
+	}
+}
+
+func TestSessionCalls_WaitBetweenTries(t *testing.T) {
+	dp, u, ctx, calls := newScriptedProvider(t,
+		backendStep{http.StatusServiceUnavailable, metav1.StatusReasonServiceUnavailable},
+		backendStep{http.StatusServiceUnavailable, metav1.StatusReasonServiceUnavailable},
+		backendStep{http.StatusOK, ""},
+	)
+	dp.retryDelay = 30 * time.Millisecond
+	start := time.Now()
+	if _, err := dp.GetSession(ctx, u, "s1"); err != nil {
+		t.Fatalf("GetSession() error: %v", err)
+	}
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("backend calls = %d, want 3", got)
+	}
+	if elapsed := time.Since(start); elapsed < 90*time.Millisecond {
+		t.Fatalf("three tries took %v, want at least 90ms of waiting (30ms, then 60ms)", elapsed)
+	}
+}
+
+func TestSessionCalls_StopWhenTheRequestEndsDuringTheWait(t *testing.T) {
+	dp, u, ctx, calls := newScriptedProvider(t,
+		backendStep{http.StatusServiceUnavailable, metav1.StatusReasonServiceUnavailable},
+		backendStep{http.StatusOK, ""},
+	)
+	dp.retryDelay = 5 * time.Second
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := dp.GetSession(ctx, u, "s1"); err == nil {
+		t.Fatal("GetSession() succeeded, want the first try's error once the request ended")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("backend calls = %d, want 1", got)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("GetSession() took %v, want it to stop when the request ended", elapsed)
+	}
+}
+
+func TestIsRetryable_ContextErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"cancelled", context.Canceled, false},
+		{"deadline exceeded", context.DeadlineExceeded, false},
+		{"wrapped deadline", fmt.Errorf("get s1: %w", context.DeadlineExceeded), false},
+		{"network failure", errors.New("connection reset by peer"), true},
+		{"service unavailable", apierrors.NewServiceUnavailable("down"), true},
+		{"not found", apierrors.NewNotFound(identityv1alpha1.Resource("sessions"), "s1"), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isRetryable(tt.err); got != tt.want {
+				t.Fatalf("isRetryable(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
 	}
 }
 
