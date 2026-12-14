@@ -504,29 +504,42 @@ func TestGetSession_RetriesNetworkErrors(t *testing.T) {
 }
 
 func TestDeleteSession_RetriedNotFound(t *testing.T) {
+	timeout := backendStep{http.StatusGatewayTimeout, metav1.StatusReasonTimeout}
+	internal := backendStep{http.StatusInternalServerError, metav1.StatusReasonInternalError}
+	unavailable := backendStep{http.StatusServiceUnavailable, metav1.StatusReasonServiceUnavailable}
+	tooMany := backendStep{http.StatusTooManyRequests, metav1.StatusReasonTooManyRequests}
+	notFound := backendStep{http.StatusNotFound, metav1.StatusReasonNotFound}
 	tests := []struct {
 		name    string
-		first   backendStep
+		steps   []backendStep
 		wantErr func(error) bool // nil means success expected
 	}{
 		{
 			name:  "after a timeout the session may be gone already, so it counts as deleted",
-			first: backendStep{http.StatusGatewayTimeout, metav1.StatusReasonTimeout},
+			steps: []backendStep{timeout, notFound},
+		},
+		{
+			name:  "after a 500 the provider may have deleted it before failing, so it counts as deleted",
+			steps: []backendStep{internal, notFound},
+		},
+		{
+			name:  "a timeout before a 503 still counts, since the first try may have deleted it",
+			steps: []backendStep{timeout, unavailable, notFound},
 		},
 		{
 			name:    "after a 503 the provider did nothing, so not found stands",
-			first:   backendStep{http.StatusServiceUnavailable, metav1.StatusReasonServiceUnavailable},
+			steps:   []backendStep{unavailable, notFound},
 			wantErr: apierrors.IsNotFound,
 		},
 		{
 			name:    "after a 429 the provider did nothing, so not found stands",
-			first:   backendStep{http.StatusTooManyRequests, metav1.StatusReasonTooManyRequests},
+			steps:   []backendStep{tooMany, notFound},
 			wantErr: apierrors.IsNotFound,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			dp, u, ctx, calls := newScriptedProvider(t, tt.first, backendStep{http.StatusNotFound, metav1.StatusReasonNotFound})
+			dp, u, ctx, calls := newScriptedProvider(t, tt.steps...)
 			dp.retryDelay = 0
 			err := dp.DeleteSession(ctx, u, "s1")
 			if tt.wantErr == nil && err != nil {
@@ -535,8 +548,8 @@ func TestDeleteSession_RetriedNotFound(t *testing.T) {
 			if tt.wantErr != nil && (err == nil || !tt.wantErr(err)) {
 				t.Fatalf("DeleteSession() = %v, want NotFound", err)
 			}
-			if got := calls.Load(); got != 2 {
-				t.Fatalf("backend calls = %d, want 2", got)
+			if got, want := calls.Load(), int32(len(tt.steps)); got != want {
+				t.Fatalf("backend calls = %d, want %d", got, want)
 			}
 		})
 	}

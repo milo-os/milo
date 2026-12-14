@@ -188,26 +188,29 @@ func (b *DynamicProvider) DeleteSession(ctx context.Context, _ authuser.Info, na
 	if err != nil {
 		return err
 	}
-	var prev error
+	mayBeDeleted := false
 	return b.withRetries(ctx, func() error {
 		err := dyn.Resource(b.gvr).Delete(ctx, name, metav1.DeleteOptions{})
-		if prev != nil && apierrors.IsNotFound(err) && mayHaveApplied(prev) {
+		if mayBeDeleted && apierrors.IsNotFound(err) {
 			return nil
 		}
-		prev = err
+		if err != nil && mayHaveApplied(err) {
+			mayBeDeleted = true
+		}
 		return err
 	})
 }
 
 // mayHaveApplied reports whether a failed try may still have reached the
-// provider and done its work: the connection failed or the call timed out. A
-// 503 or 429 means the provider turned the call away.
+// provider and done its work: the connection failed, the call timed out, or the
+// provider failed after acting. A 503 or 429 means the provider turned the call
+// away.
 func mayHaveApplied(err error) bool {
 	var status apierrors.APIStatus
 	if !errors.As(err, &status) {
 		return true
 	}
-	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err)
+	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsInternalError(err)
 }
 
 // withRetries calls try until it succeeds, gets a definite answer, runs out of
