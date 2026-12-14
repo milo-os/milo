@@ -48,11 +48,15 @@ type Config struct {
 	ExtrasAllow map[string]struct{}
 }
 
+// defaultRetryDelay is the wait before the second try; each later wait doubles.
+const defaultRetryDelay = 100 * time.Millisecond
+
 type DynamicProvider struct {
 	base        *rest.Config
 	gvr         schema.GroupVersionResource
 	to          time.Duration
 	retries     int
+	retryDelay  time.Duration
 	allowExtras map[string]struct{}
 }
 
@@ -92,6 +96,7 @@ func NewDynamicProvider(cfg Config) (*DynamicProvider, error) {
 		gvr:         gvr,
 		to:          cfg.Timeout,
 		retries:     max(0, cfg.Retries),
+		retryDelay:  defaultRetryDelay,
 		allowExtras: cfg.ExtrasAllow,
 	}, nil
 }
@@ -145,16 +150,12 @@ func (b *DynamicProvider) ListSessions(ctx context.Context, _ authuser.Info, opt
 	if err != nil {
 		return nil, err
 	}
-	var lastErr error
 	var ul *unstructured.UnstructuredList
-	for i := 0; i <= b.retries; i++ {
-		ul, lastErr = dyn.Resource(b.gvr).List(ctx, *opts)
-		if lastErr == nil || !isRetryable(lastErr) {
-			break
-		}
-	}
-	if lastErr != nil {
-		return nil, lastErr
+	if err := b.withRetries(ctx, func() (err error) {
+		ul, err = dyn.Resource(b.gvr).List(ctx, *opts)
+		return err
+	}); err != nil {
+		return nil, err
 	}
 	out := new(identityv1alpha1.SessionList)
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(ul.UnstructuredContent(), out); err != nil {
@@ -168,16 +169,12 @@ func (b *DynamicProvider) GetSession(ctx context.Context, _ authuser.Info, name 
 	if err != nil {
 		return nil, err
 	}
-	var lastErr error
 	var uobj *unstructured.Unstructured
-	for i := 0; i <= b.retries; i++ {
-		uobj, lastErr = dyn.Resource(b.gvr).Get(ctx, name, metav1.GetOptions{})
-		if lastErr == nil || !isRetryable(lastErr) {
-			break
-		}
-	}
-	if lastErr != nil {
-		return nil, lastErr
+	if err := b.withRetries(ctx, func() (err error) {
+		uobj, err = dyn.Resource(b.gvr).Get(ctx, name, metav1.GetOptions{})
+		return err
+	}); err != nil {
+		return nil, err
 	}
 	out := new(identityv1alpha1.Session)
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(uobj.UnstructuredContent(), out); err != nil {
@@ -191,23 +188,74 @@ func (b *DynamicProvider) DeleteSession(ctx context.Context, _ authuser.Info, na
 	if err != nil {
 		return err
 	}
-	var lastErr error
-	for i := 0; i <= b.retries; i++ {
-		lastErr = dyn.Resource(b.gvr).Delete(ctx, name, metav1.DeleteOptions{})
-		if lastErr == nil {
+	mayBeDeleted := false
+	return b.withRetries(ctx, func() error {
+		err := dyn.Resource(b.gvr).Delete(ctx, name, metav1.DeleteOptions{})
+		if mayBeDeleted && apierrors.IsNotFound(err) {
 			return nil
 		}
-		if !isRetryable(lastErr) {
-			break
+		if err != nil && mayHaveApplied(err) {
+			mayBeDeleted = true
 		}
+		return err
+	})
+}
+
+// mayHaveApplied reports whether a failed try may still have reached the
+// provider and done its work: the connection failed, the call timed out, or the
+// provider failed after acting. A 503 or 429 means the provider turned the call
+// away.
+func mayHaveApplied(err error) bool {
+	var status apierrors.APIStatus
+	if !errors.As(err, &status) {
+		return true
 	}
-	return lastErr
+	return apierrors.IsTimeout(err) || apierrors.IsServerTimeout(err) || apierrors.IsInternalError(err)
+}
+
+// withRetries calls try until it succeeds, gets a definite answer, runs out of
+// tries or the request ends. It waits retryDelay before the second try and
+// doubles the wait before each try after that.
+func (b *DynamicProvider) withRetries(ctx context.Context, try func() error) error {
+	delay := b.retryDelay
+	for i := 0; ; i++ {
+		err := try()
+		if err == nil || !isRetryable(err) || i >= b.retries {
+			return err
+		}
+		if !waitOrDone(ctx, delay) {
+			return err
+		}
+		delay *= 2
+	}
+}
+
+// waitOrDone waits for d and reports false if the request ended first.
+func waitOrDone(ctx context.Context, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if d <= 0 {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 // isRetryable reports whether another try could change the outcome. Network
 // failures and a backend that is overloaded or unavailable may recover; any other
-// API status (not found, forbidden, bad request, ...) is a definite answer.
+// API status (not found, forbidden, bad request, ...) is a definite answer, and
+// so is a request that was cancelled or ran out of time.
 func isRetryable(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
 	var status apierrors.APIStatus
 	if !errors.As(err, &status) {
 		return true
