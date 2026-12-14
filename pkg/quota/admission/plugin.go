@@ -3,6 +3,7 @@ package admission
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -152,8 +153,7 @@ func (p *ResourceQuotaEnforcementPlugin) SetDynamicClient(dynamicClient dynamic.
 
 // SetStorageGuard makes the plugin refuse a quota-checked create while the
 // API server's storage is read-only, rather than write a claim the storage
-// refuses. The loopback client retries that refusal past the request's own
-// deadline, so the caller would get a timeout instead.
+// refuses.
 func (p *ResourceQuotaEnforcementPlugin) SetStorageGuard(g interface{ WriteErr() error }) {
 	p.storageGuard = g
 }
@@ -246,16 +246,35 @@ func (p *ResourceQuotaEnforcementPlugin) initializeEngines() {
 	p.logger.V(2).Info("Engines initialized successfully")
 }
 
-// getClient routes to infrastructure or project-scoped clients based on request context.
+// getClient routes to infrastructure or project-scoped clients based on
+// request context. With a storage guard and loopback, claims for shared
+// resources go through loopback too, so a 429 from the storage reaches the
+// plugin at once.
 func (p *ResourceQuotaEnforcementPlugin) getClient(ctx context.Context) (dynamic.Interface, error) {
-	projectID, ok := milorequest.ProjectID(ctx)
-	if !ok || projectID == "" {
+	projectID, _ := milorequest.ProjectID(ctx)
+	if projectID == "" && (p.storageGuard == nil || p.loopbackConfig == nil) {
 		return p.dynamicClient, nil
 	}
 	return p.getProjectClient(projectID)
 }
 
-// getProjectClient creates or retrieves a cached client for a project's virtual control plane.
+// noRetryAfter drops Retry-After from 429 responses, which client-go
+// otherwise retries up to ten times. The storage refuses writes with a 429
+// while it moves, and a claim write retried past the request's deadline would
+// end in a 504. The hint stays in the response's status body, which the
+// plugin's answer carries to the caller.
+type noRetryAfter struct{ rt http.RoundTripper }
+
+func (t noRetryAfter) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.rt.RoundTrip(req)
+	if err == nil && resp.StatusCode == http.StatusTooManyRequests {
+		resp.Header.Del("Retry-After")
+	}
+	return resp, err
+}
+
+// getProjectClient creates or retrieves a cached client for a project's
+// virtual control plane, or for shared resources when projectID is "".
 func (p *ResourceQuotaEnforcementPlugin) getProjectClient(projectID string) (dynamic.Interface, error) {
 	if cached, ok := p.projectClients.Load(projectID); ok {
 		return cached.(dynamic.Interface), nil
@@ -266,14 +285,13 @@ func (p *ResourceQuotaEnforcementPlugin) getProjectClient(projectID string) (dyn
 	}
 
 	cfg := rest.CopyConfig(p.loopbackConfig)
+	if p.storageGuard != nil {
+		cfg.Wrap(func(rt http.RoundTripper) http.RoundTripper { return noRetryAfter{rt} })
+	}
 
-	// Host field supports URL paths to route requests to project control planes
-	projectPath := fmt.Sprintf("/apis/resourcemanager.miloapis.com/v1alpha1/projects/%s/control-plane", projectID)
-
-	if strings.HasPrefix(cfg.Host, "http://") || strings.HasPrefix(cfg.Host, "https://") {
-		cfg.Host = cfg.Host + projectPath
-	} else {
-		cfg.Host = cfg.Host + projectPath
+	if projectID != "" {
+		// Host field supports URL paths to route requests to project control planes
+		cfg.Host += fmt.Sprintf("/apis/resourcemanager.miloapis.com/v1alpha1/projects/%s/control-plane", projectID)
 	}
 
 	client, err := dynamic.NewForConfig(cfg)
@@ -282,7 +300,7 @@ func (p *ResourceQuotaEnforcementPlugin) getProjectClient(projectID string) (dyn
 	}
 
 	actual, _ := p.projectClients.LoadOrStore(projectID, client)
-	p.logger.V(3).Info("Created project-specific dynamic client", "project", projectID, "path", projectPath)
+	p.logger.V(3).Info("Created loopback dynamic client", "project", projectID, "host", cfg.Host)
 	return actual.(dynamic.Interface), nil
 }
 
