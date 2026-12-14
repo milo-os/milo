@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/rest"
 
@@ -141,6 +142,65 @@ func TestALoopbackClaimWriteRefusedByTheStorageIsTooManyRequestsAtOnce(t *testin
 			}
 			if n := writes.Load(); n != 1 {
 				t.Fatalf("want one write, got %d", n)
+			}
+		})
+	}
+}
+
+// freezableGuard is storage whose writes an operator freezes and reopens.
+type freezableGuard struct{ frozen atomic.Bool }
+
+func (g *freezableGuard) WriteErr() error {
+	if g.frozen.Load() {
+		return errReadOnly
+	}
+	return nil
+}
+
+// A freeze that begins after a claim is created holds its grant until writes
+// reopen. A grant inside the wait admits the create; a wait that times out
+// after the freeze answers with the storage's 429 and retry hint, not a 403
+// timeout.
+func TestAClaimWaitThroughAFreeze(t *testing.T) {
+	for name, tc := range map[string]struct {
+		freeze  time.Duration
+		grant   bool
+		want429 bool
+	}{
+		"granted once writes reopen":   {freeze: 600 * time.Millisecond, grant: true},
+		"reopened but not yet granted": {freeze: 600 * time.Millisecond, want429: true},
+		"frozen past the wait":         {freeze: time.Hour, want429: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			guard := &freezableGuard{}
+			plugin := newStaleClaimPlugin(t, newReadOnlyTestClient(t), "fixed-claim")
+			plugin.SetStorageGuard(guard)
+			plugin.config.ClaimWaitTimeout = 1500 * time.Millisecond
+			plugin.awaitClaim = func(ctx context.Context, _ dynamic.ResourceInterface, ref claimRef) ClaimResult {
+				guard.frozen.Store(true)
+				select {
+				case <-time.After(tc.freeze):
+					guard.frozen.Store(false)
+				case <-ctx.Done():
+					return claimWait{ref: ref}.unfinished(ctx, nil)
+				}
+				if tc.grant {
+					return ClaimResult{Granted: true}
+				}
+				<-ctx.Done()
+				return claimWait{ref: ref}.unfinished(ctx, nil)
+			}
+
+			err := plugin.Validate(context.Background(), deploymentAttrs("test-deployment", "default"), nil)
+			switch {
+			case tc.want429 && !apierrors.IsTooManyRequests(err):
+				t.Fatalf("want 429, got %v", err)
+			case tc.want429:
+				if after, ok := apierrors.SuggestsClientDelay(err); !ok || after != 5 {
+					t.Fatalf("want the storage's retry hint of 5s, got %d (%v)", after, ok)
+				}
+			case err != nil:
+				t.Fatalf("want admitted, got %v", err)
 			}
 		})
 	}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -754,8 +755,9 @@ func (p *ResourceQuotaEnforcementPlugin) claimWaitContext(ctx context.Context) (
 
 // awaitClaimResult waits for the outcome of the claim ref names, for at most
 // the configured claim wait timeout, and never past claimAnswerMargin before
-// the request's deadline. It returns nil for a grant, and a *claimFailure
-// otherwise.
+// the request's deadline. It returns nil for a grant, the storage's refusal
+// for a wait that timed out after the storage refused writes, and a
+// *claimFailure otherwise.
 func (p *ResourceQuotaEnforcementPlugin) awaitClaimResult(ctx context.Context, span trace.Span, ref claimRef) error {
 	client, err := p.getClient(ctx)
 	if err != nil {
@@ -763,13 +765,63 @@ func (p *ResourceQuotaEnforcementPlugin) awaitClaimResult(ctx context.Context, s
 	}
 	waitCtx, cancel := p.claimWaitContext(ctx)
 	defer cancel()
+	frozen := p.watchForFreeze(waitCtx)
 	result := p.waitFor(waitCtx, client.Resource(resourceClaimsGVR).Namespace(ref.Namespace), ref)
 	if ctx.Err() != nil {
 		// The request itself ended, not the wait's own timeout.
 		span.SetStatus(codes.Error, "Context cancelled")
 		return newInternalFailure(ctx.Err())
 	}
-	return p.claimFailureFor(span, ref, result)
+	err = p.claimFailureFor(span, ref, result)
+	if f, ok := asClaimFailure(err); ok && f.kind == claimFailureTimeout {
+		if freezeErr := frozen(); freezeErr != nil {
+			// The claim's controller couldn't write the grant while the
+			// storage refused writes, so the caller gets the storage's answer
+			// and its retry hint. The claim stays, and a retry once the grant
+			// is written finds it granted.
+			return freezeErr
+		}
+	}
+	return err
+}
+
+// claimFreezePoll is how often a claim wait checks whether the storage
+// refuses writes.
+const claimFreezePoll = 250 * time.Millisecond
+
+// watchForFreeze checks the storage guard until ctx ends, and returns a
+// function that reports the first refusal it saw, or the storage's refusal
+// now. A wait that saw the storage refuse writes keeps waiting, since the
+// grant can come once writes reopen.
+func (p *ResourceQuotaEnforcementPlugin) watchForFreeze(ctx context.Context) func() error {
+	if p.storageGuard == nil {
+		return func() error { return nil }
+	}
+	var seen atomic.Pointer[error]
+	check := func() {
+		if err := p.storageGuard.WriteErr(); err != nil {
+			seen.CompareAndSwap(nil, &err)
+		}
+	}
+	go func() {
+		ticker := time.NewTicker(claimFreezePoll)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				check()
+			}
+		}
+	}()
+	return func() error {
+		check()
+		if err := seen.Load(); err != nil {
+			return *err
+		}
+		return nil
+	}
 }
 
 // waitFor runs the plugin's claim wait: waitForClaim, unless a test replaced it.
