@@ -8,6 +8,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
+	resourcemanagerv1alpha1 "go.miloapis.com/milo/pkg/apis/resourcemanager/v1alpha1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -60,7 +62,7 @@ func TestGroupMembership_Create_Valid(t *testing.T) {
 	)
 
 	membership := newGroupMembership("gm-1", "ns1", "alice", "eng", "ns1")
-	_, err := v.ValidateCreate(context.Background(), membership)
+	_, err := v.ValidateCreate(platformContextRequest(), membership)
 	require.NoError(t, err)
 }
 
@@ -73,7 +75,7 @@ func TestGroupMembership_Create_DuplicateRejected(t *testing.T) {
 	)
 
 	membership := newGroupMembership("gm-2", "ns1", "alice", "eng", "ns1")
-	_, err := v.ValidateCreate(context.Background(), membership)
+	_, err := v.ValidateCreate(platformContextRequest(), membership)
 	require.Error(t, err, "duplicate user/group pair must be rejected")
 	assert.Contains(t, err.Error(), "alice")
 	assert.Contains(t, err.Error(), "eng")
@@ -90,7 +92,7 @@ func TestGroupMembership_Create_DuplicateInDifferentGroupAllowed(t *testing.T) {
 	)
 
 	membership := newGroupMembership("gm-2", "ns1", "alice", "design", "ns1")
-	_, err := v.ValidateCreate(context.Background(), membership)
+	_, err := v.ValidateCreate(platformContextRequest(), membership)
 	require.NoError(t, err, "same user in a different group is allowed")
 }
 
@@ -104,7 +106,7 @@ func TestGroupMembership_Create_DuplicateDifferentUserAllowed(t *testing.T) {
 	)
 
 	membership := newGroupMembership("gm-2", "ns1", "bob", "eng", "ns1")
-	_, err := v.ValidateCreate(context.Background(), membership)
+	_, err := v.ValidateCreate(platformContextRequest(), membership)
 	require.NoError(t, err, "a different user in the same group is allowed")
 }
 
@@ -118,7 +120,7 @@ func TestGroupMembership_Create_DuplicateDifferentNamespaceAllowed(t *testing.T)
 	)
 
 	membership := newGroupMembership("gm-2", "ns2", "alice", "eng", "ns2")
-	_, err := v.ValidateCreate(context.Background(), membership)
+	_, err := v.ValidateCreate(platformContextRequest(), membership)
 	require.NoError(t, err, "memberships in different namespaces are independent")
 }
 
@@ -128,7 +130,7 @@ func TestGroupMembership_Create_UserDoesNotExistRejected(t *testing.T) {
 	)
 
 	membership := newGroupMembership("gm-1", "ns1", "ghost", "eng", "ns1")
-	_, err := v.ValidateCreate(context.Background(), membership)
+	_, err := v.ValidateCreate(platformContextRequest(), membership)
 	require.Error(t, err, "a create referencing a missing user must be rejected")
 	assert.Contains(t, err.Error(), `"ghost"`)
 }
@@ -139,7 +141,7 @@ func TestGroupMembership_Create_GroupDoesNotExistRejected(t *testing.T) {
 	)
 
 	membership := newGroupMembership("gm-1", "ns1", "alice", "ghost-group", "ns1")
-	_, err := v.ValidateCreate(context.Background(), membership)
+	_, err := v.ValidateCreate(platformContextRequest(), membership)
 	require.Error(t, err, "a create referencing a missing group must be rejected")
 	assert.Contains(t, err.Error(), `"ghost-group"`)
 }
@@ -191,4 +193,86 @@ func TestGroupMembership_Delete_Allowed(t *testing.T) {
 
 	_, err := v.ValidateDelete(context.Background(), membership)
 	require.NoError(t, err, "deletion must be allowed")
+}
+
+func TestGroupMembership_Create_OrgScope(t *testing.T) {
+	orgNS := resourcemanagerv1alpha1.OrganizationNamespace("acme")
+	otherNS := resourcemanagerv1alpha1.OrganizationNamespace("other")
+
+	newValidator := func() *GroupMembershipValidator {
+		return newTestValidator(
+			newUser("alice"),
+			newUser("mallory"),
+			newGroup("eng", orgNS),
+			newGroup("eng", otherNS),
+			newGroup("staff-users", "milo-system"),
+			testMembership("acme", "alice"),
+			testMembership("other", "mallory"),
+		)
+	}
+
+	tests := map[string]struct {
+		membership *iamv1alpha1.GroupMembership
+		contains   []string
+	}{
+		"member joins a group in the organization": {
+			membership: newGroupMembership("gm-1", orgNS, "alice", "eng", orgNS),
+		},
+		"platform staff group is rejected": {
+			membership: newGroupMembership("gm-1", orgNS, "alice", "staff-users", "milo-system"),
+			contains:   []string{"spec.groupRef.namespace", `"milo-system"`},
+		},
+		"another organization's group is rejected": {
+			membership: newGroupMembership("gm-1", orgNS, "alice", "eng", otherNS),
+			contains:   []string{"spec.groupRef.namespace", otherNS},
+		},
+		"user outside the organization is rejected": {
+			membership: newGroupMembership("gm-1", orgNS, "mallory", "eng", orgNS),
+			contains:   []string{"spec.userRef.name", `"mallory"`, "not a member of the organization"},
+		},
+		"both checks are reported together": {
+			membership: newGroupMembership("gm-1", orgNS, "mallory", "staff-users", "milo-system"),
+			contains:   []string{"spec.groupRef.namespace", "spec.userRef.name"},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			_, err := newValidator().ValidateCreate(orgContextRequest("acme"), tc.membership)
+			if len(tc.contains) == 0 {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			for _, want := range tc.contains {
+				assert.Contains(t, err.Error(), want)
+			}
+		})
+	}
+}
+
+func TestGroupMembership_Create_PlatformScopeAllowsCrossNamespace(t *testing.T) {
+	// Platform operators manage platform groups such as staff-users outside
+	// any organization, so the organization-scope checks do not apply.
+	v := newTestValidator(
+		newUser("alice"),
+		newGroup("staff-users", "milo-system"),
+	)
+
+	membership := newGroupMembership("gm-1", "milo-system", "alice", "staff-users", "milo-system")
+	_, err := v.ValidateCreate(platformContextRequest(), membership)
+	require.NoError(t, err)
+}
+
+func TestGroupMembership_Create_ProjectScopeRejected(t *testing.T) {
+	v := newTestValidator(
+		newUser("alice"),
+		newGroup("eng", "default"),
+	)
+
+	membership := newGroupMembership("gm-1", "default", "alice", "eng", "default")
+	_, err := v.ValidateCreate(projectContextRequest("web"), membership)
+	require.Error(t, err, "project-context group memberships must fail closed")
+	assert.True(t, apierrors.IsForbidden(err), "expected a Forbidden error, got %v", err)
+	assert.Contains(t, err.Error(), `project "web"`)
 }

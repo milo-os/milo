@@ -45,7 +45,7 @@ func buildOrganizationMembershipCompositeKey(organizationName, userName string) 
 }
 
 // SetupUserInvitationWebhooksWithManager sets up the webhooks for UserInvitation resources.
-func SetupUserInvitationWebhooksWithManager(mgr ctrl.Manager, systemNamespace, assignableRolesNamespace string) error {
+func SetupUserInvitationWebhooksWithManager(mgr ctrl.Manager, systemNamespace, assignableRolesNamespace string, emailLimits UserInvitationEmailLimits) error {
 	userinvitationlog.Info("Setting up iam.miloapis.com userinvitation webhooks")
 
 	// Index UserInvitation by composite key (lowercased email + organization name) for efficient duplicate checks
@@ -81,6 +81,11 @@ func SetupUserInvitationWebhooksWithManager(mgr ctrl.Manager, systemNamespace, a
 			systemNamespace:          systemNamespace,
 			assignableRolesNamespace: assignableRolesNamespace,
 			emailDomains:             emaildomain.NewVerifier(mgr.GetClient(), mgr.GetConfig()),
+			emailLimits: invitationEmailLimiter{
+				reader: mgr.GetAPIReader(),
+				limits: emailLimits,
+				now:    time.Now,
+			},
 		}).
 		Complete()
 }
@@ -127,6 +132,7 @@ type UserInvitationValidator struct {
 	systemNamespace          string
 	assignableRolesNamespace string
 	emailDomains             *emaildomain.Verifier
+	emailLimits              invitationEmailLimiter
 }
 
 // ValidateCreate ensures the expiration date, if provided, is not already expired.
@@ -228,7 +234,10 @@ func (v *UserInvitationValidator) ValidateCreate(ctx context.Context, ui *iamv1a
 		return nil, errors.NewInvalid(iamv1alpha1.SchemeGroupVersion.WithKind("UserInvitation").GroupKind(), ui.Name, errs)
 	}
 
-	return nil, nil
+	if isEmailDomainOffer(ui) || slices.Contains(req.UserInfo.Groups, systemMastersGroup) {
+		return nil, nil
+	}
+	return nil, v.emailLimits.check(ctx, req.Namespace, ui)
 }
 
 func (v *UserInvitationValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *iamv1alpha1.UserInvitation) (admission.Warnings, error) {

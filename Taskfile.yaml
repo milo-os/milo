@@ -16,19 +16,21 @@ vars:
   # The overlay dev:deploy applies. test-infra-discovery-context-filter is the
   # same environment with the DiscoveryContextFilter feature gate on;
   # test-infra-cockroachdb keeps the API server's resources in CockroachDB.
+  # test-infra-agreements turns the Agreements feature gate on for the
+  # agreements suite, which leaves records nothing can delete.
   # Deploying another overlay leaves the previous one's resources in place, so
   # switch overlays on a fresh cluster.
   TEST_INFRA_OVERLAY: "config/overlays/test-infra/"
   # The Chainsaw label selector test:end-to-end runs. The default leaves out the
   # suites that need another environment.
-  E2E_SELECTOR: "requires notin (authorization-provider,discovery-context-filter)"
+  E2E_SELECTOR: "requires notin (authorization-provider,discovery-context-filter,agreements)"
   # Test infra repository configuration - can be overridden with environment variable
   TEST_INFRA_REPO_REF: 'v0.5.0'
   # The milo-os/activity release deployed with Milo, so CEL and template
   # functions match production. Keep in sync with
   # .github/workflows/test-activity-policies.yaml.
   # renovate: datasource=docker depName=ghcr.io/milo-os/activitytool
-  ACTIVITYTOOL_VERSION: v0.10.1@sha256:9efcfff21f2533919a8a43bb49ab1a6fa2e29edd9cb665e34574428c490389c3
+  ACTIVITYTOOL_VERSION: v0.10.2@sha256:d7fe47a6189f6baa44dcfcddc258887a3051b74d0e009ef121ff60973c1c4234
 
 includes:
   # Must set TASK_X_REMOTE_TASKFILES=1 to use this feature.

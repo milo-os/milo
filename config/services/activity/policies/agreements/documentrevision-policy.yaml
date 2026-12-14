@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# ActivityPolicy for DocumentRevision resources (milo-os/milo#697).
+# Records staff publishing a new version of a legal document. Revisions
+# can't be changed or deleted, so create is the only activity; the
+# controller's status writes aren't activities.
+#
+# The rules don't skip system: actors. Revisions are usually published
+# through deployment configuration, so the creator is often a GitOps
+# service account, and no controller creates revisions.
+apiVersion: activity.miloapis.com/v1alpha1
+kind: ActivityPolicy
+metadata:
+  name: agreements.miloapis.com-documentrevision
+spec:
+  resource:
+    apiGroup: agreements.miloapis.com
+    kind: DocumentRevision
+
+  auditRules:
+    - name: publish
+      match: "audit.verb == 'create' && has(audit.requestObject.spec) && has(audit.requestObject.spec.documentRef) && has(audit.requestObject.spec.version) && has(audit.responseStatus.code) && audit.responseStatus.code >= 200 && audit.responseStatus.code < 300 && !(has(audit.requestURI) && audit.requestURI.contains('dryRun='))"
+      summary: "{{ actor }} published {{ audit.requestObject.spec.documentRef.name }} {{ audit.requestObject.spec.version }}"
+
+    - name: publish-fallback
+      match: "audit.verb == 'create' && has(audit.responseStatus.code) && audit.responseStatus.code >= 200 && audit.responseStatus.code < 300 && !(has(audit.requestURI) && audit.requestURI.contains('dryRun='))"
+      summary: "{{ actor }} published a legal document revision"

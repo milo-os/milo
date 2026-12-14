@@ -1,0 +1,12 @@
+apiVersion: resourcemanager.miloapis.com/v1alpha1
+kind: OrganizationMembership
+metadata:
+  name: member-gm-member
+  namespace: organization-gm-org-a
+  labels:
+    test.miloapis.com/scenario: "groupmembership-org-restrictions"
+spec:
+  organizationRef:
+    name: gm-org-a
+  userRef:
+    name: gm-member

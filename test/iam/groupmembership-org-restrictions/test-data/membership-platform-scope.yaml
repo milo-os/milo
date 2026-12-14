@@ -1,0 +1,13 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: GroupMembership
+metadata:
+  name: gm-outsider-staff
+  namespace: gm-platform
+  labels:
+    test.miloapis.com/scenario: "groupmembership-org-restrictions"
+spec:
+  userRef:
+    name: gm-outsider
+  groupRef:
+    name: gm-staff
+    namespace: gm-platform

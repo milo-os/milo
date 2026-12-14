@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# The agreements service: legal documents, their revisions, and acceptances
+# (agreements.miloapis.com): protected resources, roles, the public read
+# bindings for documents and revisions, and resource metrics.
+components:
+  - iam
+  - telemetry/metrics

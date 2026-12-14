@@ -1,0 +1,26 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: agreements.miloapis.com-viewer
+  namespace: milo-system
+  annotations:
+    kubernetes.io/display-name: Agreements Viewer
+    kubernetes.io/description: "Staff support: read every document, revision, and acceptance, including restricted documents."
+  labels:
+    agreements.miloapis.com/role-type: viewer
+    agreements.miloapis.com/service: agreements
+spec:
+  launchStage: Alpha
+  inheritedRoles:
+    - name: agreements.miloapis.com-document-viewer
+      namespace: milo-system
+  includedPermissions:
+    - agreements.miloapis.com/documents/status.get
+    # Restricted (customer-specific) documents and revisions are hidden
+    # unless the caller may get this subresource.
+    - agreements.miloapis.com/documents/hidden.get
+    - agreements.miloapis.com/documentrevisions/status.get
+    - agreements.miloapis.com/documentrevisions/hidden.get
+    - agreements.miloapis.com/documentacceptances.get
+    - agreements.miloapis.com/documentacceptances.list
+    - agreements.miloapis.com/documentacceptances.watch

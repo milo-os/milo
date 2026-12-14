@@ -17,6 +17,7 @@ import (
 
 	"github.com/blang/semver/v4"
 	"github.com/spf13/cobra"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -86,6 +87,7 @@ import (
 
 	billingv1alpha1 "go.miloapis.com/billing/api/v1alpha1"
 	controlplane "go.miloapis.com/milo/internal/control-plane"
+	agreementscontroller "go.miloapis.com/milo/internal/controllers/agreements"
 	iamcontroller "go.miloapis.com/milo/internal/controllers/iam"
 	notescontroller "go.miloapis.com/milo/internal/controllers/notes"
 	notificationcontroller "go.miloapis.com/milo/internal/controllers/notification"
@@ -94,6 +96,8 @@ import (
 	"go.miloapis.com/milo/internal/emaildomain"
 	infracluster "go.miloapis.com/milo/internal/infra-cluster"
 	quotacontroller "go.miloapis.com/milo/internal/quota/controllers"
+	iamv1alpha1webhook "go.miloapis.com/milo/internal/webhooks/iam/v1alpha1"
+	agreementsv1alpha1 "go.miloapis.com/milo/pkg/apis/agreements/v1alpha1"
 	crmv1alpha1 "go.miloapis.com/milo/pkg/apis/crm/v1alpha1"
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	identityv1alpha1 "go.miloapis.com/milo/pkg/apis/identity/v1alpha1"
@@ -136,6 +140,10 @@ var (
 
 	// UserInvitationEmailTemplate is the template for the user invitation email.
 	UserInvitationEmailTemplate string
+
+	UserInvitationEmailRecipientInterval  time.Duration
+	UserInvitationEmailOrganizationLimit  int
+	UserInvitationEmailOrganizationWindow time.Duration
 
 	// OrganizationMemberJoinedEmailTemplate is the template for the email that tells organization owners someone joined.
 	OrganizationMemberJoinedEmailTemplate string
@@ -181,6 +189,13 @@ var (
 	// window; only the customer-facing warning e-mail is suppressed.
 	ProjectSuspensionWarningExcludedReasons []string
 
+	// ProjectEventUser is the user the controller manager impersonates, with
+	// the target project's parent context, when it creates Project lifecycle
+	// events in Milo. Milo authorizes the event create as this user alone, so
+	// it must be bound to a role in Milo that allows creating events (see
+	// config/services/resourcemanager/project-events).
+	ProjectEventUser string
+
 	QuotaMaxConcurrentReconciles int
 	// QuotaProviderMaxConcurrentReconciles is how many projects the quota system's provider engages at once.
 	QuotaProviderMaxConcurrentReconciles int
@@ -215,9 +230,12 @@ func init() {
 	// Enable JSON logging support by default
 	utilfeature.DefaultMutableFeatureGate.Set("LoggingBetaOptions=true")
 	utilruntime.Must(corev1.AddToScheme(Scheme))
+	// The organization webhooks create SubjectAccessReviews through the manager's client.
+	utilruntime.Must(authorizationv1.AddToScheme(Scheme))
 
 	// Add Milo API types to the global scheme
 	utilruntime.Must(resourcemanagerv1alpha1.AddToScheme(Scheme))
+	utilruntime.Must(agreementsv1alpha1.AddToScheme(Scheme))
 	utilruntime.Must(infrastructurev1alpha1.AddToScheme(Scheme))
 	utilruntime.Must(iamv1alpha1.AddToScheme(Scheme))
 	utilruntime.Must(identityv1alpha1.AddToScheme(Scheme))
@@ -339,6 +357,9 @@ func NewCommand() *cobra.Command {
 	fs.StringVar(&GetInvitationRoleName, "get-invitation-role-name", "iam.miloapis.com-getinvitation", "The name of the role that will be used to grant get invitation permissions.")
 	fs.StringVar(&AcceptInvitationRoleName, "accept-invitation-role-name", "iam.miloapis.com-acceptinvitation", "The name of the role that will be used to grant accept invitation permissions.")
 	fs.StringVar(&UserInvitationEmailTemplate, "user-invitation-email-template", "emailtemplates.notification.miloapis.com-userinvitationemailtemplate", "The name of the template that will be used to send the user invitation email.")
+	fs.DurationVar(&UserInvitationEmailRecipientInterval, "user-invitation-email-recipient-interval", iamv1alpha1webhook.DefaultUserInvitationEmailRecipientInterval, "The shortest time between two invitation emails an organization sends to the same address. Creating a UserInvitation sooner is refused with 429 Too Many Requests. Set to 0 to disable.")
+	fs.IntVar(&UserInvitationEmailOrganizationLimit, "user-invitation-email-organization-limit", iamv1alpha1webhook.DefaultUserInvitationEmailOrganizationLimit, "The most invitation emails an organization can send within --user-invitation-email-organization-window. Creating a UserInvitation over the limit is refused with 429 Too Many Requests. Set to 0 to disable.")
+	fs.DurationVar(&UserInvitationEmailOrganizationWindow, "user-invitation-email-organization-window", iamv1alpha1webhook.DefaultUserInvitationEmailOrganizationWindow, "The rolling window --user-invitation-email-organization-limit counts invitation emails over.")
 	fs.DurationVar(&EmailDomainJoiningRecheckInterval, "email-domain-joining-recheck-interval", iamcontroller.DefaultEmailDomainRecheckInterval, "How often an organization that offers membership by email domain has its project Domains checked again, plus up to a fifth more at random so rechecks spread out. Only used when the EmailDomainJoining feature gate is enabled.")
 	fs.IntVar(&EmailDomainJoiningMaxConcurrentReconciles, "email-domain-joining-max-concurrent-reconciles", iamcontroller.DefaultEmailDomainJoiningMaxConcurrentReconciles, "How many organizations the email domain joining controller reconciles at once. Only used when the EmailDomainJoining feature gate is enabled.")
 	fs.StringVar(&OrganizationMemberJoinedEmailTemplate, "organization-member-joined-email-template", "emailtemplates.notification.miloapis.com-organizationmemberjoinedemailtemplate", "The name of the template that will be used to tell organization owners that someone joined. Only used when the MemberJoinedEmails feature gate is enabled; set to an empty string to send no such emails.")
@@ -351,6 +372,7 @@ func NewCommand() *cobra.Command {
 	fs.StringVar(&ProjectSuspensionDeletionWarningEmailTemplate, "project-suspension-deletion-warning-email-template", "emailtemplates.notification.miloapis.com-projectsuspensiondeletionwarningemailtemplate", "The name of the template used to warn a suspended project's organization about upcoming deletion.")
 	fs.StringVar(&ProjectSuspensionDeletionWarningEmailNamespace, "project-suspension-deletion-warning-email-namespace", "milo-system", "The namespace suspension deletion warning Email resources are created in, kept as a stable, centralized audit trail.")
 	fs.StringSliceVar(&ProjectSuspensionWarningExcludedReasons, "project-suspension-warning-excluded-reasons", []string{"Fraud", "Abuse"}, "Comma-separated suspension reasons for which countdown deletion warning e-mails are NOT sent (e.g. Fraud,Abuse). Projects suspended for these reasons still auto-delete after the retention window.")
+	fs.StringVar(&ProjectEventUser, "project-event-user", resourcemanagercontroller.DefaultProjectEventUser, "The user the controller manager impersonates in Milo when it creates Project lifecycle events, such as Suspended and Reinstated. Milo must let this user create core/v1 events; the binding shipped in config/services/resourcemanager/project-events names the default.")
 	fs.IntVar(&QuotaMaxConcurrentReconciles, "quota-max-concurrent-reconciles", 1, "The number of AllowanceBuckets and the number of ResourceClaims the quota controllers reconcile in parallel.")
 	fs.IntVar(&QuotaProviderMaxConcurrentReconciles, "quota-provider-max-concurrent-reconciles", 1, "The number of projects the quota system's provider engages at once after this controller manager takes the lease.")
 	fs.StringVar(&WaitlistRelatedResourcesNamespace, "waitlist-related-resources-namespace", "milo-system", "The namespace that contains the waitlist related resources.")
@@ -567,7 +589,8 @@ func Run(ctx context.Context, c *config.CompletedConfig, opts *Options) error {
 			}
 
 			projectSuspensionCtrl := resourcemanagercontroller.ProjectSuspensionPropagatorController{
-				Client: ctrl.GetClient(),
+				Client:           ctrl.GetClient(),
+				ProjectEventUser: ProjectEventUser,
 			}
 			if err := projectSuspensionCtrl.SetupWithManager(ctrl); err != nil {
 				logger.Error(err, "Error setting up project suspension controller")
@@ -844,6 +867,16 @@ func Run(ctx context.Context, c *config.CompletedConfig, opts *Options) error {
 			if err := clusterNoteCtrl.SetupWithManager(ctrl); err != nil {
 				logger.Error(err, "Error setting up clusternote controller")
 				klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+			}
+
+			// Agreements: each revision's content hash, each document's current
+			// revision, and the TermsAccepted condition on users and
+			// organizations. Off unless the Agreements feature gate is enabled.
+			if enabled, err := agreementscontroller.SetupWithManagerIfEnabled(ctrl, utilfeature.DefaultFeatureGate); err != nil {
+				logger.Error(err, "Error setting up agreements controllers")
+				klog.FlushAndExit(klog.ExitFlushTimeout, 1)
+			} else if !enabled {
+				logger.Info("Agreements feature gate is disabled; not starting the agreements controllers")
 			}
 
 			reconciler := &remoteapiservicecontroller.RemoteAPIServiceAvailabilityReconciler{

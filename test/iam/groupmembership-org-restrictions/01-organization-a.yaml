@@ -1,0 +1,11 @@
+apiVersion: resourcemanager.miloapis.com/v1alpha1
+kind: Organization
+metadata:
+  name: gm-org-a
+  labels:
+    test.miloapis.com/scenario: "groupmembership-org-restrictions"
+  annotations:
+    kubernetes.io/description: "Organization A for testing GroupMembership organization-context restrictions"
+    kubernetes.io/display-name: "GroupMembership Org A"
+spec:
+  type: Standard

@@ -1,0 +1,21 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: agreements.miloapis.com-acceptance-recorder
+  namespace: milo-system
+  annotations:
+    kubernetes.io/display-name: Agreement Acceptance Recorder
+    kubernetes.io/description: "Platform services only (crm, cloud-portal's backend): record and read acceptances for any user or organization. Never bind it to end users: platform-context callers skip the organization owner check."
+  labels:
+    agreements.miloapis.com/role-type: service
+    agreements.miloapis.com/service: agreements
+spec:
+  launchStage: Alpha
+  inheritedRoles:
+    - name: agreements.miloapis.com-document-viewer
+      namespace: milo-system
+  includedPermissions:
+    - agreements.miloapis.com/documentacceptances.create
+    - agreements.miloapis.com/documentacceptances.get
+    - agreements.miloapis.com/documentacceptances.list
+    - agreements.miloapis.com/documentacceptances.watch
