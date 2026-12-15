@@ -299,6 +299,8 @@ const (
 	writesInFlightMetric      = "milo_storage_writes_in_flight"
 	leaseWritesMetric         = "milo_storage_lease_writes"
 	leaseWritesInFlightMetric = "milo_storage_lease_writes_in_flight"
+	writesStoppedMetric       = "milo_storage_writes_stopped"
+	leaseWritesStoppedMetric  = "milo_storage_lease_writes_stopped"
 	infoMetric                = "milo_storage_info"
 )
 
@@ -362,8 +364,8 @@ func (s PodServers) state(ctx context.Context, url string) (ServerState, error) 
 	if err != nil {
 		return ServerState{}, fmt.Errorf("parse the metrics of %s: %w", url, err)
 	}
-	var metrics [5]*dto.Metric
-	for i, name := range []string{readOnlyMetric, writesInFlightMetric, leaseWritesMetric, leaseWritesInFlightMetric, infoMetric} {
+	var metrics [7]*dto.Metric
+	for i, name := range []string{readOnlyMetric, writesInFlightMetric, leaseWritesMetric, leaseWritesInFlightMetric, infoMetric, writesStoppedMetric, leaseWritesStoppedMetric} {
 		f, ok := families[name]
 		if !ok || len(f.GetMetric()) != 1 {
 			return ServerState{}, fmt.Errorf("%s doesn't report %s; it runs a version without read-only mode", url, name)
@@ -378,6 +380,8 @@ func (s PodServers) state(ctx context.Context, url string) (ServerState, error) 
 		WritesInFlight:      int64(value(metrics[1])),
 		LeaseWrites:         value(metrics[2]) == 1,
 		LeaseWritesInFlight: int64(value(metrics[3])),
+		WritesStopped:       value(metrics[5]) == 1,
+		LeaseWritesStopped:  value(metrics[6]) == 1,
 	}
 	for _, l := range info.GetLabel() {
 		switch l.GetName() {

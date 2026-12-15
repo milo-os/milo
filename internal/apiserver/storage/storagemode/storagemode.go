@@ -28,9 +28,8 @@ var readOnlyMetric = k8smetrics.NewGauge(&k8smetrics.GaugeOpts{
 })
 
 var writesInFlightMetric = k8smetrics.NewGauge(&k8smetrics.GaugeOpts{
-	Name: "milo_storage_writes_in_flight",
-	Help: "Writes to the API server's storage that are under way, the server's own included, other than to Leases. " +
-		"Once milo_storage_read_only is 1 and this is 0, no such write can reach the storage.",
+	Name:           "milo_storage_writes_in_flight",
+	Help:           "Writes to the API server's storage that are under way, the server's own included, other than to Leases.",
 	StabilityLevel: k8smetrics.ALPHA,
 })
 
@@ -41,9 +40,8 @@ var leaseWritesMetric = k8smetrics.NewGauge(&k8smetrics.GaugeOpts{
 })
 
 var leaseWritesInFlightMetric = k8smetrics.NewGauge(&k8smetrics.GaugeOpts{
-	Name: "milo_storage_lease_writes_in_flight",
-	Help: "Writes to Leases in the API server's storage that are under way. Once milo_storage_lease_writes is 0 " +
-		"and this is 0, no write to a Lease can reach the storage.",
+	Name:           "milo_storage_lease_writes_in_flight",
+	Help:           "Writes to Leases in the API server's storage that are under way.",
 	StabilityLevel: k8smetrics.ALPHA,
 })
 
@@ -122,6 +120,46 @@ func (g *Guard) WriteErr() error {
 		return errReadOnly
 	}
 	return nil
+}
+
+// WritesStopped reports whether no write other than to a Lease can reach the
+// storage: it is read-only, and no write that saw it read-write is under way.
+// A write counts itself before it reads the mode, so reading the mode first
+// and the count second can't miss one.
+func (g *Guard) WritesStopped() bool { return g.ReadOnly() && g.writesInFlight.Load() == 0 }
+
+// LeaseWritesStopped reports whether no write to a Lease can reach the
+// storage, as WritesStopped does for other writes.
+func (g *Guard) LeaseWritesStopped() bool {
+	return !g.LeaseWrites() && g.leaseWritesInFlight.Load() == 0
+}
+
+var (
+	writesStoppedDesc = k8smetrics.NewDesc("milo_storage_writes_stopped",
+		"1 once no write other than to a Lease can reach the API server's storage, the server's own included, and 0 otherwise.",
+		nil, nil, k8smetrics.ALPHA, "")
+	leaseWritesStoppedDesc = k8smetrics.NewDesc("milo_storage_lease_writes_stopped",
+		"1 once no write to a Lease can reach the API server's storage, and 0 otherwise.",
+		nil, nil, k8smetrics.ALPHA, "")
+)
+
+// Collector exports WritesStopped and LeaseWritesStopped, read from g at
+// each scrape.
+func (g *Guard) Collector() k8smetrics.StableCollector { return &stoppedCollector{guard: g} }
+
+type stoppedCollector struct {
+	k8smetrics.BaseStableCollector
+	guard *Guard
+}
+
+func (c *stoppedCollector) DescribeWithStability(ch chan<- *k8smetrics.Desc) {
+	ch <- writesStoppedDesc
+	ch <- leaseWritesStoppedDesc
+}
+
+func (c *stoppedCollector) CollectWithStability(ch chan<- k8smetrics.Metric) {
+	ch <- k8smetrics.NewLazyConstMetric(writesStoppedDesc, k8smetrics.GaugeValue, gauge(c.guard.WritesStopped()))
+	ch <- k8smetrics.NewLazyConstMetric(leaseWritesStoppedDesc, k8smetrics.GaugeValue, gauge(c.guard.LeaseWritesStopped()))
 }
 
 // WritesInFlight returns how many writes other than to Leases are under way.

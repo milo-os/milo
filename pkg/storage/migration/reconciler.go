@@ -37,6 +37,12 @@ type ServerState struct {
 	// LeaseWrites is whether the server's storage accepts writes to Leases.
 	LeaseWrites         bool
 	LeaseWritesInFlight int64
+	// WritesStopped and LeaseWritesStopped are whether no write, other than
+	// to a Lease or to one, can reach the server's storage. Each comes from
+	// one value the server reads in order, which ReadOnly and WritesInFlight,
+	// scraped separately, can't show.
+	WritesStopped      bool
+	LeaseWritesStopped bool
 	// Version and EtcdPrefix identify the server's binary and where in etcd
 	// it keeps shared resources.
 	Version, EtcdPrefix string
@@ -502,7 +508,7 @@ func (r *StorageMigrationReconciler) readOnlyServers(ctx context.Context, m *inf
 	if err != nil {
 		return false, err
 	}
-	if len(states) < want || slices.ContainsFunc(states, func(s ServerState) bool { return !s.ReadOnly || s.WritesInFlight > 0 }) {
+	if len(states) < want || slices.ContainsFunc(states, func(s ServerState) bool { return !s.WritesStopped }) {
 		klog.V(2).InfoS("Waiting for the servers to be read-only with no write under way", "deployment", deployment, "servers", states)
 		return false, nil
 	}
@@ -661,7 +667,10 @@ func (r *StorageMigrationReconciler) leaseWriters(ctx context.Context, m *infrav
 		return 0, err
 	}
 	if len(states) < want || slices.ContainsFunc(states, func(s ServerState) bool {
-		return s.LeaseWrites != accept || !accept && s.LeaseWritesInFlight > 0
+		if accept {
+			return !s.LeaseWrites
+		}
+		return !s.LeaseWritesStopped
 	}) {
 		klog.V(2).InfoS("Waiting for the servers to change whether they accept Lease writes", "deployment", deployment, "accept", accept, "servers", states)
 		return r.ServerPoll, nil

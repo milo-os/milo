@@ -107,14 +107,31 @@ func (s *fakeStores) Reset(context.Context) error {
 }
 
 // fakeServers are each Deployment's servers, named after it, as pods are.
+// fakeServers plays API servers, which report writes stopped once their
+// mode rejects them and none is under way.
 type fakeServers map[string][]ServerState
 
 func (s fakeServers) States(_ context.Context, d types.NamespacedName) ([]ServerState, error) {
 	states := slices.Clone(s[d.Name])
 	for i := range states {
 		states[i].Name = d.Name + "-" + states[i].Name
+		states[i].WritesStopped = states[i].ReadOnly && states[i].WritesInFlight == 0
+		states[i].LeaseWritesStopped = !states[i].LeaseWrites && states[i].LeaseWritesInFlight == 0
 	}
 	return states, nil
+}
+
+// racedServers report every server read-only with no write under way, yet
+// writes not stopped, as a scrape can that reads those two on either side of
+// a write that starts just before the mode changes.
+type racedServers struct{ fakeServers }
+
+func (s racedServers) States(ctx context.Context, d types.NamespacedName) ([]ServerState, error) {
+	states, err := s.fakeServers.States(ctx, d)
+	for i := range states {
+		states[i].WritesStopped, states[i].LeaseWritesStopped = false, false
+	}
+	return states, err
 }
 
 // readOnly returns n read-only servers that serve from storage, which the
@@ -370,6 +387,33 @@ func TestReconcileWaitsForQuietServers(t *testing.T) {
 	_, err = f.reconcile(t)
 	require.NoError(t, err)
 	require.Equal(t, int64(500), f.get(t).Status.Revision)
+}
+
+// ReadOnly and Switch go by whether each server reports its writes stopped,
+// not by its mode and writes under way, which one scrape can read apart.
+func TestReconcileWaitsForWritesStopped(t *testing.T) {
+	t.Run("ReadOnly", func(t *testing.T) {
+		f := newFixture(t, doneThrough(infrav1alpha1.PhasePreflight))
+		f.r.Servers = racedServers{f.servers}
+		res, err := f.reconcile(t)
+		require.NoError(t, err)
+		require.Equal(t, time.Second, res.RequeueAfter)
+		require.Zero(t, f.get(t).Status.Revision)
+		require.Zero(t, f.stores.revReads)
+	})
+	t.Run("Switch", func(t *testing.T) {
+		f := newFixture(t, doneThrough(infrav1alpha1.PhaseStart))
+		f.startDestination(t, 3)
+		f.r.Servers = racedServers{f.servers}
+		_, err := f.reconcile(t)
+		require.NoError(t, err)
+		require.Equal(t, infrav1alpha1.StorageModeReadOnly, f.get(t).Status.SourceMode)
+		res, err := f.reconcile(t)
+		require.NoError(t, err)
+		require.Equal(t, time.Second, res.RequeueAfter)
+		require.Empty(t, f.stores.syncs, "the source's Leases were synced before its Lease writes stopped")
+		require.Equal(t, infrav1alpha1.StorageModeReadOnly, f.get(t).Status.DestinationMode)
+	})
 }
 
 // A ReadOnly phase that recorded the revision before it stopped keeps it,

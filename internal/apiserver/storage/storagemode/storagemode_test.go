@@ -16,6 +16,7 @@ import (
 	"k8s.io/apiserver/pkg/storage/storagebackend"
 	"k8s.io/apiserver/pkg/storage/storagebackend/factory"
 	"k8s.io/client-go/tools/cache"
+	k8smetrics "k8s.io/component-base/metrics"
 
 	infrav1alpha1 "go.miloapis.com/milo/pkg/apis/infrastructure/v1alpha1"
 )
@@ -88,6 +89,41 @@ func TestGuardCountsWritesInFlight(t *testing.T) {
 	}
 	require.NoError(t, guardedStorage{Interface: inner, guard: guard}.Create(t.Context(), "/k", nil, nil, 0))
 	require.Zero(t, guard.WritesInFlight())
+}
+
+// Writes stop once the storage is read-only and the last write that passed
+// the guard returns, and a scrape shows the same.
+func TestGuardReportsWritesStopped(t *testing.T) {
+	guard := &Guard{}
+	registry := k8smetrics.NewKubeRegistry()
+	registry.CustomMustRegister(guard.Collector())
+	scraped := func(name string) float64 {
+		t.Helper()
+		families, err := registry.Gather()
+		require.NoError(t, err)
+		for _, f := range families {
+			if f.GetName() == name {
+				return f.GetMetric()[0].GetGauge().GetValue()
+			}
+		}
+		t.Fatalf("%s isn't exported", name)
+		return 0
+	}
+
+	require.False(t, guard.WritesStopped())
+	inner := &countingStorage{}
+	inner.duringWrite = func() {
+		guard.SetMode(infrav1alpha1.StorageModeReadOnlyExceptLeases)
+		require.False(t, guard.WritesStopped(), "a write is under way")
+		require.Zero(t, scraped("milo_storage_writes_stopped"))
+	}
+	require.NoError(t, guardedStorage{Interface: inner, guard: guard}.Create(t.Context(), "/k", nil, nil, 0))
+	require.True(t, guard.WritesStopped())
+	require.Equal(t, 1.0, scraped("milo_storage_writes_stopped"))
+	require.Zero(t, scraped("milo_storage_lease_writes_stopped"), "Leases still take writes")
+
+	guard.SetMode(infrav1alpha1.StorageModeReadOnly)
+	require.Equal(t, 1.0, scraped("milo_storage_lease_writes_stopped"))
 }
 
 // While the storage is read-only except for Leases, a Lease's storage takes
