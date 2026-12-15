@@ -229,13 +229,18 @@ type listRows struct {
 // current state, an exact revision, or a revision inside a batch, rebuilt from
 // the rows before it.
 func (s *store) openListRows(ctx context.Context, q listQuery) (rows listRows, err error) {
+	if err := s.b.lists.take(ctx); err != nil {
+		return rows, err
+	}
 	conn, err := s.b.pool.Acquire(ctx)
 	if err != nil {
+		s.b.lists.give()
 		return rows, err
 	}
 	rows.close = func() {
 		endTransaction(ctx, conn.Conn())
 		conn.Release()
+		s.b.lists.give()
 	}
 	defer func() {
 		if err != nil {
@@ -281,6 +286,34 @@ func (s *store) openListRows(ctx context.Context, q listQuery) (rows listRows, e
 	}
 	return rows, err
 }
+
+// listSlots caps the lists that hold a connection at once. A list holds its
+// connection while it decodes every row, so when many clients list together
+// the pool would otherwise run out, and a get or a write would wait behind
+// them.
+type listSlots chan struct{}
+
+// take waits for a slot until ctx ends.
+func (s listSlots) take(ctx context.Context) error {
+	select {
+	case s <- struct{}{}:
+		listAdmissions.WithLabelValues("admitted").Inc()
+		return nil
+	default:
+	}
+	start := time.Now()
+	defer func() { listAdmissionWait.Add(time.Since(start).Seconds()) }()
+	select {
+	case s <- struct{}{}:
+		listAdmissions.WithLabelValues("waited").Inc()
+		return nil
+	case <-ctx.Done():
+		listAdmissions.WithLabelValues("canceled").Inc()
+		return ctx.Err()
+	}
+}
+
+func (s listSlots) give() { <-s }
 
 // maxPageSize caps the pages a filtered list grows to, as etcd3 does, so a
 // selective filter over a large range doesn't hold it all at once.
