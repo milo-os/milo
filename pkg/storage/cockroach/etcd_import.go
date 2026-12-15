@@ -107,11 +107,12 @@ func CheckImportTarget(ctx context.Context, dsn string) error {
 
 // ResetImport removes what an import from etcd wrote to the database at dsn,
 // its objects and its floor, so an import can run again. It refuses a
-// database API servers have written to.
+// database API servers have written to, other than to Leases, which servers
+// write while a move hands leader election over to them.
 func ResetImport(ctx context.Context, dsn string) error {
 	return withPool(ctx, dsn, func(pool *pgxpool.Pool) error {
 		var written bool
-		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM objects WHERE key = '')`).Scan(&written); err != nil {
+		if err := pool.QueryRow(ctx, resetRefusedSQL).Scan(&written); err != nil {
 			return fmt.Errorf("check the database: %w", err)
 		}
 		if written {
@@ -135,6 +136,15 @@ func EmptyDatabase(ctx context.Context, dsn string) (int64, error) {
 	})
 	return live, err
 }
+
+// resetRefusedSQL is whether API servers wrote to the database other than to
+// Leases. Their writes are above the floor, and without a floor, no server
+// started on the import yet, so any write is theirs.
+const resetRefusedSQL = `SELECT CASE WHEN EXISTS (SELECT 1 FROM etcd_import_revision_floor)
+	THEN EXISTS (SELECT 1 FROM objects AS o, etcd_import_revision_floor AS f
+		WHERE o.key <> '' AND o.key NOT LIKE '/leases/%' AND o.rv > f.revision_before_first_write)
+	ELSE EXISTS (SELECT 1 FROM objects WHERE key = '')
+	END`
 
 // emptyTables removes every object and the revision floor.
 func emptyTables(ctx context.Context, pool *pgxpool.Pool) error {
@@ -188,9 +198,20 @@ func checkImportTarget(ctx context.Context, pool *pgxpool.Pool) error {
 // ReadObjects returns every live object in the database at dsn, ordered by
 // project and key, in one consistent read.
 func ReadObjects(ctx context.Context, dsn string) iter.Seq2[Object, error] {
+	return readObjects(ctx, dsn, `key <> ''`)
+}
+
+// ReadLeases is ReadObjects for coordination.k8s.io Leases only.
+func ReadLeases(ctx context.Context, dsn string) iter.Seq2[Object, error] {
+	return readObjects(ctx, dsn, `key LIKE '/leases/%'`)
+}
+
+// readObjects returns the live objects where holds, ordered by project and
+// key, in one consistent read.
+func readObjects(ctx context.Context, dsn, where string) iter.Seq2[Object, error] {
 	return func(yield func(Object, error) bool) {
 		err := withPool(ctx, dsn, func(pool *pgxpool.Pool) error {
-			rows, _ := pool.Query(ctx, `SELECT project, key, rv, value FROM objects WHERE key <> '' AND NOT deleted ORDER BY project, key`)
+			rows, _ := pool.Query(ctx, `SELECT project, key, rv, value FROM objects WHERE `+where+` AND NOT deleted ORDER BY project, key`)
 			defer rows.Close()
 			for rows.Next() {
 				var o Object
@@ -207,6 +228,62 @@ func ReadObjects(ctx context.Context, dsn string) iter.Seq2[Object, error] {
 			yield(Object{}, err)
 		}
 	}
+}
+
+// WriteObjects writes puts and deletes the keys in deletes in one project of
+// the database at dsn, the way API servers write: each change gets the
+// project's next revision, above the floor, and reaches watches through the
+// feed. A delete of a key with no live object changes nothing. Run it only
+// while no API server writes to the project, since it doesn't check what
+// changed since its caller read.
+func WriteObjects(ctx context.Context, dsn, project string, puts []Object, deletes []string) error {
+	return withPool(ctx, dsn, func(pool *pgxpool.Pool) error {
+		floor, err := readRevisionFloor(ctx, pool)
+		if err != nil {
+			return err
+		}
+		return pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.Serializable}, func(tx pgx.Tx) error {
+			keys := []string{""}
+			for _, o := range puts {
+				keys = append(keys, o.Key)
+			}
+			keys = append(keys, deletes...)
+			rows, _ := tx.Query(ctx, keysSQL+` FOR UPDATE`, project, keys)
+			counter := floor
+			live := map[string]bool{}
+			var key string
+			var rev int64
+			var deleted bool
+			var value []byte
+			if _, err := pgx.ForEachRow(rows, []any{&key, &rev, &deleted, &value}, func() error {
+				switch {
+				case key == "":
+					counter = rev
+				case !deleted:
+					live[key] = true
+				}
+				return nil
+			}); err != nil {
+				return fmt.Errorf("read project %q: %w", project, err)
+			}
+			var w upsertRows
+			for _, o := range puts {
+				w.add(o.Key, counter+int64(len(w.keys))+1, false, o.Value)
+			}
+			for _, k := range deletes {
+				if live[k] {
+					w.add(k, counter+int64(len(w.keys))+1, true, []byte{})
+				}
+			}
+			if len(w.keys) == 0 {
+				return nil
+			}
+			if _, err := tx.Exec(ctx, upsertSQL, project, w.keys, w.revs, w.deleted, w.values, counter+int64(len(w.keys))); err != nil {
+				return fmt.Errorf("write project %q: %w", project, err)
+			}
+			return nil
+		})
+	})
 }
 
 // HighestRevision returns the highest revision any project in the database at

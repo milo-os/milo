@@ -10,9 +10,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/storage"
+	"k8s.io/apiserver/pkg/storage/storagebackend"
+	"k8s.io/apiserver/pkg/storage/storagebackend/factory"
 	"k8s.io/client-go/tools/cache"
+	k8smetrics "k8s.io/component-base/metrics"
 
 	infrav1alpha1 "go.miloapis.com/milo/pkg/apis/infrastructure/v1alpha1"
 )
@@ -52,7 +56,7 @@ func TestGuardRejectsWritesWhileReadOnly(t *testing.T) {
 	ctx := t.Context()
 	inner := &countingStorage{}
 	guard := &Guard{}
-	s := guardedStorage{inner, guard}
+	s := guardedStorage{Interface: inner, guard: guard}
 	writes := func() []error {
 		return []error{
 			s.Create(ctx, "/k", nil, nil, 0),
@@ -64,7 +68,7 @@ func TestGuardRejectsWritesWhileReadOnly(t *testing.T) {
 	for _, err := range writes() {
 		require.NoError(t, err)
 	}
-	guard.SetReadOnly(true)
+	guard.SetMode(infrav1alpha1.StorageModeReadOnly)
 	for _, err := range writes() {
 		require.True(t, apierrors.IsTooManyRequests(err), "%v", err)
 	}
@@ -80,11 +84,69 @@ func TestGuardCountsWritesInFlight(t *testing.T) {
 	guard := &Guard{}
 	inner := &countingStorage{}
 	inner.duringWrite = func() {
-		guard.SetReadOnly(true)
+		guard.SetMode(infrav1alpha1.StorageModeReadOnly)
 		require.Equal(t, int64(1), guard.WritesInFlight())
 	}
-	require.NoError(t, guardedStorage{inner, guard}.Create(t.Context(), "/k", nil, nil, 0))
+	require.NoError(t, guardedStorage{Interface: inner, guard: guard}.Create(t.Context(), "/k", nil, nil, 0))
 	require.Zero(t, guard.WritesInFlight())
+}
+
+// Writes stop once the storage is read-only and the last write that passed
+// the guard returns, and a scrape shows the same.
+func TestGuardReportsWritesStopped(t *testing.T) {
+	guard := &Guard{}
+	registry := k8smetrics.NewKubeRegistry()
+	registry.CustomMustRegister(guard.Collector())
+	scraped := func(name string) float64 {
+		t.Helper()
+		families, err := registry.Gather()
+		require.NoError(t, err)
+		for _, f := range families {
+			if f.GetName() == name {
+				return f.GetMetric()[0].GetGauge().GetValue()
+			}
+		}
+		t.Fatalf("%s isn't exported", name)
+		return 0
+	}
+
+	require.False(t, guard.WritesStopped())
+	inner := &countingStorage{}
+	inner.duringWrite = func() {
+		guard.SetMode(infrav1alpha1.StorageModeReadOnlyExceptLeases)
+		require.False(t, guard.WritesStopped(), "a write is under way")
+		require.Zero(t, scraped("milo_storage_writes_stopped"))
+	}
+	require.NoError(t, guardedStorage{Interface: inner, guard: guard}.Create(t.Context(), "/k", nil, nil, 0))
+	require.True(t, guard.WritesStopped())
+	require.Equal(t, 1.0, scraped("milo_storage_writes_stopped"))
+	require.Zero(t, scraped("milo_storage_lease_writes_stopped"), "Leases still take writes")
+
+	guard.SetMode(infrav1alpha1.StorageModeReadOnly)
+	require.Equal(t, 1.0, scraped("milo_storage_lease_writes_stopped"))
+}
+
+// While the storage is read-only except for Leases, a Lease's storage takes
+// writes and counts them apart from the others, and once it is read-only,
+// it rejects them too.
+func TestGuardAcceptsLeaseWritesUntilReadOnly(t *testing.T) {
+	ctx := t.Context()
+	guard := &Guard{}
+	guard.SetMode(infrav1alpha1.StorageModeReadOnlyExceptLeases)
+	inner := &countingStorage{}
+	lease := guardedStorage{Interface: inner, guard: guard, lease: true}
+	inner.duringWrite = func() {
+		require.Equal(t, int64(1), guard.LeaseWritesInFlight())
+		require.Zero(t, guard.WritesInFlight())
+	}
+	require.NoError(t, lease.Create(ctx, "/leases/ns/l", nil, nil, 0))
+	require.True(t, apierrors.IsTooManyRequests(guardedStorage{Interface: inner, guard: guard}.Create(ctx, "/k", nil, nil, 0)))
+	require.Equal(t, infrav1alpha1.StorageModeReadOnlyExceptLeases, guard.Mode())
+
+	guard.SetMode(infrav1alpha1.StorageModeReadOnly)
+	require.True(t, apierrors.IsTooManyRequests(lease.Create(ctx, "/leases/ns/l", nil, nil, 0)))
+	require.Equal(t, 1, inner.writes)
+	require.Zero(t, guard.LeaseWritesInFlight())
 }
 
 func migration(sourceMode, destinationMode infrav1alpha1.StorageMode) *infrav1alpha1.StorageMigration {
@@ -170,4 +232,25 @@ func TestFollowAppliesEachSidesMode(t *testing.T) {
 		require.True(t, source.ReadOnly())
 		require.False(t, destination.ReadOnly())
 	})
+}
+
+// Decorate gives Leases' storage the Lease mode, and every other storage the
+// mode for the rest.
+func TestDecorateKnowsLeaseStorage(t *testing.T) {
+	guard := &Guard{}
+	guard.SetMode(infrav1alpha1.StorageModeReadOnlyExceptLeases)
+	decorate := guard.Decorate(func(*storagebackend.ConfigForResource, string, func(runtime.Object) (string, error),
+		func() runtime.Object, func() runtime.Object, storage.AttrFunc, storage.IndexerFuncs, *cache.Indexers,
+	) (storage.Interface, factory.DestroyFunc, error) {
+		return &countingStorage{}, func() {}, nil
+	})
+	for gr, accepted := range map[schema.GroupResource]bool{
+		{Group: "coordination.k8s.io", Resource: "leases"}: true,
+		{Group: "", Resource: "configmaps"}:                false,
+	} {
+		s, _, err := decorate(&storagebackend.ConfigForResource{GroupResource: gr}, "", nil, nil, nil, nil, nil, nil)
+		require.NoError(t, err)
+		err = s.Create(t.Context(), "/k", nil, nil, 0)
+		require.Equal(t, accepted, err == nil, "%s: %v", gr, err)
+	}
 }

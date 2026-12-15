@@ -58,7 +58,7 @@ func TestWatchJoinsWaitGroupOnlyWithGracePeriod(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 			})
 			guard := certidentity.NewGuard(nil, time.Minute)
-			handler := datumfilters.ProjectRouterWithRequestInfo(DefaultBuildHandlerChain(watch, c, nil, guard), c.RequestInfoResolver)
+			handler := datumfilters.ProjectRouterWithRequestInfo(DefaultBuildHandlerChain(watch, c, nil, guard, nil), c.RequestInfoResolver)
 
 			srv := httptest.NewServer(handler)
 			defer srv.Close()

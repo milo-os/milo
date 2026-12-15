@@ -459,6 +459,7 @@ func NewConfig(opts options.CompletedOptions, guard *storagemode.Guard) (*Config
 	}
 
 	loopbackClientConfig := genericConfig.LoopbackClientConfig
+	loopbackClientConfig.Wrap(storagemode.WithoutLeaseRetryAfter)
 
 	// Named requests for resources with access rules read the stored object
 	// through the loopback client, which has full access and so isn't
@@ -467,7 +468,7 @@ func NewConfig(opts options.CompletedOptions, guard *storagemode.Guard) (*Config
 	if err != nil {
 		return nil, fmt.Errorf("failed to create access rule client: %w", err)
 	}
-	buildHandlerChain := projectRouterChain(registry, accessRules, accessClient, loopbackClientConfig)
+	buildHandlerChain := projectRouterChain(registry, accessRules, accessClient, loopbackClientConfig, c.StorageGuard)
 	genericConfig.BuildHandlerChainFunc = buildHandlerChain
 
 	serviceResolver := webhook.NewDefaultServiceResolver()
@@ -549,13 +550,13 @@ func NewConfig(opts options.CompletedOptions, guard *storagemode.Guard) (*Config
 
 // projectRouterChain builds the handler chain each server in the chain uses: the stock chain with Milo's filters,
 // wrapped by the project router, with the registry's filters innermost. Build it once: the servers share its filters.
-func projectRouterChain(registry *discoveryctx.Registry, accessRules *access.Rules, accessClient dynamic.Interface, loopbackClientConfig *rest.Config) func(http.Handler, *server.Config) http.Handler {
+func projectRouterChain(registry *discoveryctx.Registry, accessRules *access.Rules, accessClient dynamic.Interface, loopbackClientConfig *rest.Config, storageGuard *storagemode.Guard) func(http.Handler, *server.Config) http.Handler {
 	registryFilters := discoveryctx.NewFilters(registry, utilfeature.DefaultFeatureGate.Enabled(features.DiscoveryContextFilter))
 	certUIDs := certidentity.NewGuard(certidentity.NewLoopbackLookup(loopbackClientConfig), certidentity.DefaultTTL)
 	return func(h http.Handler, c *server.Config) http.Handler {
 		accessFilter := &access.Filter{Rules: accessRules, Authorizer: c.Authorization.Authorizer, Client: accessClient, Serializer: c.Serializer}
 		return datumfilters.ProjectRouterWithRequestInfo(
-			DefaultBuildHandlerChain(accessFilter.Wrap(registryFilters(h)), c, loopbackClientConfig, certUIDs), // build stock chain first
+			DefaultBuildHandlerChain(accessFilter.Wrap(registryFilters(h)), c, loopbackClientConfig, certUIDs, storageGuard), // build stock chain first
 			c.RequestInfoResolver, // then wrap with router
 		)
 	}
@@ -575,7 +576,7 @@ func openAPIDefinitions(ref openapicommon.ReferenceCallback) map[string]openapic
 	return definitions
 }
 
-func DefaultBuildHandlerChain(apiHandler http.Handler, c *server.Config, loopbackConfig *rest.Config, certUIDs *certidentity.Guard) http.Handler {
+func DefaultBuildHandlerChain(apiHandler http.Handler, c *server.Config, loopbackConfig *rest.Config, certUIDs *certidentity.Guard, storageGuard *storagemode.Guard) http.Handler {
 	handler := apiHandler
 
 	handler = datumfilters.UserUserInvitationListConstraintDecorator(handler, datumfilters.NewLoopbackUserEmailLookup(loopbackConfig))
@@ -637,6 +638,7 @@ func DefaultBuildHandlerChain(apiHandler http.Handler, c *server.Config, loopbac
 	if c.SecureServing != nil && !c.SecureServing.DisableHTTP2 && c.GoawayChance > 0 {
 		handler = genericfilters.WithProbabilisticGoaway(handler, c.GoawayChance)
 	}
+	handler = storagemode.WithGoawayWhileLeasesMoved(handler, storageGuard)
 	handler = genericapifilters.WithCacheControl(handler)
 	handler = genericfilters.WithHSTS(handler, c.HSTSDirectives)
 	// if c.ShutdownSendRetryAfter {

@@ -41,14 +41,14 @@ func NewStorageMigrationListWatch(config *rest.Config, namespace, name string) (
 // goes away or can't be read, the guard keeps its mode, so a slow hosting
 // cluster leaves reads up.
 func Follow(ctx context.Context, lw cache.ListerWatcher, namespace, name string, t infrav1alpha1.StorageType, guard *Guard, timeout time.Duration) error {
-	guard.SetReadOnly(true)
+	guard.SetMode(infrav1alpha1.StorageModeReadOnly)
 	informer := cache.NewTypedSharedIndexInformer[*infrav1alpha1.StorageMigration](
 		cache.NewSharedIndexInformer(lw, &infrav1alpha1.StorageMigration{}, 0, cache.Indexers{}))
 	registration, err := informer.AddTypedEventHandler(cache.TypedResourceEventHandlerFuncs[*infrav1alpha1.StorageMigration]{
 		AddFunc:    func(m *infrav1alpha1.StorageMigration) { reconcile(guard, t, m) },
 		UpdateFunc: func(_, m *infrav1alpha1.StorageMigration) { reconcile(guard, t, m) },
 		DeleteFunc: func(cache.DeletedObject[*infrav1alpha1.StorageMigration]) {
-			klog.InfoS("The StorageMigration was deleted; keeping the storage mode", "namespace", namespace, "name", name, "readOnly", guard.ReadOnly())
+			klog.InfoS("The StorageMigration was deleted; keeping the storage mode", "namespace", namespace, "name", name, "mode", guard.Mode())
 		},
 	})
 	if err != nil {
@@ -79,12 +79,11 @@ func reconcile(guard *Guard, t infrav1alpha1.StorageType, m *infrav1alpha1.Stora
 	mode := m.ModeFor(t)
 	if !mode.Valid() {
 		klog.InfoS("The StorageMigration gives no mode for this storage; keeping the storage mode",
-			"storageMigration", klog.KObj(m), "storage", t, "readOnly", guard.ReadOnly())
+			"storageMigration", klog.KObj(m), "storage", t, "mode", guard.Mode())
 		return
 	}
-	readOnly := mode == infrav1alpha1.StorageModeReadOnly
-	if readOnly != guard.ReadOnly() {
+	if guard.Mode() != mode {
 		klog.InfoS("Changing the storage mode", "storageMigration", klog.KObj(m), "mode", mode)
 	}
-	guard.SetReadOnly(readOnly)
+	guard.SetMode(mode)
 }

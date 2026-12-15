@@ -263,7 +263,8 @@ storage to another.
         <td>
           RevisionBuffer is how far above the source's revision at the freeze the
 destination's revisions start. It has to exceed how far the source's
-revision can move until no server on the source is left.<br/>
+revision can move until no server on the source is left, which Lease
+writes keep moving until Switch.<br/>
           <br/>
             <i>Validations</i>:<li>self == oldSelf: revisionBuffer is immutable</li>
             <i>Format</i>: int64<br/>
@@ -294,6 +295,18 @@ start, and Switch moves each to the destination Deployment's labels.<br/>
 back to read-write, the destination's stop, and the destination's copy is
 removed. Once Switch is done, going back is a StorageMigration the other
 way.<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>copyTimeout</b></td>
+        <td>string</td>
+        <td>
+          CopyTimeout is how long Copy may run before the move aborts on its own,
+so a copy that keeps failing or never finishes doesn't hold writes. A
+copy still under way when it runs out is canceled. A Copy that fails
+waits for an operator instead, and 0 waits without a limit.<br/>
+          <br/>
+            <i>Default</i>: 5m<br/>
         </td>
         <td>false</td>
       </tr><tr>
@@ -555,7 +568,7 @@ StorageMigrationStatus defines the observed state of a StorageMigration.
           DestinationMode is the mode API servers on the destination storage
 follow.<br/>
           <br/>
-            <i>Enum</i>: ReadWrite, ReadOnly<br/>
+            <i>Enum</i>: ReadWrite, ReadOnlyExceptLeases, ReadOnly<br/>
         </td>
         <td>false</td>
       </tr><tr>
@@ -592,7 +605,7 @@ RevisionBuffer, once the copy has set it.<br/>
           SourceMode is the mode API servers on the source storage follow. A
 server started with this StorageMigration waits for it before serving.<br/>
           <br/>
-            <i>Enum</i>: ReadWrite, ReadOnly<br/>
+            <i>Enum</i>: ReadWrite, ReadOnlyExceptLeases, ReadOnly<br/>
         </td>
         <td>false</td>
       </tr><tr>
@@ -711,6 +724,23 @@ storage.
         </td>
         <td>true</td>
       </tr><tr>
+        <td><b>leaseWrites</b></td>
+        <td>boolean</td>
+        <td>
+          LeaseWrites is whether the server's storage accepts writes to Leases.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>leaseWritesInFlight</b></td>
+        <td>integer</td>
+        <td>
+          LeaseWritesInFlight is how many writes to Leases the server had under
+way.<br/>
+          <br/>
+            <i>Format</i>: int64<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
         <td><b>name</b></td>
         <td>string</td>
         <td>
@@ -728,7 +758,8 @@ storage.
         <td><b>writesInFlight</b></td>
         <td>integer</td>
         <td>
-          WritesInFlight is how many writes the server had under way.<br/>
+          WritesInFlight is how many writes the server had under way, other than
+to Leases.<br/>
           <br/>
             <i>Format</i>: int64<br/>
         </td>

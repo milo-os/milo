@@ -12,6 +12,7 @@ import (
 	"k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/server/healthz"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/klog/v2"
 
 	projectstorage "go.miloapis.com/milo/internal/apiserver/storage/project"
@@ -137,7 +138,9 @@ func (o storageOptions) storageGuard() *storagemode.Guard {
 	if o.migration == "" {
 		return nil
 	}
-	return &storagemode.Guard{}
+	guard := &storagemode.Guard{}
+	legacyregistry.CustomMustRegister(guard.Collector())
+	return guard
 }
 
 // followStorageMigration keeps guard in the mode --storage-migration gives
@@ -162,7 +165,7 @@ func (o storageOptions) followStorageMigration(ctx context.Context, guard *stora
 	if err := storagemode.Follow(ctx, lw, namespace, name, t, guard, storageMigrationFollowTimeout); err != nil {
 		return err
 	}
-	klog.InfoS("Following the storage mode of a StorageMigration", "storageMigration", o.migration, "storage", t, "readOnly", guard.ReadOnly())
+	klog.InfoS("Following the storage mode of a StorageMigration", "storageMigration", o.migration, "storage", t, "mode", guard.Mode())
 	return nil
 }
 

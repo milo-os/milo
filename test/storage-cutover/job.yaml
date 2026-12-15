@@ -1,0 +1,29 @@
+# The `milo cutover run` Job run.sh starts for each scenario.
+apiVersion: batch/v1
+kind: Job
+metadata: {name: cutover, namespace: milo}
+spec:
+  backoffLimit: 10
+  podReplacementPolicy: Failed
+  template:
+    spec:
+      serviceAccountName: cutover
+      restartPolicy: OnFailure
+      containers:
+      - name: cutover
+        image: milo:cutover
+        imagePullPolicy: Never
+        args:
+        - cutover
+        - run
+        - --storage-migration=milo/m
+        - --etcd-servers=http://etcd:2379
+        - --etcd-prefix=/datum-core
+        - --cockroachdb-dsn=postgresql://root@cockroachdb:26257/defaultdb?sslmode=disable
+        - --metrics-server-name=milo-apiserver.milo.svc
+        - --metrics-ca-file=/certs/serving.crt
+        - --metrics-cert-file=/certs/cutover.crt
+        - --metrics-key-file=/certs/cutover.key
+        - --server-poll-interval=1s
+        volumeMounts: [{name: certs, mountPath: /certs}]
+      volumes: [{name: certs, secret: {secretName: milo-certs}}]
