@@ -5,12 +5,14 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 	"k8s.io/klog/v2"
 )
 
@@ -110,7 +112,7 @@ func (k kafka) open(ctx context.Context, cursor hlc) (changefeedStream, error) {
 	}
 	client.AddConsumePartitions(map[string]map[int32]kgo.Offset{k.config.Topic: offsets})
 	s := &kafkaStream{
-		ctx: ctx, source: k, cursor: cursor, released: cursor, client: client, admin: admin,
+		ctx: ctx, source: k, cursor: cursor, released: cursor, client: client,
 		partitions: map[int32]bool{}, resolved: map[int32]hlc{}, behind: map[int32]int64{},
 		nextCheck: time.Now().Add(kafkaCheckInterval),
 	}
@@ -194,7 +196,6 @@ type kafkaStream struct {
 	// cursor is where the stream started.
 	cursor     hlc
 	client     *kgo.Client
-	admin      *kadm.Client
 	records    []*kgo.Record
 	partitions map[int32]bool
 	resolved   map[int32]hlc
@@ -259,18 +260,15 @@ func (s *kafkaStream) check() error {
 		return fmt.Errorf("%w: the stream started at %s, the job at %s", errNotCovered, s.cursor, covered)
 	}
 	topic := s.source.config.Topic
-	topics, err := s.admin.ListTopics(s.ctx, topic)
-	if err == nil {
-		err = topics.Error()
-	}
+	partitions, err := listPartitions(s.ctx, s.client, topic)
 	if err != nil {
 		return fmt.Errorf("list the partitions of topic %s: %w", topic, err)
 	}
 	added := map[int32]kgo.Offset{}
-	for p := range topics[topic].Partitions {
-		if !s.partitions[p] {
-			s.partitions[p] = true
-			added[p] = kgo.NewOffset().AtStart()
+	for _, p := range partitions {
+		if !s.partitions[p.Partition] {
+			s.partitions[p.Partition] = true
+			added[p.Partition] = kgo.NewOffset().AtStart()
 		}
 	}
 	if len(added) > 0 {
@@ -278,6 +276,28 @@ func (s *kafkaStream) check() error {
 		s.client.AddConsumePartitions(map[string]map[int32]kgo.Offset{topic: added})
 	}
 	return nil
+}
+
+// listPartitions asks a broker for topic's partitions. kadm's listings answer
+// from the client's metadata cache, which can be seconds old and miss a
+// partition the topic just gained.
+func listPartitions(ctx context.Context, client *kgo.Client, topic string) ([]kmsg.MetadataResponseTopicPartition, error) {
+	req := kmsg.NewPtrMetadataRequest()
+	t := kmsg.NewMetadataRequestTopic()
+	t.Topic = new(topic)
+	req.Topics = append(req.Topics, t)
+	resp, err := req.RequestWith(ctx, client)
+	if err != nil {
+		return nil, err
+	}
+	i := slices.IndexFunc(resp.Topics, func(rt kmsg.MetadataResponseTopic) bool { return rt.Topic != nil && *rt.Topic == topic })
+	if i < 0 {
+		return nil, errors.New("the broker didn't return the topic")
+	}
+	if err := kerr.ErrorForCode(resp.Topics[i].ErrorCode); err != nil {
+		return nil, err
+	}
+	return resp.Topics[i].Partitions, nil
 }
 
 // noteBehind records how far each partition's last fetch was from its end.
