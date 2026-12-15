@@ -459,6 +459,7 @@ func NewConfig(opts options.CompletedOptions, guard *storagemode.Guard) (*Config
 	}
 
 	loopbackClientConfig := genericConfig.LoopbackClientConfig
+	loopbackClientConfig.Wrap(storagemode.WithoutLeaseRetryAfter)
 
 	// Named requests for resources with access rules read the stored object
 	// through the loopback client, which has full access and so isn't
