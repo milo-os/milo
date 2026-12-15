@@ -1540,7 +1540,8 @@ ProjectSuspensionSpec defines the desired state of ProjectSuspension.
         <td><b>requestedBy</b></td>
         <td>string</td>
         <td>
-          RequestedBy identifies the operator or automated system that requested the suspension.<br/>
+          RequestedBy identifies the operator or automated system that requested the suspension.
+The API sets it to the authenticated caller on create, replacing any value in the request.<br/>
           <br/>
             <i>Validations</i>:<li>self == oldSelf: requestedBy is immutable</li>
         </td>

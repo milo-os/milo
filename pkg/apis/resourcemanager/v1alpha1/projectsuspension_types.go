@@ -53,6 +53,7 @@ type ProjectSuspensionSpec struct {
 	ReinstateAuthority ProjectSuspensionReinstateAuthority `json:"reinstateAuthority"`
 
 	// RequestedBy identifies the operator or automated system that requested the suspension.
+	// The API sets it to the authenticated caller on create, replacing any value in the request.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="requestedBy is immutable"
 	RequestedBy string `json:"requestedBy"`

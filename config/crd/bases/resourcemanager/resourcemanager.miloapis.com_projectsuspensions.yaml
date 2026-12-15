@@ -90,8 +90,9 @@ spec:
                 - message: reinstateAuthority is immutable
                   rule: self == oldSelf
               requestedBy:
-                description: RequestedBy identifies the operator or automated system
-                  that requested the suspension.
+                description: |-
+                  RequestedBy identifies the operator or automated system that requested the suspension.
+                  The API sets it to the authenticated caller on create, replacing any value in the request.
                 type: string
                 x-kubernetes-validations:
                 - message: requestedBy is immutable
