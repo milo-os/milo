@@ -2697,7 +2697,9 @@ must set the state to Accepted.<br/>
         <td>string</td>
         <td>
           ExpirationDate is the date and time when the UserInvitation will expire.
-If not specified, the UserInvitation will never expire.<br/>
+If not specified, it defaults to 7 days after creation, except on email
+domain offers, which do not expire. It must be no more than 30 days in
+the future, and cannot be removed once set.<br/>
           <br/>
             <i>Validations</i>:<li>type(oldSelf) == null_type || self == oldSelf: expirationDate type is immutable</li>
             <i>Format</i>: date-time<br/>
