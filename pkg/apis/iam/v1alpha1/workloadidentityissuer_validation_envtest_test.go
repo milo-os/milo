@@ -130,6 +130,8 @@ func TestAcceptedIssuersAndDefaults(t *testing.T) {
 			iamv1alpha1.JWKSSource{Source: iamv1alpha1.JWKSSourceExplicitURL, ExplicitURL: "https://keys.example.com/jwks?tenant=a"})},
 		{"an inline key whose kid is d", oidcIssuer("accept-kid-d", "https://idp.example.com",
 			iamv1alpha1.JWKSSource{Source: iamv1alpha1.JWKSSourceInline, Inline: `{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"d","x":"AA"}]}`})},
+		{"an inline key whose kid is K", oidcIssuer("accept-kid-k", "https://idp.example.com",
+			iamv1alpha1.JWKSSource{Source: iamv1alpha1.JWKSSourceInline, Inline: `{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"K","x":"AA"}]}`})},
 	}
 	for _, tc := range accepted {
 		t.Run(tc.name, func(t *testing.T) { create(t, tc.obj) })
@@ -220,6 +222,10 @@ func TestRefusedIssuers(t *testing.T) {
 			map[string]any{"source": "Inline", "inline": `{"keys":[{"kty":"RSA","kid":"k1","n":"AA","e":"AQAB","p":"AA"}]}`}), private},
 		{"a private member written with space before its colon", oidcSpec("https://idp.example.com",
 			map[string]any{"source": "Inline", "inline": `{"keys":[{"kty":"EC","crv":"P-256","kid":"k1","x":"AA","y":"AA","d" : "AA"}]}`}), private},
+		{"a private member written in upper case", oidcSpec("https://idp.example.com",
+			map[string]any{"source": "Inline", "inline": `{"keys":[{"kty":"OKP","crv":"Ed25519","kid":"k1","x":"AA","D":"AA"}]}`}), private},
+		{"a private member written in mixed case", oidcSpec("https://idp.example.com",
+			map[string]any{"source": "Inline", "inline": `{"keys":[{"kty":"RSA","kid":"k1","n":"AA","e":"AQAB","Dq":"AA"}]}`}), private},
 		{"an inline key set over 32 KiB", oidcSpec("https://idp.example.com",
 			map[string]any{"source": "Inline", "inline": strings.Repeat("x", 32769)}), "Too long"},
 	}

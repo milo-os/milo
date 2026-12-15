@@ -3711,7 +3711,7 @@ JWKS says where the issuer's signing keys come from.
           Inline is a JSON Web Key Set document (RFC 7517), for issuers the control plane cannot reach. It holds
 public keys only.<br/>
           <br/>
-            <i>Validations</i>:<li>!self.matches('"(d|p|q|dp|dq|qi|oth|k)"[[:space:]]*:'): inline must hold public keys only: remove the private key members (d, p, q, dp, dq, qi, oth, k) and rotate the key</li>
+            <i>Validations</i>:<li>!self.matches('(?i)"(d|p|q|dp|dq|qi|oth|k)"[[:space:]]*:'): inline must hold public keys only: remove the private key members (d, p, q, dp, dq, qi, oth, k) and rotate the key</li>
         </td>
         <td>false</td>
       </tr><tr>

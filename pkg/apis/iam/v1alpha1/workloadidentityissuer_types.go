@@ -91,7 +91,7 @@ type JWKSSource struct {
 	// +optional
 	// +kubebuilder:validation:MinLength=2
 	// +kubebuilder:validation:MaxLength=32768
-	// +kubebuilder:validation:XValidation:rule="!self.matches('\"(d|p|q|dp|dq|qi|oth|k)\"[[:space:]]*:')",message="inline must hold public keys only: remove the private key members (d, p, q, dp, dq, qi, oth, k) and rotate the key"
+	// +kubebuilder:validation:XValidation:rule="!self.matches('(?i)\"(d|p|q|dp|dq|qi|oth|k)\"[[:space:]]*:')",message="inline must hold public keys only: remove the private key members (d, p, q, dp, dq, qi, oth, k) and rotate the key"
 	Inline string `json:"inline,omitempty"`
 }
 

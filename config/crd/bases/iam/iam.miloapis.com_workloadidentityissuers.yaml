@@ -122,7 +122,7 @@ spec:
                         - message: 'inline must hold public keys only: remove the
                             private key members (d, p, q, dp, dq, qi, oth, k) and
                             rotate the key'
-                          rule: '!self.matches(''"(d|p|q|dp|dq|qi|oth|k)"[[:space:]]*:'')'
+                          rule: '!self.matches(''(?i)"(d|p|q|dp|dq|qi|oth|k)"[[:space:]]*:'')'
                       source:
                         default: Discovery
                         description: Source is Discovery (the issuer's discovery document
