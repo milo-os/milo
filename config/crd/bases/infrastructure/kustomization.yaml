@@ -1,2 +1,3 @@
 resources:
 - infrastructure.miloapis.com_projectcontrolplanes.yaml
+- infrastructure.miloapis.com_storagemigrations.yaml

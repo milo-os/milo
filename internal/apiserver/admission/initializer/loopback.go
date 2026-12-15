@@ -7,6 +7,7 @@ import (
 	"k8s.io/client-go/rest"
 
 	"go.miloapis.com/milo/internal/apiserver/projectstate"
+	"go.miloapis.com/milo/internal/apiserver/storage/storagemode"
 	"go.miloapis.com/milo/pkg/server/access"
 )
 
@@ -76,5 +77,23 @@ type AccessRulesInitializer struct {
 func (i AccessRulesInitializer) Initialize(p admission.Interface) {
 	if w, ok := p.(wantsAccessRules); ok && i.Rules != nil {
 		w.SetAccessRules(i.Rules)
+	}
+}
+
+// Local duck-typed interface: any plugin with this method will match.
+type wantsStorageGuard interface {
+	SetStorageGuard(interface{ WriteErr() error })
+}
+
+// StorageGuardInitializer injects the guard that makes the API server's
+// storage read-only into admission plugins that write through loopback, so
+// they refuse a request rather than retry a write the storage refuses.
+type StorageGuardInitializer struct {
+	Guard *storagemode.Guard
+}
+
+func (i StorageGuardInitializer) Initialize(p admission.Interface) {
+	if w, ok := p.(wantsStorageGuard); ok && i.Guard != nil {
+		w.SetStorageGuard(i.Guard)
 	}
 }
