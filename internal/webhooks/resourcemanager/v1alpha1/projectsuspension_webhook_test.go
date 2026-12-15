@@ -29,41 +29,63 @@ func TestProjectSuspensionMutator_Default(t *testing.T) {
 			Name: "test-project",
 		},
 	}
-	fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(project).Build()
 
-	mutator := &ProjectSuspensionMutator{
-		client: fakeClient,
-		scheme: scheme,
-	}
-
-	ps := &resourcemanagerv1alpha1.ProjectSuspension{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "test-suspension",
+	tests := map[string]struct {
+		requestedBy string
+		caller      string
+	}{
+		"requestedBy omitted": {
+			caller: "test-operator",
 		},
-		Spec: resourcemanagerv1alpha1.ProjectSuspensionSpec{
-			ProjectRef: resourcemanagerv1alpha1.ProjectReference{
-				Name: "test-project",
-			},
-			Reason:             resourcemanagerv1alpha1.ReasonAbuse,
-			ReinstateAuthority: resourcemanagerv1alpha1.AuthorityOperator,
+		"requestedBy matches the caller": {
+			requestedBy: "test-operator",
+			caller:      "test-operator",
+		},
+		"requestedBy names someone else": {
+			requestedBy: "another-operator",
+			caller:      "test-operator",
 		},
 	}
 
-	req := admission.Request{
-		AdmissionRequest: admissionv1.AdmissionRequest{
-			UserInfo: authenticationv1.UserInfo{
-				Username: "test-operator",
-			},
-		},
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(project.DeepCopy()).Build()
+			mutator := &ProjectSuspensionMutator{
+				client: fakeClient,
+				scheme: scheme,
+			}
+
+			ps := &resourcemanagerv1alpha1.ProjectSuspension{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-suspension",
+				},
+				Spec: resourcemanagerv1alpha1.ProjectSuspensionSpec{
+					ProjectRef: resourcemanagerv1alpha1.ProjectReference{
+						Name: "test-project",
+					},
+					Reason:             resourcemanagerv1alpha1.ReasonAbuse,
+					ReinstateAuthority: resourcemanagerv1alpha1.AuthorityOperator,
+					RequestedBy:        tc.requestedBy,
+				},
+			}
+
+			req := admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					UserInfo: authenticationv1.UserInfo{
+						Username: tc.caller,
+					},
+				},
+			}
+			ctx := admission.NewContextWithRequest(context.Background(), req)
+
+			err := mutator.Default(ctx, ps)
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.caller, ps.Spec.RequestedBy)
+			assert.Len(t, ps.OwnerReferences, 1)
+			assert.Equal(t, "test-project", ps.OwnerReferences[0].Name)
+		})
 	}
-	ctx := admission.NewContextWithRequest(context.Background(), req)
-
-	err := mutator.Default(ctx, ps)
-	require.NoError(t, err)
-
-	assert.Equal(t, "test-operator", ps.Spec.RequestedBy)
-	assert.Len(t, ps.OwnerReferences, 1)
-	assert.Equal(t, "test-project", ps.OwnerReferences[0].Name)
 }
 
 func TestProjectSuspensionValidator_ValidateCreate(t *testing.T) {

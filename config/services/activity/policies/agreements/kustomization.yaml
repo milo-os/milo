@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+# The owner the activity processor reads to route a failing policy's alerts.
+# agreements.miloapis.com is served by Milo's API server, which the platform's
+# service catalog places under the control-plane service, team platform.
+labels:
+  - pairs:
+      meta.datumapis.com/service: control-plane
+      meta.datumapis.com/team: platform
+
+resources:
+  - documentacceptance-policy.yaml
+  - documentrevision-policy.yaml

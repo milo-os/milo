@@ -113,7 +113,9 @@ type UserInvitationSpec struct {
 	InvitedBy UserReference `json:"invitedBy,omitempty"`
 
 	// ExpirationDate is the date and time when the UserInvitation will expire.
-	// If not specified, the UserInvitation will never expire.
+	// If not specified, it defaults to 7 days after creation, except on email
+	// domain offers, which do not expire. It must be no more than 30 days in
+	// the future, and cannot be removed once set.
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:validation:XValidation:rule="type(oldSelf) == null_type || self == oldSelf",message="expirationDate type is immutable"
 	ExpirationDate *metav1.Time `json:"expirationDate,omitempty"`

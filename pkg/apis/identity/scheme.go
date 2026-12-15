@@ -1,6 +1,8 @@
 package identity
 
 import (
+	"fmt"
+
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 
@@ -37,22 +39,28 @@ func Install(scheme *runtime.Scheme) {
 	// consumes this selector behind a SAR-gated REST handler, but the
 	// request never reaches it without this registration on the milo
 	// aggregator.
+	//
+	// Any other label is an error, which the apiserver returns as a 400
+	// naming the label. Returning ("", "", nil) instead would drop the term,
+	// and a selector with no terms left matches everything, so a client
+	// filtering on a label Milo doesn't know would get the full list.
 	userScopedSelector := func(label, value string) (string, string, error) {
 		switch label {
 		case "status.userUID", "metadata.name", "metadata.namespace":
 			return label, value, nil
 		default:
-			return "", "", nil
+			return "", "", fmt.Errorf("field label not supported: %s", label)
 		}
 	}
 
-	// Sessions also accept status.active=true, which the
-	// auth-provider-zitadel handler uses to return only live sessions
-	// (cloud-portal's Active Sessions page). It is kept off
-	// userScopedSelector so UserIdentity and Passkey don't advertise a
-	// selector their backends don't serve.
+	// Sessions also accept status.active=true and status.recent=true, which
+	// the auth-provider-zitadel handler uses to return only live sessions
+	// and the sessions created inside the provider's recent window, 14 days
+	// by default (cloud-portal's Active Sessions page). They are kept off
+	// userScopedSelector so UserIdentity and Passkey don't advertise
+	// selectors their backends don't serve.
 	sessionSelector := func(label, value string) (string, string, error) {
-		if label == "status.active" {
+		if label == "status.active" || label == "status.recent" {
 			return label, value, nil
 		}
 		return userScopedSelector(label, value)

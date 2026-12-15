@@ -1,0 +1,20 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: agreements.miloapis.com-admin
+  namespace: milo-system
+  annotations:
+    kubernetes.io/display-name: Agreements Admin
+    kubernetes.io/description: "Staff: everything the editor can do, and delete a document that has no revisions."
+  labels:
+    agreements.miloapis.com/role-type: admin
+    agreements.miloapis.com/service: agreements
+spec:
+  launchStage: Alpha
+  inheritedRoles:
+    - name: agreements.miloapis.com-editor
+      namespace: milo-system
+  # Revisions and acceptances have no update, patch, or delete permission,
+  # and admission refuses deleting a document that has revisions.
+  includedPermissions:
+    - agreements.miloapis.com/documents.delete

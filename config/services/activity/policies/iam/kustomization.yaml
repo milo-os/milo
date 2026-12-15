@@ -19,7 +19,6 @@ resources:
   - policybinding-policy.yaml
   - serviceaccount-policy.yaml
   - userinvitation-policy.yaml
-  - userdeactivation-policy.yaml
   - platforminvitation-policy.yaml
   - platformaccessapproval-policy.yaml
   - platformaccessrejection-policy.yaml

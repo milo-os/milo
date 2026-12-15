@@ -1,0 +1,13 @@
+# A sample Terms of Service document. Milo ships samples only; load your
+# platform's real documents in your deployment configuration.
+apiVersion: agreements.miloapis.com/v1alpha1
+kind: Document
+metadata:
+  name: terms-of-service
+spec:
+  title: Terms of Service
+  description: The rules and conditions for using the platform.
+  documentType: TermsOfService
+  category: Legal
+  jurisdiction: US
+  requiresAcceptance: true

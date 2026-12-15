@@ -188,6 +188,14 @@ func (v *ProjectValidator) ValidateUpdate(ctx context.Context, oldProject, newPr
 		field.NewPath("metadata.labels").Key(v1alpha1.OrganizationNameLabel),
 	)...)
 
+	// The owning organization is set from the request context at create and
+	// cannot move afterwards: billing and the organization label both assume it.
+	errs = append(errs, apivalidation.ValidateImmutableField(
+		newProject.Spec.OwnerRef,
+		oldProject.Spec.OwnerRef,
+		field.NewPath("spec", "ownerRef"),
+	)...)
+
 	if len(errs) > 0 {
 		return nil, errors.NewInvalid(newProject.GroupVersionKind().GroupKind(), newProject.Name, errs)
 	}

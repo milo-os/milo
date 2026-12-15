@@ -23,6 +23,13 @@ var (
 			StabilityLevel: k8smetrics.ALPHA,
 		},
 	)
+	kafkaBehind = k8smetrics.NewGauge(
+		&k8smetrics.GaugeOpts{
+			Name:           "cockroachstorage_watch_kafka_messages_behind",
+			Help:           "Messages in the changefeed's Kafka topic that this server hasn't read yet, as of its last fetch, with --cockroachdb-watch-feed=kafka",
+			StabilityLevel: k8smetrics.ALPHA,
+		},
+	)
 	delivery = k8smetrics.NewHistogram(
 		&k8smetrics.HistogramOpts{
 			Name: "cockroachstorage_watch_delivery_seconds",
@@ -62,6 +69,20 @@ var (
 			StabilityLevel: k8smetrics.ALPHA,
 		},
 	)
+	queuedTombstones = k8smetrics.NewGauge(
+		&k8smetrics.GaugeOpts{
+			Name:           "cockroachstorage_queued_tombstones",
+			Help:           "Tombstones this process wrote and will remove once their retention passes",
+			StabilityLevel: k8smetrics.ALPHA,
+		},
+	)
+	droppedTombstones = k8smetrics.NewCounter(
+		&k8smetrics.CounterOpts{
+			Name:           "cockroachstorage_dropped_tombstones_total",
+			Help:           "Tombstones this process didn't queue because the queue was full, left for the backstop scan",
+			StabilityLevel: k8smetrics.ALPHA,
+		},
+	)
 	writeAdmissions = k8smetrics.NewCounterVec(
 		&k8smetrics.CounterOpts{
 			Name: "cockroachstorage_write_admissions_total",
@@ -74,7 +95,7 @@ var (
 	feedRestarts = k8smetrics.NewCounterVec(
 		&k8smetrics.CounterOpts{
 			Name:           "cockroachstorage_watch_feed_restarts_total",
-			Help:           "Watch feed restarts, by kind: resume from the cursor, or reset to the current state, which makes open watches relist",
+			Help:           "Watch feed restarts, by kind: resume from the cursor, rebalance onto a node running fewer feeds, or reset to the current state, which makes open watches relist",
 			StabilityLevel: k8smetrics.ALPHA,
 		},
 		[]string{"kind"},
@@ -167,7 +188,7 @@ var (
 )
 
 func init() {
-	legacyregistry.MustRegister(feedLag, delivery, batchSize, batchWait, expiredObjects, purgedTombstones, writeAdmissions, feedRestarts, watchEvents, pendingEvents, recentEvents,
+	legacyregistry.MustRegister(feedLag, kafkaBehind, delivery, batchSize, batchWait, expiredObjects, purgedTombstones, queuedTombstones, droppedTombstones, writeAdmissions, feedRestarts, watchEvents, pendingEvents, recentEvents,
 		recentEventBytes, dbOperations, dbErrors, retries, openWatchers, closedWatchers, bookmarks, feedWaits)
 	legacyregistry.CustomMustRegister(poolMetrics)
 }

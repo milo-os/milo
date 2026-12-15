@@ -22,9 +22,6 @@ resources:
   - apiextensions-reader.yaml
   - iam-user-self-manage.yaml
   - iam-user-preferences-manager.yaml
-  - iam-user-deactivations-reader.yaml
-  - iam-user-deactivations-editor.yaml
-  - iam-user-deactivations-admin.yaml
   - notification-email-reader.yaml
   - notification-email-creator.yaml
   - notification-email-admin.yaml
@@ -81,6 +78,7 @@ resources:
   - notes-creator-editor.yaml
   - notes-admin.yaml
   - identity-user-session-viewer.yaml
+  - identity-user-session-editor.yaml
   - iam-service-accounts-viewer.yaml
   - iam-service-accounts-editor.yaml
   - iam-service-accounts-admin.yaml

@@ -34,6 +34,11 @@ const emailVerifiedExtraKey = "iam.miloapis.com/emailVerified"
 
 const systemMastersGroup = "system:masters"
 
+const (
+	userInvitationDefaultLifetime = 7 * 24 * time.Hour
+	userInvitationMaxLifetime     = 30 * 24 * time.Hour
+)
+
 // buildUserInvitationCompositeKey returns a composite key of lowercased email and organization name
 func buildUserInvitationCompositeKey(ui iamv1alpha1.UserInvitation) string {
 	return fmt.Sprintf("%s|%s", strings.ToLower(ui.Spec.Email), ui.Spec.OrganizationRef.Name)
@@ -45,7 +50,7 @@ func buildOrganizationMembershipCompositeKey(organizationName, userName string) 
 }
 
 // SetupUserInvitationWebhooksWithManager sets up the webhooks for UserInvitation resources.
-func SetupUserInvitationWebhooksWithManager(mgr ctrl.Manager, systemNamespace, assignableRolesNamespace string) error {
+func SetupUserInvitationWebhooksWithManager(mgr ctrl.Manager, systemNamespace, assignableRolesNamespace string, emailLimits UserInvitationEmailLimits) error {
 	userinvitationlog.Info("Setting up iam.miloapis.com userinvitation webhooks")
 
 	// Index UserInvitation by composite key (lowercased email + organization name) for efficient duplicate checks
@@ -81,6 +86,11 @@ func SetupUserInvitationWebhooksWithManager(mgr ctrl.Manager, systemNamespace, a
 			systemNamespace:          systemNamespace,
 			assignableRolesNamespace: assignableRolesNamespace,
 			emailDomains:             emaildomain.NewVerifier(mgr.GetClient(), mgr.GetConfig()),
+			emailLimits: invitationEmailLimiter{
+				reader: mgr.GetAPIReader(),
+				limits: emailLimits,
+				now:    time.Now,
+			},
 		}).
 		Complete()
 }
@@ -94,6 +104,11 @@ type UserInvitationMutator struct {
 
 // Default sets the InvitedBy field to the requesting user if not already set.
 func (m *UserInvitationMutator) Default(ctx context.Context, ui *iamv1alpha1.UserInvitation) error {
+	if ui.Spec.ExpirationDate == nil && !isEmailDomainOffer(ui) {
+		expiry := metav1.NewTime(time.Now().UTC().Add(userInvitationDefaultLifetime).Truncate(time.Second))
+		ui.Spec.ExpirationDate = &expiry
+	}
+
 	req, err := admission.RequestFromContext(ctx)
 	if err != nil {
 		userinvitationlog.Error(err, "failed to get admission request from context", "name", ui.GetName())
@@ -127,6 +142,7 @@ type UserInvitationValidator struct {
 	systemNamespace          string
 	assignableRolesNamespace string
 	emailDomains             *emaildomain.Verifier
+	emailLimits              invitationEmailLimiter
 }
 
 // ValidateCreate ensures the expiration date, if provided, is not already expired.
@@ -155,13 +171,7 @@ func (v *UserInvitationValidator) ValidateCreate(ctx context.Context, ui *iamv1a
 		))
 	}
 
-	// Ensure the expiration date is in the future
-	if ui.Spec.ExpirationDate != nil {
-		now := metav1.NewTime(time.Now().UTC())
-		if ui.Spec.ExpirationDate.Before(&now) {
-			errs = append(errs, field.Invalid(field.NewPath("spec").Child("expirationDate"), ui.Spec.ExpirationDate.String(), "expirationDate must be in the future"))
-		}
-	}
+	errs = append(errs, validateExpirationDate(ui.Spec.ExpirationDate)...)
 
 	// Ensure the ui OrganizationRef is in the organization's namespace
 	if fmt.Sprintf("organization-%s", ui.Spec.OrganizationRef.Name) != req.Namespace {
@@ -228,7 +238,10 @@ func (v *UserInvitationValidator) ValidateCreate(ctx context.Context, ui *iamv1a
 		return nil, errors.NewInvalid(iamv1alpha1.SchemeGroupVersion.WithKind("UserInvitation").GroupKind(), ui.Name, errs)
 	}
 
-	return nil, nil
+	if isEmailDomainOffer(ui) || slices.Contains(req.UserInfo.Groups, systemMastersGroup) {
+		return nil, nil
+	}
+	return nil, v.emailLimits.check(ctx, req.Namespace, ui)
 }
 
 func (v *UserInvitationValidator) ValidateUpdate(ctx context.Context, oldObj, newObj *iamv1alpha1.UserInvitation) (admission.Warnings, error) {
@@ -247,6 +260,10 @@ func (v *UserInvitationValidator) ValidateUpdate(ctx context.Context, oldObj, ne
 			newObj.Name,
 			field.ErrorList{field.Forbidden(field.NewPath("metadata", "labels"), "email domain offer labels cannot be changed")},
 		)
+	}
+
+	if errs := validateExpirationDateUpdate(oldObj.Spec.ExpirationDate, newObj.Spec.ExpirationDate); len(errs) > 0 {
+		return nil, errors.NewInvalid(iamv1alpha1.SchemeGroupVersion.WithKind("UserInvitation").GroupKind(), newObj.Name, errs)
 	}
 
 	if oldObj.Spec.State != newObj.Spec.State && !slices.Contains(req.UserInfo.Groups, systemMastersGroup) {
@@ -342,6 +359,35 @@ func (v *UserInvitationValidator) validateEmailDomainOfferAcceptance(ctx context
 		return invalid("this organization no longer has a verified Domain for " + domain + "; ask an owner for an invitation")
 	}
 	return nil
+}
+
+func validateExpirationDate(expiry *metav1.Time) field.ErrorList {
+	if expiry == nil {
+		return nil
+	}
+	path := field.NewPath("spec").Child("expirationDate")
+	now := time.Now().UTC()
+	if expiry.Time.Before(now) {
+		return field.ErrorList{field.Invalid(path, expiry.String(), "expirationDate must be in the future")}
+	}
+	if expiry.Time.After(now.Add(userInvitationMaxLifetime)) {
+		return field.ErrorList{field.Invalid(path, expiry.String(),
+			fmt.Sprintf("expirationDate must be within %d days from now", int(userInvitationMaxLifetime/(24*time.Hour))))}
+	}
+	return nil
+}
+
+func validateExpirationDateUpdate(oldExpiry, newExpiry *metav1.Time) field.ErrorList {
+	if newExpiry == nil {
+		if oldExpiry != nil {
+			return field.ErrorList{field.Forbidden(field.NewPath("spec").Child("expirationDate"), "expirationDate cannot be removed")}
+		}
+		return nil
+	}
+	if newExpiry.Equal(oldExpiry) {
+		return nil
+	}
+	return validateExpirationDate(newExpiry)
 }
 
 func isEmailDomainOffer(ui *iamv1alpha1.UserInvitation) bool {

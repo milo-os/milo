@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
 
+	agreementsv1alpha1webhook "go.miloapis.com/milo/internal/webhooks/agreements/v1alpha1"
 	iamv1alpha1webhook "go.miloapis.com/milo/internal/webhooks/iam/v1alpha1"
 	identityv1alpha1webhook "go.miloapis.com/milo/internal/webhooks/identity/v1alpha1"
 	notesv1alpha1webhook "go.miloapis.com/milo/internal/webhooks/notes/v1alpha1"
@@ -97,9 +98,6 @@ func registerCoreControlPlaneWebhooksWithoutNotes(mgr controllerruntime.Manager)
 	if err := iamv1alpha1webhook.SetupUserWebhooksWithManager(mgr, SystemNamespace, "iam-user-self-manage"); err != nil {
 		return fmt.Errorf("setting up user webhook: %w", err)
 	}
-	if err := iamv1alpha1webhook.SetupUserDeactivationWebhooksWithManager(mgr, SystemNamespace); err != nil {
-		return fmt.Errorf("setting up userdeactivation webhook: %w", err)
-	}
 	if err := iamv1alpha1webhook.SetupGroupMembershipWebhooksWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up groupmembership webhook: %w", err)
 	}
@@ -112,7 +110,12 @@ func registerCoreControlPlaneWebhooksWithoutNotes(mgr controllerruntime.Manager)
 	if err := notificationv1alpha1webhook.SetupEmailWebhooksWithManager(mgr); err != nil {
 		return fmt.Errorf("setting up email webhook: %w", err)
 	}
-	if err := iamv1alpha1webhook.SetupUserInvitationWebhooksWithManager(mgr, SystemNamespace, AssignableRolesNamespace); err != nil {
+	if err := iamv1alpha1webhook.SetupUserInvitationWebhooksWithManager(mgr, SystemNamespace, AssignableRolesNamespace, iamv1alpha1webhook.UserInvitationEmailLimits{
+		TemplateName:       UserInvitationEmailTemplate,
+		RecipientInterval:  UserInvitationEmailRecipientInterval,
+		OrganizationLimit:  UserInvitationEmailOrganizationLimit,
+		OrganizationWindow: UserInvitationEmailOrganizationWindow,
+	}); err != nil {
 		return fmt.Errorf("setting up user invitation webhook: %w", err)
 	}
 	if err := notificationv1alpha1webhook.SetupContactWebhooksWithManager(mgr); err != nil {
@@ -141,6 +144,15 @@ func registerCoreControlPlaneWebhooksWithoutNotes(mgr controllerruntime.Manager)
 	}
 	if err := iamv1alpha1webhook.SetupPolicyBindingWebhooksWithManager(mgr, AssignableRolesNamespace); err != nil {
 		return fmt.Errorf("setting up policybinding webhook: %w", err)
+	}
+	if err := agreementsv1alpha1webhook.SetupDocumentWebhooksWithManager(mgr); err != nil {
+		return fmt.Errorf("setting up document webhook: %w", err)
+	}
+	if err := agreementsv1alpha1webhook.SetupDocumentRevisionWebhooksWithManager(mgr); err != nil {
+		return fmt.Errorf("setting up documentrevision webhook: %w", err)
+	}
+	if err := agreementsv1alpha1webhook.SetupDocumentAcceptanceWebhooksWithManager(mgr, OrganizationOwnerRoleName, OrganizationOwnerRoleNamespace); err != nil {
+		return fmt.Errorf("setting up documentacceptance webhook: %w", err)
 	}
 	return nil
 }

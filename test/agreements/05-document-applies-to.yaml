@@ -1,0 +1,13 @@
+# Customer-specific documents aren't supported yet, so the server refuses any
+# document that sets appliesTo.
+apiVersion: agreements.miloapis.com/v1alpha1
+kind: Document
+metadata:
+  name: e2e-customer-terms
+spec:
+  title: E2E Customer Terms
+  documentType: TermsOfService
+  requiresAcceptance: true
+  appliesTo:
+    organizations:
+      - some-customer

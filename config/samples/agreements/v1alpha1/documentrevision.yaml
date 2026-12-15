@@ -1,0 +1,28 @@
+# A sample revision of the Terms of Service. Its spec can't change after
+# creation, and it can't be deleted, so create a revision only when its text
+# is final.
+apiVersion: agreements.miloapis.com/v1alpha1
+kind: DocumentRevision
+metadata:
+  name: terms-of-service-v1-0-0
+spec:
+  documentRef:
+    name: terms-of-service
+  version: v1.0.0
+  effectiveDate: "2026-12-01T00:00:00Z"
+  changesSummary: First version.
+  content:
+    format: Markdown
+    data: |
+      # Terms of Service
+
+      These sample terms show the shape of a revision. Replace them with your
+      platform's real terms in your deployment configuration.
+  expectedSubjectKinds:
+    - apiGroup: iam.miloapis.com
+      kind: User
+    - apiGroup: resourcemanager.miloapis.com
+      kind: Organization
+  expectedAccepterKinds:
+    - apiGroup: iam.miloapis.com
+      kind: User
