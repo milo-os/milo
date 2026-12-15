@@ -130,7 +130,7 @@ func (s *store) readKey(ctx context.Context, key string, withRevision bool) (*ro
 		rows, err = s.b.pool.Query(ctx, keySQL, s.project, key)
 	}
 	if err == nil {
-		current, live, err = collectKeys(rows)
+		current, live, err = s.b.collectKeys(rows)
 	}
 	observeOperation("get", start, err)
 	return live[key], current, err
@@ -171,7 +171,7 @@ func (s *store) Get(ctx context.Context, key string, opts storage.GetOptions, ou
 
 func (s *store) GetCurrentResourceVersion(ctx context.Context) (uint64, error) {
 	start := time.Now()
-	rev, err := currentRevision(ctx, s.b.pool, s.project)
+	rev, err := s.b.currentRevision(ctx, s.project)
 	observeOperation("revision", start, err)
 	return uint64(rev), err
 }
