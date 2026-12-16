@@ -216,6 +216,11 @@ func Open(ctx context.Context, dsn string, opts ...Option) (*Backend, error) {
 		pool.Close()
 		return nil, err
 	}
+	frozen, err := readFrozenRevision(ctx, pool)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
 	if o.kafka == nil {
 		if _, err := listFeedNodes(ctx, pool); err != nil {
 			pool.Close()
@@ -232,7 +237,7 @@ func Open(ctx context.Context, dsn string, opts ...Option) (*Backend, error) {
 	b.onClose(pool.Close)
 	poolMetrics.watch(pool)
 	b.onClose(func() { poolMetrics.forget(pool) })
-	b.hub = newHub(b.revTS, o.hub, floor)
+	b.hub = newHub(b.revTS, o.hub, frozen, floor)
 	var source changefeedSource
 	var balancer *feedBalancer
 	if o.kafka != nil {

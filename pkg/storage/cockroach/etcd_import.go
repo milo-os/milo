@@ -40,15 +40,21 @@ func withPool(ctx context.Context, dsn string, f func(*pgxpool.Pool) error) erro
 	return f(pool)
 }
 
-// ImportFromEtcd writes objects copied from etcd into the database at dsn,
-// keeping their revisions, then sets floor as every project's revision before
-// its first write. floor must be above every etcd revision a client can hold,
-// so that the API servers answer those revisions with 410 Gone. It refuses a
+// ImportFromEtcd writes objects copied from etcd at revision rev into the
+// database at dsn, keeping their revisions, then sets floor as every project's
+// revision before its first write. floor must be above every etcd revision a
+// client can hold, so that the API servers answer those revisions with 410
+// Gone. When frozen is set, every write but a Lease's stopped at rev for good,
+// and the API servers instead continue a watch from rev up to the floor from
+// the floor. It refuses a
 // database that API servers have written to or that an import has finished
 // in. An import that fails can run again, and the copy has to be compared with
 // etcd afterwards, since a retry with other objects leaves the first one's
 // behind.
-func ImportFromEtcd(ctx context.Context, dsn string, floor int64, objects iter.Seq2[Object, error]) error {
+func ImportFromEtcd(ctx context.Context, dsn string, rev, floor int64, frozen bool, objects iter.Seq2[Object, error]) error {
+	if rev <= 0 || rev >= floor {
+		return fmt.Errorf("the copied revision %d has to be from 1 to below the floor %d", rev, floor)
+	}
 	return withPool(ctx, dsn, func(pool *pgxpool.Pool) error {
 		if err := checkImportTarget(ctx, pool); err != nil {
 			return err
@@ -73,8 +79,8 @@ func ImportFromEtcd(ctx context.Context, dsn string, floor int64, objects iter.S
 				return err
 			case o.Key == "":
 				return fmt.Errorf("object in project %q has no key", o.Project)
-			case o.Revision <= 0 || o.Revision >= floor:
-				return fmt.Errorf("object %q in project %q has revision %d, outside 1 to the floor %d", o.Key, o.Project, o.Revision, floor)
+			case o.Revision <= 0 || o.Revision > rev:
+				return fmt.Errorf("object %q in project %q has revision %d, outside 1 to the copied revision %d", o.Key, o.Project, o.Revision, rev)
 			}
 			if o.Project != project || len(batch.keys) == importBatch || size+len(o.Key)+len(o.Value) > importBatchBytes {
 				if err := flush(); err != nil {
@@ -88,7 +94,8 @@ func ImportFromEtcd(ctx context.Context, dsn string, floor int64, objects iter.S
 		if err := flush(); err != nil {
 			return err
 		}
-		if _, err := pool.Exec(ctx, `INSERT INTO etcd_import_revision_floor VALUES ($1)`, floor); err != nil {
+		if _, err := pool.Exec(ctx, `INSERT INTO etcd_import_revision_floor (revision_before_first_write, frozen_revision) VALUES ($1, $2)`,
+			floor, frozenRevision(rev, frozen)); err != nil {
 			return fmt.Errorf("set the revision floor: %w", err)
 		}
 		return nil
@@ -330,6 +337,29 @@ func importedRevisionFloor(ctx context.Context, pool *pgxpool.Pool) (int64, bool
 	default:
 		return 0, false, nil
 	}
+}
+
+// frozenRevision is the frozen_revision an import at rev stores: rev when
+// writes stopped there for good, and NULL otherwise.
+func frozenRevision(rev int64, frozen bool) *int64 {
+	if !frozen {
+		return nil
+	}
+	return &rev
+}
+
+// readFrozenRevision returns the etcd revision an import copied at after
+// writes stopped for good, or 0 when no import set one.
+func readFrozenRevision(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
+	rows, _ := pool.Query(ctx, `SELECT COALESCE(frozen_revision, 0) FROM etcd_import_revision_floor`)
+	revs, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	switch {
+	case err != nil:
+		return 0, fmt.Errorf("read the frozen revision: %w", err)
+	case len(revs) == 1:
+		return revs[0], nil
+	}
+	return 0, nil
 }
 
 // readRevisionFloor returns every project's revision before its first write:

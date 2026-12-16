@@ -63,8 +63,8 @@ type Stores interface {
 	// ImportedFloor returns the floor an import set in the destination, and
 	// whether one did.
 	ImportedFloor(ctx context.Context) (int64, bool, error)
-	// Import copies the source's objects at rev into the destination, and
-	// sets floor.
+	// Import copies the source's objects at rev, where every write but a
+	// Lease's stopped for good, into the destination, and sets floor.
 	Import(ctx context.Context, rev, floor int64) error
 	// Compare returns how many objects the source holds at rev and each one
 	// the destination doesn't hold alike.

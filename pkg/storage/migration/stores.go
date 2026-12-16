@@ -42,7 +42,7 @@ func (s EtcdToCockroachDB) ImportedFloor(ctx context.Context) (int64, bool, erro
 }
 
 func (s EtcdToCockroachDB) Import(ctx context.Context, rev, floor int64) error {
-	return compacted(rev, cockroach.ImportFromEtcd(ctx, s.DSN, floor, ReadEtcd(ctx, s.Etcd, s.Layout, rev)))
+	return compacted(rev, cockroach.ImportFromEtcd(ctx, s.DSN, rev, floor, true, ReadEtcd(ctx, s.Etcd, s.Layout, rev)))
 }
 
 func (s EtcdToCockroachDB) Compare(ctx context.Context, rev int64) (int, []Difference, error) {

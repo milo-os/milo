@@ -147,8 +147,12 @@ func memoryHub() *hub { return memoryHubWith(defaultHubConfig()) }
 func memoryHubWith(config hubConfig) *hub { return memoryHubAt(config, initialRevision) }
 
 // memoryHubAt is memoryHubWith for a database whose projects start at floor.
-func memoryHubAt(config hubConfig, floor int64) *hub {
-	h := newHub(revisionTimestamps{c: cache.NewExpiring(), window: time.Minute}, config, floor)
+func memoryHubAt(config hubConfig, floor int64) *hub { return memoryHubFrozenAt(config, 0, floor) }
+
+// memoryHubFrozenAt is memoryHubAt for an import copied at frozen after writes
+// stopped there.
+func memoryHubFrozenAt(config hubConfig, frozen, floor int64) *hub {
+	h := newHub(revisionTimestamps{c: cache.NewExpiring(), window: time.Minute}, config, frozen, floor)
 	h.reset(nil)
 	return h
 }
@@ -271,6 +275,45 @@ func TestHubSkipsObjectsBelowTheFloor(t *testing.T) {
 	arrive(t, h, 1001, 1001)
 	require.Equal(t, int64(1001), (<-sub.in).rev)
 	require.Equal(t, 0, h.heldBackBytes)
+}
+
+// A watch resuming from a revision a client got from the source between the
+// freeze and the floor continues from the floor, as long as the hub holds
+// every write since the floor. Any other revision below the floor is gone.
+func TestHubContinuesWatchesFromTheFreeze(t *testing.T) {
+	const frozen, floor = 500, 1000
+	expired := func(t *testing.T, h *hub, from int64) {
+		t.Helper()
+		_, _, err := h.subscribe(t.Context(), everything, from)
+		require.True(t, apierrors.IsResourceExpired(err), "from %d: %v", from, err)
+	}
+
+	t.Run("from the freeze up to the floor", func(t *testing.T) {
+		for _, from := range []int64{frozen, frozen + 1, floor - 1} {
+			h := memoryHubFrozenAt(defaultHubConfig(), frozen, floor)
+			arrive(t, h, floor+1, floor+1)
+			released, sub := subscribe(t, h, everything, from)
+			require.Len(t, released, 1, "from %d", from)
+			require.Equal(t, int64(floor+1), released[0].rev)
+			arrive(t, h, floor+2, floor+2)
+			require.Equal(t, int64(floor+2), (<-sub.in).rev)
+		}
+	})
+
+	t.Run("before the freeze", func(t *testing.T) {
+		expired(t, memoryHubFrozenAt(defaultHubConfig(), frozen, floor), frozen-1)
+	})
+
+	t.Run("after the hub let go of the floor", func(t *testing.T) {
+		h := memoryHubFrozenAt(defaultHubConfig(), frozen, floor)
+		arrive(t, h, floor+1, floor+1)
+		h.tick(time.Now().Add(h.config.replay.window + time.Second))
+		expired(t, h, frozen)
+	})
+
+	t.Run("without a freeze", func(t *testing.T) {
+		expired(t, memoryHubAt(defaultHubConfig(), floor), frozen)
+	})
 }
 
 func TestHubResetEndsWatches(t *testing.T) {

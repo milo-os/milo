@@ -31,19 +31,19 @@ func TestImportFromEtcd(t *testing.T) {
 	t.Cleanup(drop)
 	require.NoError(t, Migrate(ctx, dsn))
 
-	const floor = 1000
+	const rev, floor = 500, 1000
 	imported := []Object{
 		{Key: "/pods/test-ns/s", Revision: 50, Value: storedPod(t, "/datum-core/pods/test-ns/s", "s")},
 		{Project: "copied", Key: "/pods/test-ns/a", Revision: 100, Value: storedPod(t, "/projects/copied/pods/test-ns/a", "a")},
 		{Project: "copied", Key: "/pods/test-ns/b", Revision: 205, Value: storedPod(t, "/projects/copied/pods/test-ns/b", "b")},
 	}
 	require.NoError(t, CheckImportTarget(ctx, dsn))
-	require.NoError(t, ImportFromEtcd(ctx, dsn, floor, seqOf(imported)))
-	require.ErrorContains(t, ImportFromEtcd(ctx, dsn, floor, seqOf(imported)), "already finished")
+	require.NoError(t, ImportFromEtcd(ctx, dsn, rev, floor, false, seqOf(imported)))
+	require.ErrorContains(t, ImportFromEtcd(ctx, dsn, rev, floor, true, seqOf(imported)), "already finished")
 	require.ErrorContains(t, CheckImportTarget(ctx, dsn), "already finished")
 	require.NoError(t, ResetImport(ctx, dsn))
 	require.NoError(t, CheckImportTarget(ctx, dsn), "a reset import leaves the database as before")
-	require.NoError(t, ImportFromEtcd(ctx, dsn, floor, seqOf(imported)))
+	require.NoError(t, ImportFromEtcd(ctx, dsn, rev, floor, true, seqOf(imported)))
 	var read []Object
 	for o, err := range ReadObjects(ctx, dsn) {
 		require.NoError(t, err)
@@ -58,6 +58,7 @@ func TestImportFromEtcd(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(b.Close)
 	require.NoError(t, b.hub.waitReady(ctx))
+	require.Equal(t, int64(rev), b.hub.frozen, "an import after writes stopped continues watches from its revision")
 	copied := newTestStore(t, b, keyBound(testConfig("copied"), "/projects/copied"))
 	shared := newTestStore(t, b, keyBound(testConfig(""), "/datum-core"))
 	fresh := newTestStore(t, b, testConfig("fresh"))
@@ -116,7 +117,7 @@ func TestImportFromEtcdSplitsALargeProject(t *testing.T) {
 	for i := range objects {
 		objects[i] = Object{Project: "dns", Key: fmt.Sprintf("/dnsrecordsets/ns/r%03d", i), Revision: int64(i + 1), Value: bytes.Repeat([]byte{byte(i)}, 100<<10)}
 	}
-	require.NoError(t, ImportFromEtcd(ctx, dsn, 1000, seqOf(objects)))
+	require.NoError(t, ImportFromEtcd(ctx, dsn, 500, 1000, false, seqOf(objects)))
 	var read []Object
 	for o, err := range ReadObjects(ctx, dsn) {
 		require.NoError(t, err)
@@ -134,7 +135,7 @@ func TestResetImportAfterLeaseWrites(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(drop)
 	require.NoError(t, Migrate(ctx, dsn))
-	require.NoError(t, ImportFromEtcd(ctx, dsn, 1000, seqOf([]Object{
+	require.NoError(t, ImportFromEtcd(ctx, dsn, 500, 1000, false, seqOf([]Object{
 		{Key: "/pods/test-ns/s", Revision: 50, Value: storedPod(t, "/datum-core/pods/test-ns/s", "s")},
 	})))
 
@@ -161,13 +162,13 @@ func TestWriteObjects(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(drop)
 	require.NoError(t, Migrate(ctx, dsn))
-	const floor = 1000
+	const rev, floor = 500, 1000
 	stored := func(name string) []byte {
 		data, err := runtime.Encode(testCodec(), &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"}})
 		require.NoError(t, err)
 		return append([]byte("test!"), data...)
 	}
-	require.NoError(t, ImportFromEtcd(ctx, dsn, floor, seqOf([]Object{
+	require.NoError(t, ImportFromEtcd(ctx, dsn, rev, floor, false, seqOf([]Object{
 		{Key: "/leases/ns/gone", Revision: 40, Value: stored("gone")},
 		{Key: "/leases/ns/l", Revision: 50, Value: stored("l")},
 		{Key: "/pods/ns/p", Revision: 60, Value: stored("p")},

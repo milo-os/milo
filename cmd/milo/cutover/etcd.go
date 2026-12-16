@@ -111,7 +111,7 @@ func newImportCommand() *cobra.Command {
 			}
 			defer c.Close()
 			floor := rev + buffer
-			if err := cockroach.ImportFromEtcd(cmd.Context(), read.dsn, floor, objects); err != nil {
+			if err := cockroach.ImportFromEtcd(cmd.Context(), read.dsn, rev, floor, false, objects); err != nil {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "imported the objects at etcd revision %d; every project's revisions continue from %d\n", rev, floor)

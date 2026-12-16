@@ -43,6 +43,10 @@ type hub struct {
 	revTS  revisionTimestamps
 	config hubConfig
 	floor  int64
+	// frozen is the etcd revision an import copied at after every write but
+	// a Lease's stopped for good, or 0. A watch from it up to the floor misses
+	// nothing by continuing from the floor.
+	frozen int64
 	ready  chan struct{}
 
 	mu            sync.Mutex
@@ -122,9 +126,10 @@ func (s *subscription) next(ctx context.Context) (*feedEvent, error) {
 
 // newHub returns a hub whose projects start at floor until their first write.
 // Objects imported from etcd sit below the floor, so a feed that replays the
-// import releases none of them.
-func newHub(revTS revisionTimestamps, config hubConfig, floor int64) *hub {
-	return &hub{revTS: revTS, config: config, floor: floor, ready: make(chan struct{}), projects: map[string]*projectStream{}}
+// import releases none of them. A watch from frozen up to the floor continues
+// from the floor, and frozen 0 continues none.
+func newHub(revTS revisionTimestamps, config hubConfig, frozen, floor int64) *hub {
+	return &hub{revTS: revTS, config: config, floor: floor, frozen: frozen, ready: make(chan struct{}), projects: map[string]*projectStream{}}
 }
 
 // reset implements feedHandler. Open watches end with 410 Gone, because the
@@ -308,6 +313,11 @@ func (h *hub) subscribe(ctx context.Context, target watchTarget, from int64) ([]
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	t := h.projectLocked(target.project)
+	if h.frozen > 0 && h.frozen <= from && from < h.floor && t.seq.oldest() <= h.floor {
+		// The client saw the source at or after the freeze, so it holds the
+		// imported state, and the hub still holds every write since.
+		from = h.floor
+	}
 	switch {
 	case from < t.seq.oldest():
 		return nil, nil, apierrors.NewResourceExpired(fmt.Sprintf("too old resource version: %d (%d)", from, t.seq.oldest()))
