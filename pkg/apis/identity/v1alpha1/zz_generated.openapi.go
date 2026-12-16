@@ -723,6 +723,12 @@ func schema_pkg_apis_identity_v1alpha1_SessionStatus(ref common.ReferenceCallbac
 							Ref:         ref(v1.Time{}.OpenAPIModelName()),
 						},
 					},
+					"expiresAt": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ExpiresAt is when the provider will end this session (e.g. Zitadel expiration_date). Unset when the provider reports none.",
+							Ref:         ref(v1.Time{}.OpenAPIModelName()),
+						},
+					},
 					"userAgent": {
 						SchemaProps: spec.SchemaProps{
 							Description: "UserAgent is the client User-Agent string for this session, if the provider supplies it.",
