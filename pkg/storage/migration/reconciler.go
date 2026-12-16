@@ -108,8 +108,8 @@ type StorageMigrationReconciler struct {
 	// ServerPoll is how soon the reconciler looks at the servers again while
 	// they aren't where a phase needs them.
 	ServerPoll time.Duration
-	// SourceWatchHold is how long after writes stop Drain starts stopping
-	// the source's servers. Their watches stay open until the servers'
+	// SourceWatchHold is how long after writes stop Switch starts, and with
+	// it Drain stopping the source's servers. Their watches stay open until the servers'
 	// shutdown delay ends, and a watcher learns the source's last revision
 	// only from its next bookmark, which an etcd-backed server sends about
 	// once a minute. A watcher that closes first resumes too far back for
@@ -639,6 +639,14 @@ func (r *StorageMigrationReconciler) start(ctx context.Context, m *infrav1alpha1
 // Drain, and a leader still on them can't renew.
 func (r *StorageMigrationReconciler) switchServers(ctx context.Context, m *infrav1alpha1.StorageMigration) (time.Duration, error) {
 	key := client.ObjectKeyFromObject(m)
+	// The hold comes before Lease writes move, so watches on the source's
+	// servers miss none of them.
+	if c := meta.FindStatusCondition(m.Status.Conditions, string(infrav1alpha1.PhaseReadOnly)); c != nil && m.Status.SourceMode != infrav1alpha1.StorageModeReadOnly {
+		if wait := time.Until(c.LastTransitionTime.Add(r.SourceWatchHold)); wait > 0 {
+			klog.V(2).InfoS("Holding the source's watches open until each had a bookmark", "wait", wait)
+			return wait, nil
+		}
+	}
 	if err := r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
 		m.Status.SourceMode = infrav1alpha1.StorageModeReadOnly
 	}); err != nil {
@@ -739,12 +747,6 @@ func (r *StorageMigrationReconciler) drain(ctx context.Context, m *infrav1alpha1
 	source, _, err := r.deployments(ctx, m)
 	if err != nil {
 		return 0, err
-	}
-	if c := meta.FindStatusCondition(m.Status.Conditions, string(infrav1alpha1.PhaseReadOnly)); c != nil && ptr.Deref(source.Spec.Replicas, 1) > 0 {
-		if wait := time.Until(c.LastTransitionTime.Add(r.SourceWatchHold)); wait > 0 {
-			klog.V(2).InfoS("Holding the source's watches open until each had a bookmark", "wait", wait)
-			return wait, nil
-		}
 	}
 	if err := r.scale(ctx, source, 0); err != nil {
 		return 0, err

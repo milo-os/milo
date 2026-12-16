@@ -547,23 +547,25 @@ func TestReconcileDrainWaitsForTheSourceToStopListening(t *testing.T) {
 	require.True(t, done(f.get(t), infrav1alpha1.PhaseDrain))
 }
 
-// Drain leaves the source's servers running until SourceWatchHold after
-// writes stopped, so each of their watches gets a bookmark first.
-func TestReconcileDrainHoldsTheSourcesWatches(t *testing.T) {
-	f := newFixture(t, doneThrough(infrav1alpha1.PhaseSwitch))
+// Switch waits until SourceWatchHold after writes stopped, so watches on the
+// source's servers get a bookmark before Lease writes move and the servers
+// stop.
+func TestReconcileSwitchHoldsTheSourcesWatches(t *testing.T) {
+	f := newFixture(t, doneThrough(infrav1alpha1.PhaseStart))
 	f.r.SourceWatchHold = time.Hour
 	res, err := f.reconcile(t)
 	require.NoError(t, err)
 	require.Greater(t, res.RequeueAfter, 59*time.Minute)
-	require.Equal(t, int32(3), *f.deployment(t, sourceServers).Spec.Replicas)
-
 	m := f.get(t)
+	require.False(t, done(m, infrav1alpha1.PhaseSwitch))
+	require.NotEqual(t, infrav1alpha1.StorageModeReadOnly, m.Status.SourceMode, "Lease writes stay on the source")
+
 	c := meta.FindStatusCondition(m.Status.Conditions, string(infrav1alpha1.PhaseReadOnly))
 	c.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
 	require.NoError(t, f.client.Status().Update(t.Context(), m))
 	_, err = f.reconcile(t)
 	require.NoError(t, err)
-	require.Equal(t, int32(0), *f.deployment(t, sourceServers).Spec.Replicas)
+	require.Equal(t, infrav1alpha1.StorageModeReadOnly, f.get(t).Status.SourceMode)
 }
 
 // Finish waits for the source's servers to exit, since they serve watches

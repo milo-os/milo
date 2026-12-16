@@ -109,7 +109,7 @@ func newRunCommand() *cobra.Command {
 	infraCluster.AddFlags(cmd.Flags())
 	cmd.Flags().StringVar(&storageMigration, "storage-migration", "", "The StorageMigration to run, as <namespace>/<name>, in the infrastructure cluster.")
 	addDSNFlag(cmd.Flags(), &dsn)
-	cmd.Flags().DurationVar(&sourceWatchHold, "source-watch-hold", sourceWatchHold, "How long after writes stop Drain starts stopping the source's servers. "+
+	cmd.Flags().DurationVar(&sourceWatchHold, "source-watch-hold", sourceWatchHold, "How long after writes stop Switch starts, and with it Drain stopping the source's servers. "+
 		"With their 10s shutdown delay, their watches stay open over a minute, so each gets a bookmark at the source's last revision and a move to CockroachDB resumes it rather than listing again.")
 	cmd.Flags().IntVar(&metricsPort, "metrics-port", metricsPort, "The API servers' secure port, where each pod serves /metrics.")
 	metrics.add(cmd.Flags())
