@@ -312,22 +312,43 @@ func startCompactorOnce(c storagebackend.TransportConfig, interval time.Duration
 	}, nil
 }
 
-// RequestProgress asks etcd to send every watch of the shared clients its
-// current revision. A watch cache moves its revision only on its own
-// resource's events and on these, so after a request its bookmarks carry a
-// revision at least as new as the request, however quiet its resource.
+// storeWatchers are the watchers of the live stores, each with the watch
+// streams of its store's watches.
+var (
+	storeWatchersMu sync.Mutex
+	storeWatchers   = map[clientv3.Watcher]struct{}{}
+)
+
+func addStoreWatcher(w clientv3.Watcher) {
+	storeWatchersMu.Lock()
+	defer storeWatchersMu.Unlock()
+	storeWatchers[w] = struct{}{}
+}
+
+func removeStoreWatcher(w clientv3.Watcher) {
+	storeWatchersMu.Lock()
+	defer storeWatchersMu.Unlock()
+	delete(storeWatchers, w)
+}
+
+// RequestProgress asks etcd to send every store's watches its current
+// revision. A watch cache moves its revision only on its own resource's
+// events and on these, so after a request its bookmarks carry a revision at
+// least as new as the request, however quiet its resource. A request reaches
+// only the streams of the watcher it goes through, and each store has its own.
 func RequestProgress(ctx context.Context) error {
-	clientsMu.Lock()
-	var pool []*kubernetes.Client
-	for _, rc := range clients {
-		pool = append(pool, rc.clients...)
+	storeWatchersMu.Lock()
+	watchers := make([]clientv3.Watcher, 0, len(storeWatchers))
+	for w := range storeWatchers {
+		watchers = append(watchers, w)
 	}
-	clientsMu.Unlock()
+	storeWatchersMu.Unlock()
+	// Watches open with WithRequireLeader, as etcd3's store does, and a request
+	// reaches the streams whose context metadata it shares.
+	ctx = clientv3.WithRequireLeader(ctx)
 	var errs []error
-	for _, c := range pool {
-		// Watches open with WithRequireLeader, as etcd3's store does, and a
-		// request reaches the watches whose context metadata it shares.
-		errs = append(errs, c.RequestProgress(clientv3.WithRequireLeader(ctx)))
+	for _, w := range watchers {
+		errs = append(errs, w.RequestProgress(ctx))
 	}
 	return errors.Join(errs...)
 }

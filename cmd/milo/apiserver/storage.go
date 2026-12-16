@@ -168,35 +168,45 @@ func (o storageOptions) followStorageMigration(ctx context.Context, guard *stora
 	}
 	klog.InfoS("Following the storage mode of a StorageMigration", "storageMigration", o.migration, "storage", t, "mode", guard.Mode())
 	if t == infrav1alpha1.StorageTypeEtcd {
-		go requestProgressWhileReadOnly(ctx, guard, readOnlyProgressInterval)
+		go requestProgressWhileReadOnly(ctx, guard, readOnlyProgressInterval, readOnlyProgressRounds, etcdshared.RequestProgress)
 	}
 	return nil
 }
 
-// readOnlyProgressInterval is how often a read-only etcd-backed server asks
-// etcd for its watches' progress. Watch caches bookmark their watchers about
-// once a minute, and a move drains a server's watches a minute or more after
-// the freeze, so most bookmarks before the drain carry a revision past it.
-const readOnlyProgressInterval = 5 * time.Second
+// A read-only etcd-backed server asks etcd for its watches' progress
+// readOnlyProgressRounds times, readOnlyProgressInterval apart. A move records
+// the freeze revision within seconds of making servers read-only, and watch
+// caches bookmark their watchers about once a minute, so watches drained a
+// minute or more after the freeze carry a revision past it. Each round sends
+// one request per watch cache.
+const (
+	readOnlyProgressInterval = 10 * time.Second
+	readOnlyProgressRounds   = 3
+)
 
-// requestProgressWhileReadOnly asks etcd for the progress of every watch each
-// interval while guard is read-only, until ctx ends. A quiet resource's watch
+// requestProgressWhileReadOnly calls request rounds times, interval apart,
+// each time guard turns read-only, until ctx ends. A quiet resource's watch
 // cache otherwise keeps a revision from before the freeze, and its watchers
 // resume on the destination from below it and relist.
-func requestProgressWhileReadOnly(ctx context.Context, guard *storagemode.Guard, interval time.Duration) {
+func requestProgressWhileReadOnly(ctx context.Context, guard *storagemode.Guard, interval time.Duration, rounds int,
+	request func(context.Context) error) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	done := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
-		if !guard.ReadOnly() {
-			continue
-		}
-		if err := etcdshared.RequestProgress(ctx); err != nil && ctx.Err() == nil {
-			klog.ErrorS(err, "Asking etcd for the progress of the watches")
+		switch {
+		case !guard.ReadOnly():
+			done = 0
+		case done < rounds:
+			done++
+			if err := request(ctx); err != nil && ctx.Err() == nil {
+				klog.ErrorS(err, "Asking etcd for the progress of the watches")
+			}
 		}
 	}
 }
