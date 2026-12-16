@@ -618,3 +618,62 @@ func TestIsRetryable_ContextErrors(t *testing.T) {
 
 // compile-time “uses” to avoid import pruning during refactors
 var _ = identityv1alpha1.SessionList{}
+
+// newStaticProvider starts a TLS backend that answers list requests with
+// listBody and get requests with getBody.
+func newStaticProvider(t *testing.T, listBody, getBody string) (*DynamicProvider, authuser.Info, context.Context) {
+	t.Helper()
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/sessions") {
+			_, _ = w.Write([]byte(listBody))
+			return
+		}
+		_, _ = w.Write([]byte(getBody))
+	}))
+	t.Cleanup(ts.Close)
+
+	caFile, err := writePEM(t.TempDir(), "ca.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ts.Certificate().Raw}))
+	if err != nil {
+		t.Fatalf("writePEM: %v", err)
+	}
+	dp, err := NewDynamicProvider(Config{ProviderURL: ts.URL, CAFile: caFile})
+	if err != nil {
+		t.Fatalf("NewDynamicProvider: %v", err)
+	}
+	u := &authuser.DefaultInfo{Name: "x"}
+	return dp, u, apirequest.WithUser(context.Background(), u)
+}
+
+func TestSessionCalls_KeepExpiresAt(t *testing.T) {
+	const withExpiry = `{"apiVersion":"identity.miloapis.com/v1alpha1","kind":"Session","metadata":{"name":"s1"},` +
+		`"status":{"userUID":"u1","provider":"zitadel","createdAt":"2026-12-01T10:00:00Z","expiresAt":"2026-12-01T22:00:00Z"}}`
+	const withoutExpiry = `{"apiVersion":"identity.miloapis.com/v1alpha1","kind":"Session","metadata":{"name":"s2"},` +
+		`"status":{"userUID":"u1","provider":"zitadel","createdAt":"2026-12-01T10:00:00Z"}}`
+	list := `{"apiVersion":"identity.miloapis.com/v1alpha1","kind":"SessionList","items":[` + withExpiry + `,` + withoutExpiry + `]}`
+
+	dp, u, ctx := newStaticProvider(t, list, withExpiry)
+	want := time.Date(2026, 12, 1, 22, 0, 0, 0, time.UTC)
+
+	got, err := dp.ListSessions(ctx, u, nil)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(got.Items) != 2 {
+		t.Fatalf("expected 2 sessions, got %d", len(got.Items))
+	}
+	if exp := got.Items[0].Status.ExpiresAt; exp == nil || !exp.Time.Equal(want) {
+		t.Errorf("list: expiresAt = %v, want %v", exp, want)
+	}
+	if exp := got.Items[1].Status.ExpiresAt; exp != nil {
+		t.Errorf("list: expiresAt = %v, want unset", exp)
+	}
+
+	one, err := dp.GetSession(ctx, u, "s1")
+	if err != nil {
+		t.Fatalf("GetSession: %v", err)
+	}
+	if exp := one.Status.ExpiresAt; exp == nil || !exp.Time.Equal(want) {
+		t.Errorf("get: expiresAt = %v, want %v", exp, want)
+	}
+}

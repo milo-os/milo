@@ -33,6 +33,10 @@ type SessionStatus struct {
 	// LastUpdatedAt is the last time the provider updated this session (e.g. Zitadel change_date).
 	LastUpdatedAt *metav1.Time `json:"lastUpdatedAt,omitempty"`
 
+	// ExpiresAt is when the provider will end this session (e.g. Zitadel expiration_date).
+	// Unset when the provider reports none.
+	ExpiresAt *metav1.Time `json:"expiresAt,omitempty"`
+
 	// UserAgent is the client User-Agent string for this session, if the provider supplies it.
 	UserAgent string `json:"userAgent,omitempty"`
 }
