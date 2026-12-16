@@ -36,7 +36,7 @@ func newRunCommand() *cobra.Command {
 	var storageMigration, dsn string
 	var metrics metricsFlags
 	metricsPort := 6443
-	serverPoll := 2 * time.Second
+	serverPoll := 500 * time.Millisecond
 	raise := defaultRaiseFlags()
 	cmd := &cobra.Command{
 		Use:   "run",
