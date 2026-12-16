@@ -108,6 +108,13 @@ type StorageMigrationReconciler struct {
 	// ServerPoll is how soon the reconciler looks at the servers again while
 	// they aren't where a phase needs them.
 	ServerPoll time.Duration
+	// SourceWatchHold is how long after writes stop Drain starts stopping
+	// the source's servers. Their watches stay open until the servers'
+	// shutdown delay ends, and a watcher learns the source's last revision
+	// only from its next bookmark, which an etcd-backed server sends about
+	// once a minute. A watcher that closes first resumes too far back for
+	// CockroachDB and lists again.
+	SourceWatchHold time.Duration
 	// Done is called once every phase is done.
 	Done func()
 }
@@ -732,6 +739,12 @@ func (r *StorageMigrationReconciler) drain(ctx context.Context, m *infrav1alpha1
 	source, _, err := r.deployments(ctx, m)
 	if err != nil {
 		return 0, err
+	}
+	if c := meta.FindStatusCondition(m.Status.Conditions, string(infrav1alpha1.PhaseReadOnly)); c != nil && ptr.Deref(source.Spec.Replicas, 1) > 0 {
+		if wait := time.Until(c.LastTransitionTime.Add(r.SourceWatchHold)); wait > 0 {
+			klog.V(2).InfoS("Holding the source's watches open until each had a bookmark", "wait", wait)
+			return wait, nil
+		}
 	}
 	if err := r.scale(ctx, source, 0); err != nil {
 		return 0, err

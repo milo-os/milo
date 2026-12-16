@@ -37,6 +37,7 @@ func newRunCommand() *cobra.Command {
 	var metrics metricsFlags
 	metricsPort := 6443
 	serverPoll := 500 * time.Millisecond
+	sourceWatchHold := 55 * time.Second
 	raise := defaultRaiseFlags()
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -82,13 +83,14 @@ func newRunCommand() *cobra.Command {
 			ctx, done := context.WithCancel(cmd.Context())
 			defer done()
 			r := &migration.StorageMigrationReconciler{
-				Reader:     mgr.GetAPIReader(),
-				Client:     mgr.GetClient(),
-				Stores:     stores,
-				EtcdLayout: layout,
-				Servers:    migration.PodServers{Reader: mgr.GetAPIReader(), Port: metricsPort, Client: metricsClient, Token: token},
-				ServerPoll: serverPoll,
-				Done:       done,
+				Reader:          mgr.GetAPIReader(),
+				Client:          mgr.GetClient(),
+				Stores:          stores,
+				EtcdLayout:      layout,
+				Servers:         migration.PodServers{Reader: mgr.GetAPIReader(), Port: metricsPort, Client: metricsClient, Token: token},
+				ServerPoll:      serverPoll,
+				SourceWatchHold: sourceWatchHold,
+				Done:            done,
 			}
 			if err := r.SetupWithManager(mgr); err != nil {
 				return err
@@ -107,6 +109,8 @@ func newRunCommand() *cobra.Command {
 	infraCluster.AddFlags(cmd.Flags())
 	cmd.Flags().StringVar(&storageMigration, "storage-migration", "", "The StorageMigration to run, as <namespace>/<name>, in the infrastructure cluster.")
 	addDSNFlag(cmd.Flags(), &dsn)
+	cmd.Flags().DurationVar(&sourceWatchHold, "source-watch-hold", sourceWatchHold, "How long after writes stop Drain starts stopping the source's servers. "+
+		"With their 10s shutdown delay, their watches stay open over a minute, so each gets a bookmark at the source's last revision and a move to CockroachDB resumes it rather than listing again.")
 	cmd.Flags().IntVar(&metricsPort, "metrics-port", metricsPort, "The API servers' secure port, where each pod serves /metrics.")
 	metrics.add(cmd.Flags())
 	raise.add(cmd.Flags())

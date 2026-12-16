@@ -547,6 +547,25 @@ func TestReconcileDrainWaitsForTheSourceToStopListening(t *testing.T) {
 	require.True(t, done(f.get(t), infrav1alpha1.PhaseDrain))
 }
 
+// Drain leaves the source's servers running until SourceWatchHold after
+// writes stopped, so each of their watches gets a bookmark first.
+func TestReconcileDrainHoldsTheSourcesWatches(t *testing.T) {
+	f := newFixture(t, doneThrough(infrav1alpha1.PhaseSwitch))
+	f.r.SourceWatchHold = time.Hour
+	res, err := f.reconcile(t)
+	require.NoError(t, err)
+	require.Greater(t, res.RequeueAfter, 59*time.Minute)
+	require.Equal(t, int32(3), *f.deployment(t, sourceServers).Spec.Replicas)
+
+	m := f.get(t)
+	c := meta.FindStatusCondition(m.Status.Conditions, string(infrav1alpha1.PhaseReadOnly))
+	c.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
+	require.NoError(t, f.client.Status().Update(t.Context(), m))
+	_, err = f.reconcile(t)
+	require.NoError(t, err)
+	require.Equal(t, int32(0), *f.deployment(t, sourceServers).Spec.Replicas)
+}
+
 // Finish waits for the source's servers to exit, since they serve watches
 // from the source's objects it removes.
 func TestReconcileFinishWaitsForTheSourceToExit(t *testing.T) {
