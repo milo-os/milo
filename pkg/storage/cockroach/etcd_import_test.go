@@ -3,6 +3,7 @@ package cockroach
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"slices"
@@ -118,6 +119,51 @@ func TestImportFromEtcdSplitsALargeProject(t *testing.T) {
 		objects[i] = Object{Project: "dns", Key: fmt.Sprintf("/dnsrecordsets/ns/r%03d", i), Revision: int64(i + 1), Value: bytes.Repeat([]byte{byte(i)}, 100<<10)}
 	}
 	require.NoError(t, ImportFromEtcd(ctx, dsn, 500, 1000, false, seqOf(objects)))
+	var read []Object
+	for o, err := range ReadObjects(ctx, dsn) {
+		require.NoError(t, err)
+		read = append(read, o)
+	}
+	require.Equal(t, objects, read)
+}
+
+// Many projects, each split over batches, import whole while the batches
+// land out of order; a read that fails partway leaves no floor, so the import
+// runs again.
+func TestImportFromEtcdManyBatches(t *testing.T) {
+	ctx := t.Context()
+	testBackend(t)
+	dsn, drop, err := createDatabase(ctx, baseDSN, fmt.Sprintf("milo_import_many_test_%d", time.Now().UnixNano()))
+	require.NoError(t, err)
+	t.Cleanup(drop)
+	require.NoError(t, Migrate(ctx, dsn))
+
+	var objects []Object
+	for p := range 3 * importWriters {
+		for i := range importBatch + 10 {
+			objects = append(objects, Object{Project: fmt.Sprintf("p%02d", p), Key: fmt.Sprintf("/configmaps/ns/c%04d", i),
+				Revision: int64(len(objects) + 1), Value: []byte{byte(i)}})
+		}
+	}
+	rev := int64(len(objects))
+
+	failing := func(yield func(Object, error) bool) {
+		for i, o := range objects {
+			if i == len(objects)/2 {
+				yield(Object{}, errors.New("etcd went away"))
+				return
+			}
+			if !yield(o, nil) {
+				return
+			}
+		}
+	}
+	require.ErrorContains(t, ImportFromEtcd(ctx, dsn, rev, rev+1000, true, failing), "etcd went away")
+	_, imported, err := ImportedRevisionFloor(ctx, dsn)
+	require.NoError(t, err)
+	require.False(t, imported, "a failed import sets no floor")
+
+	require.NoError(t, ImportFromEtcd(ctx, dsn, rev, rev+1000, true, seqOf(objects)))
 	var read []Object
 	for o, err := range ReadObjects(ctx, dsn) {
 		require.NoError(t, err)

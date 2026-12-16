@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/sync/errgroup"
 )
 
 // An Object is a live object as the storage keeps it: its project, "" for
@@ -32,7 +33,18 @@ const (
 
 // withPool connects to the database at dsn for the length of f.
 func withPool(ctx context.Context, dsn string, f func(*pgxpool.Pool) error) error {
-	pool, err := pgxpool.New(ctx, dsn)
+	return withPoolOf(ctx, dsn, 0, f)
+}
+
+// withPoolOf is withPool with at least conns connections, or pgxpool's
+// default when conns is 0.
+func withPoolOf(ctx context.Context, dsn string, conns int32, f func(*pgxpool.Pool) error) error {
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		return fmt.Errorf("parse the cockroachdb address: %w", err)
+	}
+	cfg.MaxConns = max(cfg.MaxConns, conns)
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return fmt.Errorf("connect to cockroachdb: %w", err)
 	}
@@ -55,22 +67,61 @@ func ImportFromEtcd(ctx context.Context, dsn string, rev, floor int64, frozen bo
 	if rev <= 0 || rev >= floor {
 		return fmt.Errorf("the copied revision %d has to be from 1 to below the floor %d", rev, floor)
 	}
-	return withPool(ctx, dsn, func(pool *pgxpool.Pool) error {
+	return withPoolOf(ctx, dsn, importWriters, func(pool *pgxpool.Pool) error {
 		if err := checkImportTarget(ctx, pool); err != nil {
 			return err
 		}
-		var batch upsertRows
-		var project string
+		if err := importObjects(ctx, pool, rev, objects); err != nil {
+			return err
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO etcd_import_revision_floor (revision_before_first_write, frozen_revision) VALUES ($1, $2)`,
+			floor, frozenRevision(rev, frozen)); err != nil {
+			return fmt.Errorf("set the revision floor: %w", err)
+		}
+		return nil
+	})
+}
+
+// importWriters is how many import statements run at once. Each waits on a
+// replicated write, so they overlap rather than queue.
+const importWriters = 8
+
+// importBatchOf is one import statement's objects, all of one project.
+type importBatchOf struct {
+	project string
+	rows    upsertRows
+}
+
+// importObjects writes objects in batches, importWriters statements at a time,
+// while it reads them. Objects come from one etcd revision, so no key appears
+// twice and the batches can land in any order.
+func importObjects(ctx context.Context, pool *pgxpool.Pool, rev int64, objects iter.Seq2[Object, error]) error {
+	g, ctx := errgroup.WithContext(ctx)
+	batches := make(chan importBatchOf, importWriters)
+	for range importWriters {
+		g.Go(func() error {
+			for b := range batches {
+				if _, err := pool.Exec(ctx, importSQL, b.project, b.rows.keys, b.rows.revs, b.rows.values); err != nil {
+					return fmt.Errorf("import objects of project %q: %w", b.project, err)
+				}
+			}
+			return nil
+		})
+	}
+	g.Go(func() error {
+		defer close(batches)
+		var batch importBatchOf
 		var size int
-		flush := func() error {
-			if len(batch.keys) == 0 {
+		send := func() error {
+			if len(batch.rows.keys) == 0 {
 				return nil
 			}
-			_, err := pool.Exec(ctx, importSQL, project, batch.keys, batch.revs, batch.values)
-			batch, size = upsertRows{}, 0
-			if err != nil {
-				return fmt.Errorf("import objects of project %q: %w", project, err)
+			select {
+			case batches <- batch:
+			case <-ctx.Done():
+				return ctx.Err()
 			}
+			batch, size = importBatchOf{}, 0
 			return nil
 		}
 		for o, err := range objects {
@@ -82,24 +133,18 @@ func ImportFromEtcd(ctx context.Context, dsn string, rev, floor int64, frozen bo
 			case o.Revision <= 0 || o.Revision > rev:
 				return fmt.Errorf("object %q in project %q has revision %d, outside 1 to the copied revision %d", o.Key, o.Project, o.Revision, rev)
 			}
-			if o.Project != project || len(batch.keys) == importBatch || size+len(o.Key)+len(o.Value) > importBatchBytes {
-				if err := flush(); err != nil {
+			if o.Project != batch.project || len(batch.rows.keys) == importBatch || size+len(o.Key)+len(o.Value) > importBatchBytes {
+				if err := send(); err != nil {
 					return err
 				}
-				project = o.Project
+				batch.project = o.Project
 			}
-			batch.add(o.Key, o.Revision, false, o.Value)
+			batch.rows.add(o.Key, o.Revision, false, o.Value)
 			size += len(o.Key) + len(o.Value)
 		}
-		if err := flush(); err != nil {
-			return err
-		}
-		if _, err := pool.Exec(ctx, `INSERT INTO etcd_import_revision_floor (revision_before_first_write, frozen_revision) VALUES ($1, $2)`,
-			floor, frozenRevision(rev, frozen)); err != nil {
-			return fmt.Errorf("set the revision floor: %w", err)
-		}
-		return nil
+		return send()
 	})
+	return g.Wait()
 }
 
 // CheckImportTarget fails unless the database at dsn is one an import from

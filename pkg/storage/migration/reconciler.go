@@ -333,7 +333,8 @@ func (r *StorageMigrationReconciler) run(ctx context.Context, m *infrav1alpha1.S
 	case infrav1alpha1.PhaseReadOnly:
 		return waitFor(r.readOnly(ctx, m))
 	case infrav1alpha1.PhaseCopy:
-		return outcome{}, r.copy(ctx, m)
+		message, err := r.copy(ctx, m)
+		return outcome{message: message}, err
 	case infrav1alpha1.PhaseStart:
 		return waitFor(r.start(ctx, m))
 	case infrav1alpha1.PhaseSwitch:
@@ -519,20 +520,20 @@ func (r *StorageMigrationReconciler) readOnlyServers(ctx context.Context, m *inf
 // set the floor, then compares the copy. It never imports twice: a copy that
 // doesn't match stops the move for an operator. A copy still under way at the
 // CopyTimeout is canceled, and the move then aborts.
-func (r *StorageMigrationReconciler) copy(ctx context.Context, m *infrav1alpha1.StorageMigration) error {
+func (r *StorageMigrationReconciler) copy(ctx context.Context, m *infrav1alpha1.StorageMigration) (string, error) {
 	rev := m.Status.Revision
 	if rev == 0 {
-		return needsOperator("no revision recorded to copy at")
+		return "", needsOperator("no revision recorded to copy at")
 	}
 	key := client.ObjectKeyFromObject(m)
 	if c := meta.FindStatusCondition(m.Status.Conditions, string(infrav1alpha1.PhaseCopy)); c == nil || c.Status != metav1.ConditionUnknown {
 		if err := r.setCondition(ctx, key, string(infrav1alpha1.PhaseCopy), metav1.ConditionUnknown,
 			"Copying", fmt.Sprintf("Copying the source at revision %d", rev)); err != nil {
-			return err
+			return "", err
 		}
 		var err error
 		if m, err = r.get(ctx, key); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if deadline, ok := phaseDeadline(m, infrav1alpha1.PhaseCopy, m.Spec.CopyTimeout.Duration); ok {
@@ -542,20 +543,25 @@ func (r *StorageMigrationReconciler) copy(ctx context.Context, m *infrav1alpha1.
 	}
 	floor := rev + m.Spec.RevisionBuffer
 	existing, imported, err := r.Stores.ImportedFloor(ctx)
+	start := time.Now()
 	switch {
 	case err != nil:
-		return err
+		return "", err
 	case imported && existing != floor:
-		return needsOperator("the destination holds floor %d from another import, and this move's is %d", existing, floor)
+		return "", needsOperator("the destination holds floor %d from another import, and this move's is %d", existing, floor)
 	case !imported:
 		if err := r.Stores.Import(ctx, rev, floor); err != nil {
-			return err
+			return "", err
 		}
 	}
-	if err := r.compare(ctx, rev); err != nil {
-		return err
+	copied := time.Since(start)
+	n, err := r.compare(ctx, rev)
+	if err != nil {
+		return "", err
 	}
-	return r.updateStatus(ctx, client.ObjectKeyFromObject(m), func(m *infrav1alpha1.StorageMigration) {
+	message := fmt.Sprintf("Copied in %s and compared %d objects in %s", copied.Round(100*time.Millisecond), n,
+		(time.Since(start) - copied).Round(100*time.Millisecond))
+	return message, r.updateStatus(ctx, client.ObjectKeyFromObject(m), func(m *infrav1alpha1.StorageMigration) {
 		m.Status.RevisionFloor = floor
 	})
 }
@@ -812,7 +818,8 @@ func (r *StorageMigrationReconciler) check(ctx context.Context, m *infrav1alpha1
 	if rev >= m.Status.RevisionFloor {
 		return needsOperator("the source's revision %d reached the floor %d", rev, m.Status.RevisionFloor)
 	}
-	return r.compare(ctx, rev)
+	_, err = r.compare(ctx, rev)
+	return err
 }
 
 // allowWrites makes the destination read-write, and waits until its servers
@@ -829,20 +836,20 @@ func (r *StorageMigrationReconciler) allowWrites(ctx context.Context, m *infrav1
 // maxReportedDifferences is how many differences a failure names.
 const maxReportedDifferences = 10
 
-func (r *StorageMigrationReconciler) compare(ctx context.Context, rev int64) error {
+func (r *StorageMigrationReconciler) compare(ctx context.Context, rev int64) (int, error) {
 	n, diffs, err := r.Stores.Compare(ctx, rev)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if len(diffs) == 0 {
 		klog.InfoS("The destination holds the source's objects", "objects", n, "revision", rev)
-		return nil
+		return n, nil
 	}
 	names := make([]string, 0, maxReportedDifferences)
 	for _, d := range diffs[:min(len(diffs), maxReportedDifferences)] {
 		names = append(names, d.String())
 	}
-	return needsOperator("%d of %d objects at revision %d differ in the destination: %s", len(diffs), n, rev, strings.Join(names, "; "))
+	return n, needsOperator("%d of %d objects at revision %d differ in the destination: %s", len(diffs), n, rev, strings.Join(names, "; "))
 }
 
 func (r *StorageMigrationReconciler) get(ctx context.Context, key types.NamespacedName) (*infrav1alpha1.StorageMigration, error) {
