@@ -246,14 +246,15 @@ spec:
         - containerPort: 6443
           name: https
           protocol: TCP
+        # Checked every 2s so a new server takes traffic soon after it's
+        # ready, as during a storage move; 15 failures still take 30s.
         readinessProbe:
-          failureThreshold: 3
+          failureThreshold: 15
           httpGet:
             path: /readyz
             port: https
             scheme: HTTPS
-          initialDelaySeconds: 10
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 15
         resources:
@@ -263,14 +264,14 @@ spec:
           limits:
             cpu: "1"
             memory: 1Gi
+        # The same 300s to start as before, checked every 2s.
         startupProbe:
-          failureThreshold: 30
+          failureThreshold: 150
           httpGet:
             path: /livez
             port: https
             scheme: HTTPS
-          initialDelaySeconds: 10
-          periodSeconds: 10
+          periodSeconds: 2
           successThreshold: 1
           timeoutSeconds: 15
         terminationMessagePath: /dev/termination-log
