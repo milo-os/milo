@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"syscall"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
@@ -341,6 +342,44 @@ func (s PodServers) States(ctx context.Context, deployment types.NamespacedName)
 		states = append(states, state)
 	}
 	return states, nil
+}
+
+func (s PodServers) Listening(ctx context.Context, deployment types.NamespacedName) ([]string, error) {
+	d := &appsv1.Deployment{}
+	if err := s.Reader.Get(ctx, deployment, d); err != nil {
+		return nil, err
+	}
+	pods := &corev1.PodList{}
+	if err := s.Reader.List(ctx, pods, client.InNamespace(d.Namespace), client.MatchingLabels(d.Spec.Selector.MatchLabels)); err != nil {
+		return nil, err
+	}
+	var listening []string
+	for _, pod := range pods.Items {
+		if !stoppedListening(ctx, &pod, s.Port) {
+			listening = append(listening, pod.Name)
+		}
+	}
+	return listening, nil
+}
+
+// stoppedListening reports whether pod is shutting down and takes no new
+// request: it no longer runs, or its port refuses connections. A server
+// closes its port for good once its shutdown delay ends. Any other answer,
+// a timeout included, leaves it listening.
+func stoppedListening(ctx context.Context, pod *corev1.Pod, port int) bool {
+	if pod.DeletionTimestamp == nil {
+		return false
+	}
+	if pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" {
+		return true
+	}
+	dialer := net.Dialer{Timeout: time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(port)))
+	if err == nil {
+		conn.Close()
+		return false
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func (s PodServers) state(ctx context.Context, url string) (ServerState, error) {

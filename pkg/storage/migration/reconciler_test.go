@@ -121,6 +121,16 @@ func (s fakeServers) States(_ context.Context, d types.NamespacedName) ([]Server
 	return states, nil
 }
 
+// Listening names the Deployment's servers until a test removes them, as a
+// server stops listening during its shutdown.
+func (s fakeServers) Listening(_ context.Context, d types.NamespacedName) ([]string, error) {
+	var names []string
+	for _, state := range s[d.Name] {
+		names = append(names, d.Name+"-"+state.Name)
+	}
+	return names, nil
+}
+
 // racedServers report every server read-only with no write under way, yet
 // writes not stopped, as a scrape can that reads those two on either side of
 // a write that starts just before the mode changes.
@@ -280,10 +290,19 @@ func (f *fixture) requireSelectors(t *testing.T, want map[string]string) {
 	}
 }
 
+// scaleSource sets the source Deployment's replicas, as Drain does.
+func (f *fixture) scaleSource(t *testing.T, replicas int32) {
+	t.Helper()
+	d := f.deployment(t, sourceServers)
+	d.Spec.Replicas = &replicas
+	require.NoError(t, f.client.Update(t.Context(), d))
+}
+
 // stopSource plays the ReplicaSet controller: the source's servers go.
 func (f *fixture) stopSource(t *testing.T) {
 	t.Helper()
 	require.NoError(t, f.client.DeleteAllOf(t.Context(), &corev1.Pod{}, client.InNamespace(key.Namespace), client.MatchingLabels(serverLabels[sourceServers])))
+	delete(f.servers, sourceServers)
 }
 
 // followModes plays the servers: each takes the mode the status gives its
@@ -512,8 +531,9 @@ func TestReconcileStartWaitsForTheDestination(t *testing.T) {
 	require.True(t, done(f.get(t), infrav1alpha1.PhaseStart))
 }
 
-// Drain scales the source to no servers and waits until none is left.
-func TestReconcileDrainWaitsForTheSource(t *testing.T) {
+// Drain scales the source to no servers and waits until none takes new
+// requests, not until they exit.
+func TestReconcileDrainWaitsForTheSourceToStopListening(t *testing.T) {
 	f := newFixture(t, doneThrough(infrav1alpha1.PhaseSwitch))
 	res, err := f.reconcile(t)
 	require.NoError(t, err)
@@ -521,27 +541,34 @@ func TestReconcileDrainWaitsForTheSource(t *testing.T) {
 	require.Equal(t, int32(0), *f.deployment(t, sourceServers).Spec.Replicas)
 	require.False(t, done(f.get(t), infrav1alpha1.PhaseDrain))
 
-	f.stopSource(t)
+	delete(f.servers, sourceServers)
 	_, err = f.reconcile(t)
 	require.NoError(t, err)
 	require.True(t, done(f.get(t), infrav1alpha1.PhaseDrain))
 }
 
-// Finish removes what the move left behind only while no source server is
-// left, since that can include the source's objects.
-func TestReconcileFinishWaitsForNoSourceServer(t *testing.T) {
+// Finish waits for the source's servers to exit, since they serve watches
+// from the source's objects it removes.
+func TestReconcileFinishWaitsForTheSourceToExit(t *testing.T) {
 	f := newFixture(t, doneThrough(infrav1alpha1.PhaseAllowWrites))
-	f.requireFails(t, string(infrav1alpha1.PhaseFinish), "3 of the source's servers are back")
+	f.scaleSource(t, 0)
+	res, err := f.reconcile(t)
+	require.NoError(t, err)
+	require.Equal(t, time.Second, res.RequeueAfter)
 	require.Zero(t, f.stores.finishes)
 
 	f.stopSource(t)
-	m := f.get(t)
-	m.Generation++
-	require.NoError(t, f.client.Update(t.Context(), m))
-	_, err := f.reconcile(t)
+	_, err = f.reconcile(t)
 	require.NoError(t, err)
 	require.Equal(t, 1, f.stores.finishes)
 	require.Equal(t, "removed what the move left", f.condition(t, string(infrav1alpha1.PhaseFinish)).Message)
+}
+
+// Finish stops for an operator when the source's servers were scaled back up.
+func TestReconcileFinishRefusesASourceScaledBack(t *testing.T) {
+	f := newFixture(t, doneThrough(infrav1alpha1.PhaseAllowWrites))
+	f.requireFails(t, string(infrav1alpha1.PhaseFinish), "3 of the source's servers are back")
+	require.Zero(t, f.stores.finishes)
 }
 
 // Deployments that select each other's pods would let Drain stop the

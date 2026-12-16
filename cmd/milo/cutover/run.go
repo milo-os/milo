@@ -43,7 +43,7 @@ func newRunCommand() *cobra.Command {
 		Short: "Run the phases of a StorageMigration",
 		Long: "Runs the phases of a StorageMigration in the infrastructure cluster, one after another, and records each in its status: " +
 			"Preflight checks the servers, a recent etcd backup and both storages while writes still work, ReadOnly makes the servers read-only and records the source's revision, Copy copies and compares the objects, " +
-			"Start starts the destination's servers, Switch points the Service at them, Drain stops the source's servers, " +
+			"Start starts the destination's servers, Switch points the Service at them, Drain stops the source's servers taking requests, " +
 			"Check confirms nothing changed either storage since, and AllowWrites makes the destination's servers read-write. " +
 			"It moves from etcd to CockroachDB, or back: going back raises etcd's revision past CockroachDB's first, which raise-revision can do ahead of time. " +
 			"It reads each server's state from the metrics of the Deployment's pods. " +

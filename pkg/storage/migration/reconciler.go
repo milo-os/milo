@@ -54,6 +54,9 @@ type ServerState struct {
 // Servers reports the API servers of a Deployment.
 type Servers interface {
 	States(ctx context.Context, deployment types.NamespacedName) ([]ServerState, error)
+	// Listening names the Deployment's servers that may still take a new
+	// request: each but one that is shutting down and has closed its port.
+	Listening(ctx context.Context, deployment types.NamespacedName) ([]string, error)
 }
 
 // Stores are the storages a move copies between.
@@ -346,8 +349,8 @@ func (r *StorageMigrationReconciler) run(ctx context.Context, m *infrav1alpha1.S
 	case infrav1alpha1.PhaseAllowWrites:
 		return waitFor(r.allowWrites(ctx, m))
 	case infrav1alpha1.PhaseFinish:
-		message, err := r.finish(ctx, m)
-		return outcome{message: message}, err
+		wait, message, err := r.finish(ctx, m)
+		return outcome{wait: wait, message: message}, err
 	}
 	return outcome{}, needsOperator("unknown phase %q", phase)
 }
@@ -733,7 +736,13 @@ func (r *StorageMigrationReconciler) drain(ctx context.Context, m *infrav1alpha1
 	if err := r.scale(ctx, source, 0); err != nil {
 		return 0, err
 	}
-	if left, err := r.serversLeft(ctx, source); err != nil || left > 0 {
+	// A server stops listening once its shutdown delay ends, and from then
+	// on takes no new request, so none can read the source after the
+	// destination takes writes. Its open watches drain while writes go on,
+	// and Finish waits for it to exit.
+	listening, err := r.Servers.Listening(ctx, deploymentKey(m, m.Spec.Source))
+	if err != nil || len(listening) > 0 {
+		klog.V(2).InfoS("Waiting for the source's servers to stop listening", "servers", listening)
 		return r.ServerPoll, err
 	}
 	return 0, nil
@@ -791,17 +800,21 @@ func deploymentKey(m *infrav1alpha1.StorageMigration, side infrav1alpha1.Storage
 
 // finish removes what the move left behind, which can include the source's
 // objects, so it confirms no source server is left first.
-func (r *StorageMigrationReconciler) finish(ctx context.Context, m *infrav1alpha1.StorageMigration) (string, error) {
+func (r *StorageMigrationReconciler) finish(ctx context.Context, m *infrav1alpha1.StorageMigration) (time.Duration, string, error) {
 	source, _, err := r.deployments(ctx, m)
 	if err != nil {
-		return "", err
+		return 0, "", err
 	}
-	if left, err := r.serversLeft(ctx, source); err != nil {
-		return "", err
-	} else if left > 0 {
-		return "", needsOperator("%d of the source's servers are back; scale Deployment %s to 0 first", left, source.Name)
+	if replicas := ptr.Deref(source.Spec.Replicas, 1); replicas > 0 {
+		return 0, "", needsOperator("%d of the source's servers are back; scale Deployment %s to 0 first", replicas, source.Name)
 	}
-	return r.Stores.Finish(ctx)
+	// The source's servers still serve watches from the source while they
+	// drain, so its objects stay until the last one exits.
+	if left, err := r.serversLeft(ctx, source); err != nil || left > 0 {
+		return r.ServerPoll, "", err
+	}
+	message, err := r.Stores.Finish(ctx)
+	return 0, message, err
 }
 
 // check confirms the source's revision is still below the floor, so no client

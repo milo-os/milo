@@ -140,15 +140,15 @@ const (
 	// destination servers.
 	PhaseSwitch StorageMigrationPhase = "Switch"
 	// PhaseDrain scales the source servers to none, so their clients
-	// reconnect to the destination's. Each server gets the grace period its
-	// pod spec gives it.
+	// reconnect to the destination's, and waits until none takes a new
+	// request. Their open watches drain after that, while writes go on.
 	PhaseDrain StorageMigrationPhase = "Drain"
 	// PhaseCheck confirms that nothing changed either storage since the copy.
 	PhaseCheck StorageMigrationPhase = "Check"
 	// PhaseAllowWrites makes the destination servers read-write.
 	PhaseAllowWrites StorageMigrationPhase = "AllowWrites"
-	// PhaseFinish removes what the move left behind that would stop the next
-	// one, and marks the move done. A move to CockroachDB removes the marker
+	// PhaseFinish waits for the source servers to exit, then removes what the
+	// move left behind that would stop the next one, and marks the move done. A move to CockroachDB removes the marker
 	// an earlier move back left in etcd. A move back to etcd empties
 	// CockroachDB, so the next move can import into it. Gate it to watch the
 	// destination's servers for a while first, while CockroachDB still holds
