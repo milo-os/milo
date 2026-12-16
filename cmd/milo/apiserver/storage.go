@@ -15,6 +15,7 @@ import (
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/klog/v2"
 
+	"go.miloapis.com/milo/internal/apiserver/storage/etcdshared"
 	projectstorage "go.miloapis.com/milo/internal/apiserver/storage/project"
 	"go.miloapis.com/milo/internal/apiserver/storage/storagemode"
 	infracluster "go.miloapis.com/milo/internal/infra-cluster"
@@ -166,7 +167,38 @@ func (o storageOptions) followStorageMigration(ctx context.Context, guard *stora
 		return err
 	}
 	klog.InfoS("Following the storage mode of a StorageMigration", "storageMigration", o.migration, "storage", t, "mode", guard.Mode())
+	if t == infrav1alpha1.StorageTypeEtcd {
+		go requestProgressWhileReadOnly(ctx, guard, readOnlyProgressInterval)
+	}
 	return nil
+}
+
+// readOnlyProgressInterval is how often a read-only etcd-backed server asks
+// etcd for its watches' progress. Watch caches bookmark their watchers about
+// once a minute, and a move drains a server's watches a minute or more after
+// the freeze, so most bookmarks before the drain carry a revision past it.
+const readOnlyProgressInterval = 5 * time.Second
+
+// requestProgressWhileReadOnly asks etcd for the progress of every watch each
+// interval while guard is read-only, until ctx ends. A quiet resource's watch
+// cache otherwise keeps a revision from before the freeze, and its watchers
+// resume on the destination from below it and relist.
+func requestProgressWhileReadOnly(ctx context.Context, guard *storagemode.Guard, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if !guard.ReadOnly() {
+			continue
+		}
+		if err := etcdshared.RequestProgress(ctx); err != nil && ctx.Err() == nil {
+			klog.ErrorS(err, "Asking etcd for the progress of the watches")
+		}
+	}
 }
 
 func (o storageOptions) withoutEtcdServersError(errs []error) []error {

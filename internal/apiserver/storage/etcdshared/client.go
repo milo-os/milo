@@ -311,3 +311,23 @@ func startCompactorOnce(c storagebackend.TransportConfig, interval time.Duration
 		}
 	}, nil
 }
+
+// RequestProgress asks etcd to send every watch of the shared clients its
+// current revision. A watch cache moves its revision only on its own
+// resource's events and on these, so after a request its bookmarks carry a
+// revision at least as new as the request, however quiet its resource.
+func RequestProgress(ctx context.Context) error {
+	clientsMu.Lock()
+	var pool []*kubernetes.Client
+	for _, rc := range clients {
+		pool = append(pool, rc.clients...)
+	}
+	clientsMu.Unlock()
+	var errs []error
+	for _, c := range pool {
+		// Watches open with WithRequireLeader, as etcd3's store does, and a
+		// request reaches the watches whose context metadata it shares.
+		errs = append(errs, c.RequestProgress(clientv3.WithRequireLeader(ctx)))
+	}
+	return errors.Join(errs...)
+}
