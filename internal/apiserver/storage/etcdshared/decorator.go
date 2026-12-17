@@ -54,6 +54,7 @@ func newRawStorage(c storagebackend.ConfigForResource, newFunc, newListFunc func
 	perStoreBase.Lease = client.Client.Lease
 	perStoreBase.Maintenance = client.Client.Maintenance
 	perStoreBase.Watcher = clientv3.NewWatcher(client.Client)
+	addStoreWatcher(perStoreBase.Watcher)
 	perStoreClient := &kubernetes.Client{Client: perStoreBase}
 	perStoreClient.Kubernetes = perStoreClient
 
@@ -72,6 +73,7 @@ func newRawStorage(c storagebackend.ConfigForResource, newFunc, newListFunc func
 	store, err := etcd3.New(perStoreClient, compactor, c.Codec, newFunc, newListFunc, c.Prefix, resourcePrefix, c.GroupResource, transformer, c.LeaseManagerConfig, decoder, versioner)
 	if err != nil {
 		stopCompactor()
+		removeStoreWatcher(perStoreBase.Watcher)
 		perStoreBase.Watcher.Close()
 		releaseClient()
 		return nil, nil, err
@@ -81,6 +83,7 @@ func newRawStorage(c storagebackend.ConfigForResource, newFunc, newListFunc func
 		once.Do(func() {
 			stopCompactor()
 			store.Close()
+			removeStoreWatcher(perStoreBase.Watcher)
 			perStoreBase.Watcher.Close()
 			releaseClient()
 		})
