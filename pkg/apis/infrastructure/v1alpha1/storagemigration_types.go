@@ -16,31 +16,39 @@ const (
 )
 
 // StorageMode is whether API servers accept writes to their storage.
-// +kubebuilder:validation:Enum=ReadWrite;ReadOnly
+// +kubebuilder:validation:Enum=ReadWrite;ReadOnlyExceptLeases;ReadOnly
 type StorageMode string
 
 const (
 	// StorageModeReadWrite accepts every write.
 	StorageModeReadWrite StorageMode = "ReadWrite"
+	// StorageModeReadOnlyExceptLeases rejects every write but those to
+	// coordination.k8s.io Leases, so leader election keeps working while the
+	// move holds writes. Only one side of a move is in it at a time.
+	StorageModeReadOnlyExceptLeases StorageMode = "ReadOnlyExceptLeases"
 	// StorageModeReadOnly rejects every write, the servers' own included.
 	StorageModeReadOnly StorageMode = "ReadOnly"
 )
 
 // Valid reports whether m is one of the modes.
 func (m StorageMode) Valid() bool {
-	return m == StorageModeReadWrite || m == StorageModeReadOnly
+	return m == StorageModeReadWrite || m == StorageModeReadOnlyExceptLeases || m == StorageModeReadOnly
 }
 
 // StorageMigrationSpec defines a move of the API server's objects from one
 // storage to another.
 // +kubebuilder:validation:XValidation:rule="self.source.type != self.destination.type",message="source and destination must be different storage types"
 type StorageMigrationSpec struct {
-	// Source is the storage the move starts from.
+	// Source is the storage the move starts from. The cutover and the servers
+	// pick their side from it, so it can't change.
 	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="source is immutable"
 	Source StorageMigrationEndpoint `json:"source"`
 
-	// Destination is the storage the move ends on.
+	// Destination is the storage the move ends on. It can't change, as Source
+	// can't.
 	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="destination is immutable"
 	Destination StorageMigrationEndpoint `json:"destination"`
 
 	// ServiceRefs are the Services that route to the API servers. Start narrows
@@ -48,13 +56,15 @@ type StorageMigrationSpec struct {
 	// start, and Switch moves each to the destination Deployment's labels.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="serviceRefs is immutable"
 	// +listType=map
 	// +listMapKey=name
 	ServiceRefs []ObjectReference `json:"serviceRefs"`
 
 	// RevisionBuffer is how far above the source's revision at the freeze the
 	// destination's revisions start. It has to exceed how far the source's
-	// revision can move until no server on the source is left.
+	// revision can move until no server on the source is left, which Lease
+	// writes keep moving until Switch.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="revisionBuffer is immutable"
@@ -68,6 +78,14 @@ type StorageMigrationSpec struct {
 	// +optional
 	StartTimeout metav1.Duration `json:"startTimeout,omitempty"`
 
+	// CopyTimeout is how long Copy may run before the move aborts on its own,
+	// so a copy that keeps failing or never finishes doesn't hold writes. A
+	// copy still under way when it runs out is canceled. A Copy that fails
+	// waits for an operator instead, and 0 waits without a limit.
+	// +kubebuilder:default="5m"
+	// +optional
+	CopyTimeout metav1.Duration `json:"copyTimeout,omitempty"`
+
 	// Gates are phases the move doesn't start until they're removed.
 	// +optional
 	// +listType=set
@@ -78,10 +96,10 @@ type StorageMigrationSpec struct {
 	// +optional
 	EtcdBackup *StorageMigrationBackup `json:"etcdBackup,omitempty"`
 
-	// Abort undoes a move that hasn't reached Switch: the source's servers go
-	// back to read-write, the destination's stop, and the destination's copy is
-	// removed. Once Switch is done, going back is a StorageMigration the other
-	// way.
+	// Abort undoes a move whose Switch hasn't pointed a Service at the
+	// destination: the source's servers go back to read-write, the
+	// destination's stop, and the destination's copy is removed. From then
+	// on, going back is a StorageMigration the other way.
 	// +optional
 	Abort bool `json:"abort,omitempty"`
 }
@@ -111,28 +129,40 @@ const (
 	// PhasePreflight checks what the move needs while writes still work: the
 	// servers' version and etcd prefix, a recent backup, and both storages.
 	PhasePreflight StorageMigrationPhase = "Preflight"
-	// PhaseReadOnly makes the source servers read-only and records the
-	// source's revision once no write is under way.
+	// PhaseReadOnly makes the source servers read-only except for Leases, and
+	// records the source's revision once no other write is under way.
 	PhaseReadOnly StorageMigrationPhase = "ReadOnly"
 	// PhaseCopy copies the source's objects at that revision and compares
-	// the copy.
+	// the copy. Its condition is Unknown while it copies, since the time it
+	// began, which CopyTimeout counts from.
 	PhaseCopy StorageMigrationPhase = "Copy"
 	// PhaseStart starts as many destination servers as the source has, and
 	// waits until they are ready and read-only. Its condition is Unknown while
 	// it waits, since the time it began, which StartTimeout counts from.
 	PhaseStart StorageMigrationPhase = "Start"
-	// PhaseSwitch points the Service at the destination servers.
+	// PhaseSwitch waits until the source servers' watches have had a bookmark
+	// since the freeze, moves Lease writes from the source servers to the
+	// destination's, one side at a time, then points the Services at the
+	// destination servers. Until Drain's source servers stop listening, a
+	// client still connected to one can read Leases older than the
+	// destination's.
 	PhaseSwitch StorageMigrationPhase = "Switch"
 	// PhaseDrain scales the source servers to none, so their clients
-	// reconnect to the destination's. Each server gets the grace period its
-	// pod spec gives it.
+	// reconnect to the destination's, and waits until none takes a new
+	// request. Their open watches drain after that, while writes go on.
 	PhaseDrain StorageMigrationPhase = "Drain"
 	// PhaseCheck confirms that nothing changed either storage since the copy.
 	PhaseCheck StorageMigrationPhase = "Check"
 	// PhaseAllowWrites makes the destination servers read-write.
 	PhaseAllowWrites StorageMigrationPhase = "AllowWrites"
-	// PhaseFinish marks the move done. Gate it to watch the destination's
-	// servers for a while first.
+	// PhaseFinish waits for the source servers to exit, then removes what the
+	// move left behind that would stop the next one, and marks the move done.
+	// A move to CockroachDB removes the marker an earlier move back left in
+	// etcd. A move back to etcd empties CockroachDB, so the next move can
+	// import into it. Gate it to watch the destination's servers for a while
+	// first, while CockroachDB still holds its objects. Remove
+	// --storage-migration from both Deployments before deleting the move,
+	// since a server that starts following a missing move fails.
 	PhaseFinish StorageMigrationPhase = "Finish"
 )
 
@@ -142,8 +172,16 @@ var StorageMigrationPhases = []StorageMigrationPhase{PhasePreflight, PhaseReadOn
 const (
 	// ConditionReady is True once every phase is done.
 	ConditionReady = "Ready"
-	// ConditionAborted is True once an abort has undone the move.
+	// ConditionAborted is Unknown while an abort undoes the move, and True
+	// once it has. From the start of an abort, the move never resumes, even
+	// if spec.abort is removed. An abort refused because Switch moved a Service is
+	// False with reason TooLate, and the move carries on once spec.abort is
+	// removed.
 	ConditionAborted = "Aborted"
+	// ConditionLeasesMoved is True once Switch synced the source's Leases to
+	// the destination and the destination's servers may take Lease writes,
+	// so an abort syncs them back.
+	ConditionLeasesMoved = "LeasesMoved"
 )
 
 // StorageMigrationEndpoint is one side of a move.
@@ -213,8 +251,14 @@ type StorageMigrationServer struct {
 	Deployment string `json:"deployment"`
 	// ReadOnly is whether the server's storage rejects writes.
 	ReadOnly bool `json:"readOnly"`
-	// WritesInFlight is how many writes the server had under way.
+	// WritesInFlight is how many writes the server had under way, other than
+	// to Leases.
 	WritesInFlight int64 `json:"writesInFlight"`
+	// LeaseWrites is whether the server's storage accepts writes to Leases.
+	LeaseWrites bool `json:"leaseWrites"`
+	// LeaseWritesInFlight is how many writes to Leases the server had under
+	// way.
+	LeaseWritesInFlight int64 `json:"leaseWritesInFlight"`
 	// Version is the server's version.
 	Version string `json:"version,omitempty"`
 }
