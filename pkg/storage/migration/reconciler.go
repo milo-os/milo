@@ -323,7 +323,7 @@ func (r *StorageMigrationReconciler) abort(ctx context.Context, m *infrav1alpha1
 	case err != nil || wait > 0:
 		return reconcile.Result{RequeueAfter: wait}, err
 	}
-	reason, message := "Done", "The source's servers are read-write, and the destination's copy is removed"
+	reason, message := "Done", "The source's servers are read-write, and the destination's copy is removed"+resumeFlux(m, "now")
 	if !m.Spec.Abort {
 		switch timedOut(m) {
 		case infrav1alpha1.PhaseCopy:
@@ -547,12 +547,15 @@ func (r *StorageMigrationReconciler) run(ctx context.Context, m *infrav1alpha1.S
 }
 
 // preflight checks what the move needs while writes still work: the cutover
-// may do what the move needs, the source's servers follow this move, agree on their version and on the etcd prefix
-// this move reads, serve from the move's source storage and shut down in
-// time, the destination's servers will follow the move, the Deployments don't
-// overlap, the source isn't rolling out, every listed Service routes to the
-// source's servers, etcd was backed up recently, the revision buffer covers
-// the source's writes, and both storages can take the move. It says what it found, and what would make the move slower.
+// may do what the move needs, the source's servers follow this move, agree on
+// their version and on the etcd prefix this move reads, serve from the move's
+// source storage and shut down in time, the destination has no servers yet
+// and its pods will follow the move, the Deployments don't overlap, the
+// source isn't rolling out, every listed Service routes to the source's
+// servers, etcd was backed up recently, the revision buffer covers the
+// source's writes, and both storages can take the move. Last, it suspends the
+// Flux Kustomizations that would undo the move. It says what it found and
+// did, and what would make the move slower.
 func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1alpha1.StorageMigration) (string, error) {
 	if err := r.checkAccess(ctx, m); err != nil {
 		return "", err
@@ -601,6 +604,10 @@ func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1al
 	if err := r.checkServices(ctx, m, source); err != nil {
 		return "", err
 	}
+	flux, err := r.fluxToSuspend(ctx, m, source, destination)
+	if err != nil {
+		return "", err
+	}
 	if b := m.Spec.EtcdBackup; b != nil {
 		if err := r.checkBackup(ctx, b); err != nil {
 			return "", err
@@ -614,7 +621,11 @@ func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1al
 	if err != nil {
 		return "", err
 	}
-	said := append([]string{found, moves}, warnings...)
+	suspended, err := r.suspendFlux(ctx, m, flux)
+	if err != nil {
+		return "", err
+	}
+	said := append([]string{found, moves, suspended}, warnings...)
 	return strings.Join(slices.DeleteFunc(said, func(s string) bool { return s == "" }), "; "), nil
 }
 
@@ -875,6 +886,13 @@ func (r *StorageMigrationReconciler) start(ctx context.Context, m *infrav1alpha1
 // Drain, and a leader still on them can't renew.
 func (r *StorageMigrationReconciler) switchServers(ctx context.Context, m *infrav1alpha1.StorageMigration) (time.Duration, error) {
 	key := client.ObjectKeyFromObject(m)
+	_, destination, err := r.deployments(ctx, m)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkDestinationScaled(m, destination); err != nil {
+		return 0, err
+	}
 	// The hold comes before Lease writes move, so watches on the source's
 	// servers miss none of them.
 	if c := meta.FindStatusCondition(m.Status.Conditions, string(infrav1alpha1.PhaseReadOnly)); c != nil && m.Status.SourceMode != infrav1alpha1.StorageModeReadOnly {
@@ -897,10 +915,6 @@ func (r *StorageMigrationReconciler) switchServers(ctx context.Context, m *infra
 	}
 	if wait, err := r.waitForServers(ctx, m, deploymentKey(m, m.Spec.Destination), int(m.Status.SourceReplicas), leaseWrites); err != nil || wait > 0 {
 		return wait, err
-	}
-	_, destination, err := r.deployments(ctx, m)
-	if err != nil {
-		return 0, err
 	}
 	return 0, r.selectServers(ctx, m, destination, "Pointing the Service at the destination servers")
 }
@@ -1007,6 +1021,9 @@ func (r *StorageMigrationReconciler) checkServices(ctx context.Context, m *infra
 // drain scales the source to no servers and waits until none is left. Each
 // server gets the grace period its pod spec gives it.
 func (r *StorageMigrationReconciler) drain(ctx context.Context, m *infrav1alpha1.StorageMigration) (time.Duration, error) {
+	if err := r.checkSwitched(ctx, m, false); err != nil {
+		return 0, err
+	}
 	source, _, err := r.deployments(ctx, m)
 	if err != nil {
 		return 0, err
@@ -1087,12 +1104,12 @@ func deploymentKey(m *infrav1alpha1.StorageMigration, side infrav1alpha1.Storage
 // finish removes what the move left behind, which can include the source's
 // objects, so it confirms no source server is left first.
 func (r *StorageMigrationReconciler) finish(ctx context.Context, m *infrav1alpha1.StorageMigration) (time.Duration, string, error) {
+	if err := r.checkSwitched(ctx, m, true); err != nil {
+		return 0, "", err
+	}
 	source, _, err := r.deployments(ctx, m)
 	if err != nil {
 		return 0, "", err
-	}
-	if replicas := ptr.Deref(source.Spec.Replicas, 1); replicas > 0 {
-		return 0, "", needsOperator("%d of the source's servers are back; scale Deployment %s to 0 first", replicas, source.Name)
 	}
 	// The source's servers still serve watches from the source while they
 	// drain, so its objects stay until the last one exits.
@@ -1100,13 +1117,25 @@ func (r *StorageMigrationReconciler) finish(ctx context.Context, m *infrav1alpha
 		return r.ServerPoll, "", err
 	}
 	message, err := r.Stores.Finish(ctx, *r.storages)
-	return 0, message, err
+	return 0, message + resumeFlux(m, "once Git names the destination's servers"), err
+}
+
+// resumeFlux tells an operator to resume the Flux Kustomizations Preflight
+// suspended, and when.
+func resumeFlux(m *infrav1alpha1.StorageMigration, when string) string {
+	if len(m.Status.SuspendedKustomizations) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; resume Flux Kustomizations %s %s", strings.Join(m.Status.SuspendedKustomizations, ", "), when)
 }
 
 // check confirms the source's revision is still below the floor, so no client
 // holds a revision the destination could also issue, and that both storages
 // still hold the same objects, so nothing wrote to either since the copy.
 func (r *StorageMigrationReconciler) check(ctx context.Context, m *infrav1alpha1.StorageMigration) error {
+	if err := r.checkSwitched(ctx, m, true); err != nil {
+		return err
+	}
 	rev, err := r.checkFloor(ctx, m)
 	if err != nil {
 		return err
@@ -1131,6 +1160,9 @@ func (r *StorageMigrationReconciler) checkFloor(ctx context.Context, m *infrav1a
 // allowWrites makes the destination read-write, and waits until its servers
 // are.
 func (r *StorageMigrationReconciler) allowWrites(ctx context.Context, m *infrav1alpha1.StorageMigration) (time.Duration, error) {
+	if err := r.checkSwitched(ctx, m, true); err != nil {
+		return 0, err
+	}
 	if err := r.updateStatus(ctx, client.ObjectKeyFromObject(m), func(m *infrav1alpha1.StorageMigration) {
 		m.Status.DestinationMode = infrav1alpha1.StorageModeReadWrite
 	}); err != nil {
