@@ -2,12 +2,14 @@ package migration
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 
@@ -87,4 +89,50 @@ func flagValue(args []string, name string) (string, bool) {
 		}
 	}
 	return value, ok
+}
+
+// checkAccess fails unless the cutover may do everything the move needs of
+// the cluster, other than suspending Flux, which would otherwise fail partway
+// through, with writes held.
+func (r *StorageMigrationReconciler) checkAccess(ctx context.Context, m *infrav1alpha1.StorageMigration) error {
+	needs := []authorizationv1.ResourceAttributes{
+		{Namespace: m.Namespace, Group: infrav1alpha1.GroupVersion.Group, Resource: "storagemigrations", Verb: "get"},
+		{Namespace: m.Namespace, Group: infrav1alpha1.GroupVersion.Group, Resource: "storagemigrations", Subresource: "status", Verb: "update"},
+		{Namespace: m.Namespace, Group: "apps", Resource: "deployments", Verb: "get"},
+		{Namespace: m.Namespace, Group: "apps", Resource: "deployments", Verb: "patch"},
+		{Namespace: m.Namespace, Resource: "services", Verb: "get"},
+		{Namespace: m.Namespace, Resource: "services", Verb: "patch"},
+		{Namespace: m.Namespace, Resource: "pods", Verb: "list"},
+	}
+	if b := m.Spec.EtcdBackup; b != nil {
+		needs = append(needs, authorizationv1.ResourceAttributes{Namespace: b.Namespace, Group: "batch", Resource: "jobs", Verb: "list"})
+	}
+	return r.review(ctx, needs)
+}
+
+// review fails unless the cutover may do each of needs.
+func (r *StorageMigrationReconciler) review(ctx context.Context, needs []authorizationv1.ResourceAttributes) error {
+	var denied []string
+	for _, attrs := range needs {
+		review := &authorizationv1.SelfSubjectAccessReview{Spec: authorizationv1.SelfSubjectAccessReviewSpec{ResourceAttributes: &attrs}}
+		if err := r.Client.Create(ctx, review); err != nil {
+			return fmt.Errorf("review access to %s: %w", attrs.Resource, err)
+		}
+		if !review.Status.Allowed {
+			denied = append(denied, accessName(attrs))
+		}
+	}
+	if len(denied) > 0 {
+		return needsOperator("the cutover may not %s", strings.Join(denied, ", "))
+	}
+	return nil
+}
+
+// accessName names attrs as "verb resource[/subresource] in namespace".
+func accessName(attrs authorizationv1.ResourceAttributes) string {
+	resource := attrs.Resource
+	if attrs.Subresource != "" {
+		resource += "/" + attrs.Subresource
+	}
+	return fmt.Sprintf("%s %s in %s", attrs.Verb, resource, attrs.Namespace)
 }

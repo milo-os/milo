@@ -254,14 +254,14 @@ func (r *StorageMigrationReconciler) Reconcile(ctx context.Context, req reconcil
 
 	out, err := r.run(ctx, m, phase)
 	switch {
-	case errors.Is(err, errNeedsOperator) && holdsWrites(phase):
+	case (errors.Is(err, errNeedsOperator) || apierrors.IsForbidden(err)) && holdsWrites(phase):
 		// The next reconcile aborts, as nothing else would trigger it.
 		_, ferr := r.fail(ctx, req.NamespacedName, string(phase), err)
 		if !errors.Is(ferr, reconcile.TerminalError(nil)) {
 			return reconcile.Result{}, ferr
 		}
 		return next, nil
-	case errors.Is(err, errNeedsOperator):
+	case errors.Is(err, errNeedsOperator) || apierrors.IsForbidden(err):
 		return r.fail(ctx, req.NamespacedName, string(phase), err)
 	case err != nil:
 		return reconcile.Result{}, err
@@ -313,7 +313,7 @@ func (r *StorageMigrationReconciler) abort(ctx context.Context, m *infrav1alpha1
 	}
 	wait, err := r.undo(ctx, m)
 	switch {
-	case errors.Is(err, errNeedsOperator):
+	case errors.Is(err, errNeedsOperator) || apierrors.IsForbidden(err):
 		return r.fail(ctx, key, infrav1alpha1.ConditionAborted, err)
 	case err != nil || wait > 0:
 		return reconcile.Result{RequeueAfter: wait}, err
@@ -541,14 +541,17 @@ func (r *StorageMigrationReconciler) run(ctx context.Context, m *infrav1alpha1.S
 	return outcome{}, needsOperator("unknown phase %q", phase)
 }
 
-// preflight checks what the move needs while writes still work: the source's
-// servers follow this move, agree on their version and on the etcd prefix
+// preflight checks what the move needs while writes still work: the cutover
+// may do what the move needs, the source's servers follow this move, agree on their version and on the etcd prefix
 // this move reads, serve from the move's source storage and shut down in
 // time, the destination's servers will follow the move, the Deployments don't
 // overlap, the source isn't rolling out, every listed Service routes to the
 // source's servers, etcd was backed up recently, and both storages can take
 // the move. It says what it found, and what would make the move slower.
 func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1alpha1.StorageMigration) (string, error) {
+	if err := r.checkAccess(ctx, m); err != nil {
+		return "", err
+	}
 	states, err := r.states(ctx, m, deploymentKey(m, m.Spec.Source))
 	if err != nil {
 		return "", err
