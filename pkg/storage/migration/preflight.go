@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -135,4 +136,52 @@ func accessName(attrs authorizationv1.ResourceAttributes) string {
 		resource += "/" + attrs.Subresource
 	}
 	return fmt.Sprintf("%s %s in %s", attrs.Verb, resource, attrs.Namespace)
+}
+
+// revisionBufferFactor is how many times as far as the source's revision can
+// move during a move the revision buffer has to reach.
+const revisionBufferFactor = 2
+
+// checkRevisionBuffer measures how fast the source's revision moves, from
+// every writer to the source, and fails unless the revision buffer covers
+// revisionBufferFactor times as far as it can move before the move's last
+// source server stops: the Copy and Start timeouts, the hold before Switch,
+// the source pods' grace to stop, and a minute for the rest. Clients can
+// learn revisions from the source until then, and Switch is the last point a
+// move whose floor they reach can abort. Time at a gate isn't counted; a gate
+// before Drain holds the source's servers up for as long as it stays. It says
+// how fast the revision moves.
+func (r *StorageMigrationReconciler) checkRevisionBuffer(ctx context.Context, m *infrav1alpha1.StorageMigration, source *appsv1.Deployment) (string, error) {
+	if r.RevisionSample <= 0 {
+		return "", needsOperator("the cutover's revision sample is %s, and has to be positive", r.RevisionSample)
+	}
+	copyTimeout, startTimeout := m.Spec.CopyTimeout.Duration, m.Spec.StartTimeout.Duration
+	if copyTimeout <= 0 || startTimeout <= 0 {
+		return "", needsOperator("Copy and Start need positive timeouts, since otherwise nothing bounds how far the source's revision moves before the move checks its floor")
+	}
+	first, err := r.Stores.SourceRevision(ctx)
+	if err != nil {
+		return "", err
+	}
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-time.After(r.RevisionSample):
+	}
+	last, err := r.Stores.SourceRevision(ctx)
+	if err != nil {
+		return "", err
+	}
+	if last == first {
+		return "", nil
+	}
+	grace := time.Duration(ptr.Deref(source.Spec.Template.Spec.TerminationGracePeriodSeconds, corev1.DefaultTerminationGracePeriodSeconds)) * time.Second
+	longest := copyTimeout + startTimeout + r.SourceWatchHold + grace + time.Minute
+	perSecond := float64(last-first) / r.RevisionSample.Seconds()
+	moves := int64(math.Ceil(perSecond * longest.Seconds()))
+	if m.Spec.RevisionBuffer < revisionBufferFactor*moves {
+		return "", needsOperator("the source's revision moves %.1f a second, so up to %d in the %s a move can take before its last source server stops, and revisionBuffer is %d; "+
+			"recreate the move with revisionBuffer at least %d, or shorter timeouts", perSecond, moves, longest, m.Spec.RevisionBuffer, revisionBufferFactor*moves)
+	}
+	return fmt.Sprintf("the source's revision moves %.1f a second, %d in the %s a move can take", perSecond, moves, longest), nil
 }

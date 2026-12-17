@@ -25,5 +25,6 @@ spec:
         - --metrics-cert-file=/certs/cutover.crt
         - --metrics-key-file=/certs/cutover.key
         - --server-poll-interval=1s
+        - --revision-sample=5s
         volumeMounts: [{name: certs, mountPath: /certs}]
       volumes: [{name: certs, secret: {secretName: milo-certs}}]

@@ -64,7 +64,9 @@ type StorageMigrationSpec struct {
 	// RevisionBuffer is how far above the source's revision at the freeze the
 	// destination's revisions start. It has to exceed how far the source's
 	// revision can move until no server on the source is left, which Lease
-	// writes keep moving until Switch.
+	// writes keep moving until Switch. Preflight measures how fast the
+	// source's revision moves, and refuses a buffer under twice as far as it
+	// can move before the move's last source server stops.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="revisionBuffer is immutable"
@@ -72,8 +74,9 @@ type StorageMigrationSpec struct {
 
 	// StartTimeout is how long Start waits for the destination's servers to
 	// be ready before the move aborts on its own, so servers that never start
-	// don't hold writes. A Start that fails waits for an operator instead, and
-	// 0 waits without a limit.
+	// don't hold writes. A Start that fails aborts the move at once.
+	// Preflight refuses 0 or less, since the revision buffer has to cover the
+	// longest Start.
 	// +kubebuilder:default="5m"
 	// +optional
 	StartTimeout metav1.Duration `json:"startTimeout,omitempty"`
@@ -81,7 +84,8 @@ type StorageMigrationSpec struct {
 	// CopyTimeout is how long Copy may run before the move aborts on its own,
 	// so a copy that keeps failing or never finishes doesn't hold writes. A
 	// copy still under way when it runs out is canceled. A Copy that fails
-	// waits for an operator instead, and 0 waits without a limit.
+	// aborts the move at once. Preflight refuses 0 or less, since the revision
+	// buffer has to cover the longest Copy.
 	// +kubebuilder:default="5m"
 	// +optional
 	CopyTimeout metav1.Duration `json:"copyTimeout,omitempty"`
@@ -99,7 +103,10 @@ type StorageMigrationSpec struct {
 	// Abort undoes a move whose Switch hasn't pointed a Service at the
 	// destination: the source's servers go back to read-write, the
 	// destination's stop, and the destination's copy is removed. From then
-	// on, going back is a StorageMigration the other way.
+	// on, going back is a StorageMigration the other way. A move aborts on
+	// its own, too, when ReadOnly, Copy, Start or Switch fails before a
+	// Service points at the destination, since writes stay held until it
+	// ends.
 	// +optional
 	Abort bool `json:"abort,omitempty"`
 }

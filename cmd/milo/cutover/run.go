@@ -39,6 +39,7 @@ func newRunCommand() *cobra.Command {
 	metricsPort := 6443
 	serverPoll := 500 * time.Millisecond
 	sourceWatchHold := 55 * time.Second
+	revisionSample := 30 * time.Second
 	raise := defaultRaiseFlags()
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -96,6 +97,7 @@ func newRunCommand() *cobra.Command {
 				Servers:         migration.NewPodServers(mgr.GetAPIReader(), metricsPort, metricsClient),
 				ServerPoll:      serverPoll,
 				SourceWatchHold: sourceWatchHold,
+				RevisionSample:  revisionSample,
 				Done:            func() { stop(nil) },
 				UID:             uid,
 				Stop:            stop,
@@ -125,6 +127,8 @@ func newRunCommand() *cobra.Command {
 	cmd.Flags().IntVar(&metricsPort, "metrics-port", metricsPort, "The API servers' secure port, where each pod serves /metrics.")
 	metrics.add(cmd.Flags())
 	raise.add(cmd.Flags())
+	cmd.Flags().DurationVar(&revisionSample, "revision-sample", revisionSample, "How long Preflight watches the source's revision to learn how fast it moves, "+
+		"which the move's revisionBuffer has to cover.")
 	cmd.Flags().DurationVar(&serverPoll, "server-poll-interval", serverPoll, "How often to read the servers' metrics while waiting for them to be read-only with no write under way.")
 	return cmd
 }
