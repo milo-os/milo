@@ -39,9 +39,9 @@ func readEtcdLeases(ctx context.Context, kv clientv3.KV, l EtcdLayout) ([]cockro
 	return leases, nil
 }
 
-// readCockroachLeases returns the Leases in the database at dsn.
-func readCockroachLeases(ctx context.Context, dsn string) ([]cockroach.Object, error) {
-	return collect(cockroach.ReadLeases(ctx, dsn))
+// readCockroachLeases returns the Leases in db.
+func readCockroachLeases(ctx context.Context, db cockroach.Database) ([]cockroach.Object, error) {
+	return collect(cockroach.ReadLeases(ctx, db))
 }
 
 // leaseChanges returns what makes to hold exactly from's Leases: the Leases
@@ -66,10 +66,10 @@ func leaseChanges(from, to []cockroach.Object) (puts, deletes []cockroach.Object
 	return puts, deletes
 }
 
-// syncLeasesToCockroach makes the database at dsn hold exactly leases, the
+// syncLeasesToCockroach makes db hold exactly leases, the
 // way API servers write them, then reads them back.
-func syncLeasesToCockroach(ctx context.Context, dsn string, leases []cockroach.Object) error {
-	current, err := readCockroachLeases(ctx, dsn)
+func syncLeasesToCockroach(ctx context.Context, db cockroach.Database, leases []cockroach.Object) error {
+	current, err := readCockroachLeases(ctx, db)
 	if err != nil {
 		return err
 	}
@@ -82,11 +82,11 @@ func syncLeasesToCockroach(ctx context.Context, dsn string, leases []cockroach.O
 		deletesIn[o.Project], projects[o.Project] = append(deletesIn[o.Project], o.Key), true
 	}
 	for project := range projects {
-		if err := cockroach.WriteObjects(ctx, dsn, project, putsIn[project], deletesIn[project]); err != nil {
+		if err := cockroach.WriteObjects(ctx, db, project, putsIn[project], deletesIn[project]); err != nil {
 			return fmt.Errorf("sync Leases into CockroachDB: %w", err)
 		}
 	}
-	synced, err := readCockroachLeases(ctx, dsn)
+	synced, err := readCockroachLeases(ctx, db)
 	if err != nil {
 		return err
 	}

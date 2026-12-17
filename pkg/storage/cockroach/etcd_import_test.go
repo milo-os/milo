@@ -34,15 +34,15 @@ func TestImportFromEtcd(t *testing.T) {
 		{Project: "copied", Key: "/pods/test-ns/a", Revision: 100, Value: storedPod(t, "/projects/copied/pods/test-ns/a", "a")},
 		{Project: "copied", Key: "/pods/test-ns/b", Revision: 205, Value: storedPod(t, "/projects/copied/pods/test-ns/b", "b")},
 	}
-	require.NoError(t, CheckImportTarget(ctx, dsn))
-	require.NoError(t, ImportFromEtcd(ctx, dsn, rev, floor, false, seqOf(imported)))
-	require.ErrorContains(t, ImportFromEtcd(ctx, dsn, rev, floor, true, seqOf(imported)), "already finished")
-	require.ErrorContains(t, CheckImportTarget(ctx, dsn), "already finished")
-	require.NoError(t, ResetImport(ctx, dsn))
-	require.NoError(t, CheckImportTarget(ctx, dsn), "a reset import leaves the database as before")
-	require.NoError(t, ImportFromEtcd(ctx, dsn, rev, floor, true, seqOf(imported)))
-	require.Equal(t, imported, readAll(t, ReadObjects(ctx, dsn)))
-	highest, err := HighestRevision(ctx, dsn)
+	require.NoError(t, CheckImportTarget(ctx, Database{DSN: dsn}, ""))
+	require.NoError(t, ImportFromEtcd(ctx, Database{DSN: dsn}, EtcdCopy{Revision: rev, Floor: floor, Frozen: false}, seqOf(imported)))
+	require.ErrorContains(t, ImportFromEtcd(ctx, Database{DSN: dsn}, EtcdCopy{Revision: rev, Floor: floor, Frozen: true}, seqOf(imported)), "already finished")
+	require.ErrorContains(t, CheckImportTarget(ctx, Database{DSN: dsn}, ""), "already finished")
+	require.NoError(t, ResetImport(ctx, Database{DSN: dsn}, ""))
+	require.NoError(t, CheckImportTarget(ctx, Database{DSN: dsn}, ""), "a reset import leaves the database as before")
+	require.NoError(t, ImportFromEtcd(ctx, Database{DSN: dsn}, EtcdCopy{Revision: rev, Floor: floor, Frozen: true}, seqOf(imported)))
+	require.Equal(t, imported, readAll(t, ReadObjects(ctx, Database{DSN: dsn})))
+	highest, err := HighestRevision(ctx, Database{DSN: dsn})
 	require.NoError(t, err)
 	require.Equal(t, int64(floor), highest, "with no writes, every project is at the floor")
 
@@ -79,16 +79,16 @@ func TestImportFromEtcd(t *testing.T) {
 	require.NoError(t, copied.Delete(ctx, "/pods/test-ns/a", &example.Pod{}, &storage.Preconditions{ResourceVersion: &rv}, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{}))
 	require.Equal(t, fmt.Sprint(floor+1), requireDeleted(t, w, "a", rv))
 	require.Equal(t, fmt.Sprint(floor+1), createPod(ctx, t, fresh, "c").ResourceVersion)
-	highest, err = HighestRevision(ctx, dsn)
+	highest, err = HighestRevision(ctx, Database{DSN: dsn})
 	require.NoError(t, err)
 	require.Equal(t, int64(floor+1), highest)
-	require.ErrorContains(t, ResetImport(ctx, dsn), "have written")
+	require.ErrorContains(t, ResetImport(ctx, Database{DSN: dsn}, ""), "have written")
 	b.Close()
-	removed, err := EmptyDatabase(ctx, dsn)
+	removed, err := EmptyDatabase(ctx, Database{DSN: dsn})
 	require.NoError(t, err)
 	require.Equal(t, int64(3), removed, "s, b and c are left; a was deleted")
-	require.NoError(t, CheckImportTarget(ctx, dsn), "an emptied database takes an import again")
-	expiring, err := ExpiringObjects(ctx, dsn)
+	require.NoError(t, CheckImportTarget(ctx, Database{DSN: dsn}, ""), "an emptied database takes an import again")
+	expiring, err := ExpiringObjects(ctx, Database{DSN: dsn})
 	require.NoError(t, err)
 	require.Zero(t, expiring)
 }
@@ -105,13 +105,13 @@ func TestImportFromEtcdSplitsALargeProject(t *testing.T) {
 	for i := range objects {
 		objects[i] = Object{Project: "dns", Key: fmt.Sprintf("/dnsrecordsets/ns/r%03d", i), Revision: int64(i + 1), Value: bytes.Repeat([]byte{byte(i)}, 100<<10)}
 	}
-	require.NoError(t, ImportFromEtcd(ctx, dsn, 500, 1000, false, seqOf(objects)))
-	require.Equal(t, objects, readAll(t, ReadObjects(ctx, dsn)))
+	require.NoError(t, ImportFromEtcd(ctx, Database{DSN: dsn}, EtcdCopy{Revision: 500, Floor: 1000, Frozen: false}, seqOf(objects)))
+	require.Equal(t, objects, readAll(t, ReadObjects(ctx, Database{DSN: dsn})))
 
 	for i := range objects {
 		objects[i].Value = nil
 	}
-	require.Equal(t, objects, readAll(t, ReadKeys(ctx, dsn)), "keys and revisions, without values")
+	require.Equal(t, objects, readAll(t, ReadKeys(ctx, Database{DSN: dsn})), "keys and revisions, without values")
 }
 
 // Many projects, each split over batches, import whole while the batches
@@ -141,13 +141,13 @@ func TestImportFromEtcdManyBatches(t *testing.T) {
 			}
 		}
 	}
-	require.ErrorContains(t, ImportFromEtcd(ctx, dsn, rev, rev+1000, true, failing), "etcd went away")
-	_, imported, err := ImportedRevisionFloor(ctx, dsn)
+	require.ErrorContains(t, ImportFromEtcd(ctx, Database{DSN: dsn}, EtcdCopy{Revision: rev, Floor: rev + 1000, Frozen: true}, failing), "etcd went away")
+	_, imported, err := ImportedRevisionFloor(ctx, Database{DSN: dsn})
 	require.NoError(t, err)
 	require.False(t, imported, "a failed import sets no floor")
 
-	require.NoError(t, ImportFromEtcd(ctx, dsn, rev, rev+1000, true, seqOf(objects)))
-	require.Equal(t, objects, readAll(t, ReadObjects(ctx, dsn)))
+	require.NoError(t, ImportFromEtcd(ctx, Database{DSN: dsn}, EtcdCopy{Revision: rev, Floor: rev + 1000, Frozen: true}, seqOf(objects)))
+	require.Equal(t, objects, readAll(t, ReadObjects(ctx, Database{DSN: dsn})))
 }
 
 // An import that API servers wrote only Leases to resets, since a move hands
@@ -155,7 +155,7 @@ func TestImportFromEtcdManyBatches(t *testing.T) {
 func TestResetImportAfterLeaseWrites(t *testing.T) {
 	ctx := t.Context()
 	dsn := migratedDatabase(t, "milo_import_reset_test")
-	require.NoError(t, ImportFromEtcd(ctx, dsn, 500, 1000, false, seqOf([]Object{
+	require.NoError(t, ImportFromEtcd(ctx, Database{DSN: dsn}, EtcdCopy{Revision: 500, Floor: 1000, Frozen: false}, seqOf([]Object{
 		{Key: "/pods/test-ns/s", Revision: 50, Value: storedPod(t, "/datum-core/pods/test-ns/s", "s")},
 	})))
 
@@ -169,8 +169,8 @@ func TestResetImportAfterLeaseWrites(t *testing.T) {
 	require.NoError(t, newTestStore(t, b, leases).Create(ctx, "/leases/test-ns/l", lease, &example.Pod{}, 0))
 	b.Close()
 
-	require.NoError(t, ResetImport(ctx, dsn))
-	require.NoError(t, CheckImportTarget(ctx, dsn))
+	require.NoError(t, ResetImport(ctx, Database{DSN: dsn}, ""))
+	require.NoError(t, CheckImportTarget(ctx, Database{DSN: dsn}, ""))
 }
 
 // WriteObjects writes as API servers do, above the floor, so watches see its
@@ -184,7 +184,7 @@ func TestWriteObjects(t *testing.T) {
 		require.NoError(t, err)
 		return append([]byte("test!"), data...)
 	}
-	require.NoError(t, ImportFromEtcd(ctx, dsn, rev, floor, false, seqOf([]Object{
+	require.NoError(t, ImportFromEtcd(ctx, Database{DSN: dsn}, EtcdCopy{Revision: rev, Floor: floor, Frozen: false}, seqOf([]Object{
 		{Key: "/leases/ns/gone", Revision: 40, Value: stored("gone")},
 		{Key: "/leases/ns/l", Revision: 50, Value: stored("l")},
 		{Key: "/pods/ns/p", Revision: 60, Value: stored("p")},
@@ -200,7 +200,7 @@ func TestWriteObjects(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(w.Stop)
 
-	require.NoError(t, WriteObjects(ctx, dsn, "", []Object{{Key: "/leases/ns/l", Value: stored("l")}}, []string{"/leases/ns/gone", "/leases/ns/never"}))
+	require.NoError(t, WriteObjects(ctx, Database{DSN: dsn}, "", []Object{{Key: "/leases/ns/l", Value: stored("l")}}, []string{"/leases/ns/gone", "/leases/ns/never"}))
 	modified := nextEvent(t, w)
 	require.Equal(t, watch.Modified, modified.Type)
 	require.Equal(t, fmt.Sprint(floor+1), modified.Object.(*example.Pod).ResourceVersion)
@@ -208,8 +208,8 @@ func TestWriteObjects(t *testing.T) {
 	require.Equal(t, watch.Deleted, deleted.Type)
 	require.Equal(t, "gone", deleted.Object.(*example.Pod).Name)
 
-	require.Equal(t, []Object{{Key: "/leases/ns/l", Revision: floor + 1, Value: stored("l")}}, readAll(t, ReadLeases(ctx, dsn)))
-	highest, err := HighestRevision(ctx, dsn)
+	require.Equal(t, []Object{{Key: "/leases/ns/l", Revision: floor + 1, Value: stored("l")}}, readAll(t, ReadLeases(ctx, Database{DSN: dsn})))
+	highest, err := HighestRevision(ctx, Database{DSN: dsn})
 	require.NoError(t, err)
 	require.Equal(t, int64(floor+2), highest)
 }
@@ -220,13 +220,13 @@ func TestWriteObjectsSplitsLargeWrites(t *testing.T) {
 	ctx := t.Context()
 	dsn := migratedDatabase(t, "milo_write_objects_large_test")
 	const floor = 1000
-	require.NoError(t, ImportFromEtcd(ctx, dsn, 500, floor, false, seqOf(nil)))
+	require.NoError(t, ImportFromEtcd(ctx, Database{DSN: dsn}, EtcdCopy{Revision: 500, Floor: floor, Frozen: false}, seqOf(nil)))
 	var puts []Object
 	for i := range 100 {
 		puts = append(puts, Object{Key: fmt.Sprintf("/leases/ns/l%03d", i), Value: bytes.Repeat([]byte("v"), 180<<10)})
 	}
-	require.NoError(t, WriteObjects(ctx, dsn, "p", puts, nil))
-	written := readAll(t, ReadLeases(ctx, dsn))
+	require.NoError(t, WriteObjects(ctx, Database{DSN: dsn}, "p", puts, nil))
+	written := readAll(t, ReadLeases(ctx, Database{DSN: dsn}))
 	require.Len(t, written, 100)
 	for i, o := range written {
 		require.Equal(t, int64(floor+1+i), o.Revision, o.Key)

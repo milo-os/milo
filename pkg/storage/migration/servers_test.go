@@ -2,10 +2,12 @@ package migration
 
 import (
 	"context"
+	"maps"
 	"net"
 	"os"
 	"syscall"
 	"testing"
+	"time"
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
@@ -61,11 +63,14 @@ func TestParseState(t *testing.T) {
 	}
 	label := func(name, value string) *dto.LabelPair { return &dto.LabelPair{Name: &name, Value: &value} }
 	families := map[string]*dto.MetricFamily{
-		infoMetric: family(infoMetric, 1, label("version", "v1"), label("etcd_prefix", "/datum-core"), label("storage", "etcd")),
+		infoMetric: family(infoMetric, 1, label("version", "v1"), label("etcd_prefix", "/datum-core"), label("storage", "etcd"),
+			label("migration", "milo/m"), label("shutdown_delay", "10s"), label("watch_termination_grace", "15s")),
+		identityMetric: family(identityMetric, 1, label("id", "etcd:00000000000000aa")),
 	}
 	for name, value := range map[string]float64{
 		readOnlyMetric: 1, writesInFlightMetric: 2, writesStoppedMetric: 0,
 		leasesReadOnlyMetric: 0, leaseWritesInFlightMetric: 1, leaseWritesStoppedMetric: 0,
+		revisionFloorMetric: 0,
 	} {
 		families[name] = family(name, value)
 	}
@@ -75,9 +80,14 @@ func TestParseState(t *testing.T) {
 	require.Equal(t, ServerState{
 		ReadOnly: true, WritesInFlight: 2, LeaseWrites: true, LeaseWritesInFlight: 1,
 		Version: "v1", EtcdPrefix: "/datum-core", Storage: "etcd",
+		Migration: "milo/m", ShutdownDelay: 10 * time.Second, WatchTerminationGrace: 15 * time.Second,
+		StorageID: "etcd:00000000000000aa",
 	}, state)
 
-	delete(families, leaseWritesStoppedMetric)
-	_, err = parseState(families)
-	require.ErrorContains(t, err, leaseWritesStoppedMetric)
+	for _, name := range []string{leaseWritesStoppedMetric, identityMetric} {
+		without := maps.Clone(families)
+		delete(without, name)
+		_, err = parseState(without)
+		require.ErrorContains(t, err, name)
+	}
 }

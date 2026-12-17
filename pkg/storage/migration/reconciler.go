@@ -51,6 +51,18 @@ type ServerState struct {
 	// Storage is the engine the server serves from, as its --storage-engine
 	// flag names it.
 	Storage string
+	// Migration is the StorageMigration the server follows, as
+	// <namespace>/<name>.
+	Migration string
+	// ShutdownDelay is how long the server keeps listening once it shuts
+	// down, and WatchTerminationGrace how long it then gives its watches to
+	// close.
+	ShutdownDelay, WatchTerminationGrace time.Duration
+	// StorageID is the storage the server reaches, as EtcdIdentity or
+	// cockroach.DatabaseIdentity name it, and RevisionFloor the floor a
+	// CockroachDB-backed server read when it started.
+	StorageID     string
+	RevisionFloor int64
 }
 
 // Servers reports the API servers of a Deployment.
@@ -70,7 +82,7 @@ type Stores interface {
 	ImportedFloor(ctx context.Context) (int64, bool, error)
 	// Import copies the source's objects at rev, where every write but a
 	// Lease's stopped for good, into the destination, and sets floor.
-	Import(ctx context.Context, rev, floor int64) error
+	Import(ctx context.Context, rev, floor int64, ids StorageIDs) error
 	// Compare returns how many objects the source holds at rev and each one
 	// the destination doesn't hold alike.
 	Compare(ctx context.Context, rev int64) (int, []Difference, error)
@@ -78,7 +90,19 @@ type Stores interface {
 	// found, such as how long reading the source takes.
 	Preflight(ctx context.Context) (string, error)
 	// Reset removes the destination's copy, so a move can start over.
-	Reset(ctx context.Context) error
+	Reset(ctx context.Context, ids StorageIDs) error
+	// Identities name the storages the cutover reaches, as servers name the
+	// ones they reach.
+	Identities(ctx context.Context) (StorageIDs, error)
+	// Bind returns the stores, reaching only the storages ids name from then
+	// on, and recording what they copy as by's, which their Reset alone
+	// removes.
+	Bind(ids StorageIDs, by string) Stores
+	// Confirm checks, before the move first records ids, that it may change
+	// the storages they name. A cutover that restarts later only checks it
+	// reaches the same ones, since the move may have changed what Confirm
+	// checks.
+	Confirm(ctx context.Context, ids StorageIDs) error
 	// SourceChanges returns the source's keys, Leases aside, that changed
 	// since the copy, by a write its servers no longer counted as under way.
 	SourceChanges(ctx context.Context) ([]string, error)
@@ -89,8 +113,13 @@ type Stores interface {
 	SyncLeasesToSource(ctx context.Context) error
 	// Finish removes what the move left behind that would stop the next one,
 	// once no source server is left, and says what it removed.
-	Finish(ctx context.Context) (string, error)
+	Finish(ctx context.Context, ids StorageIDs) (string, error)
 }
+
+// StorageIDs name the storages of a move, as servers name the ones they
+// reach. Import, Reset and Finish check each storage they change against
+// them, on the connections they change it through.
+type StorageIDs struct{ Source, Destination string }
 
 // A StorageMigrationReconciler runs the phases of a StorageMigration, one per
 // reconcile, and records each in the resource's status, so a reconciler that
@@ -123,6 +152,14 @@ type StorageMigrationReconciler struct {
 	SourceWatchHold time.Duration
 	// Done is called once every phase is done.
 	Done func()
+	// UID is the StorageMigration's as the cutover first read it, so it acts
+	// on no other made under the same name. Stop ends the cutover with an
+	// error once that one is gone.
+	UID  types.UID
+	Stop func(error)
+
+	// storages are what Stores.Identities returned, once read.
+	storages *StorageIDs
 }
 
 // next runs the reconciler again right away, as it has to once a phase is
@@ -141,9 +178,15 @@ func (r *StorageMigrationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 func (r *StorageMigrationReconciler) Reconcile(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
 	m, err := r.get(ctx, req.NamespacedName)
-	if apierrors.IsNotFound(err) || ctx.Err() != nil {
+	if ctx.Err() != nil {
 		// Once the move is done, the manager stops, and reconciles still
 		// queued end here.
+		return reconcile.Result{}, nil
+	}
+	if apierrors.IsNotFound(err) || errors.Is(err, errReplaced) {
+		if r.Stop != nil {
+			r.Stop(fmt.Errorf("StorageMigration %s is gone: %w", req.NamespacedName, err))
+		}
 		return reconcile.Result{}, nil
 	}
 	if err != nil {
@@ -163,6 +206,8 @@ func (r *StorageMigrationReconciler) Reconcile(ctx context.Context, req reconcil
 			}
 		})
 	}
+	// An abort gives the source its writes back before it reaches either
+	// storage, so a destination that is down doesn't keep the source frozen.
 	if m.Spec.Abort || timedOut(m) != "" || aborting(m) {
 		return r.abort(ctx, m)
 	}
@@ -176,6 +221,16 @@ func (r *StorageMigrationReconciler) Reconcile(ctx context.Context, req reconcil
 		if !moved {
 			return r.abort(ctx, m)
 		}
+	}
+	// Every step after this one changes the storages, so a cutover that
+	// reaches others than the move started with stops before any.
+	if err := r.checkStorages(ctx, m); err != nil {
+		if !errors.Is(err, errNeedsOperator) {
+			return reconcile.Result{}, err
+		}
+		klog.ErrorS(err, "The storage migration needs an operator", "storageMigration", req.NamespacedName)
+		return reconcile.Result{}, errors.Join(reconcile.TerminalError(err),
+			r.setCondition(ctx, req.NamespacedName, infrav1alpha1.ConditionReady, metav1.ConditionFalse, "WrongStorage", err.Error()))
 	}
 	phase, ok := nextPhase(m)
 	if !ok {
@@ -285,6 +340,33 @@ func (r *StorageMigrationReconciler) abort(ctx context.Context, m *infrav1alpha1
 	return reconcile.Result{}, nil
 }
 
+// checkStorages records the storages the cutover reaches the first time it
+// runs the move, and fails if it reaches others later, such as after the Job
+// restarted with other flags.
+func (r *StorageMigrationReconciler) checkStorages(ctx context.Context, m *infrav1alpha1.StorageMigration) error {
+	if r.storages == nil {
+		ids, err := r.Stores.Identities(ctx)
+		if err != nil {
+			return err
+		}
+		r.storages = &ids
+		r.Stores = r.Stores.Bind(ids, string(m.UID))
+	}
+	if m.Status.SourceStorage == "" {
+		if err := r.Stores.Confirm(ctx, *r.storages); err != nil {
+			return err
+		}
+		return r.updateStatus(ctx, client.ObjectKeyFromObject(m), func(m *infrav1alpha1.StorageMigration) {
+			m.Status.SourceStorage, m.Status.DestinationStorage = r.storages.Source, r.storages.Destination
+		})
+	}
+	if m.Status.SourceStorage != r.storages.Source || m.Status.DestinationStorage != r.storages.Destination {
+		return needsOperator("this cutover reaches source %s and destination %s, and the move started with %s and %s; run it with the storage flags the move started with",
+			r.storages.Source, r.storages.Destination, m.Status.SourceStorage, m.Status.DestinationStorage)
+	}
+	return nil
+}
+
 // reasonTooLate is the Aborted reason of an abort refused because Switch is
 // done. The move then carries on once spec.abort is removed.
 const reasonTooLate = "TooLate"
@@ -387,6 +469,9 @@ func (r *StorageMigrationReconciler) undo(ctx context.Context, m *infrav1alpha1.
 		if wait, err := r.waitForServers(ctx, m, deploymentKey(m, m.Spec.Destination), 0, leaseWritesStopped); err != nil || wait > 0 {
 			return wait, err
 		}
+		if err := r.checkStorages(ctx, m); err != nil {
+			return 0, err
+		}
 		if err := r.Stores.SyncLeasesToSource(ctx); err != nil {
 			return 0, err
 		}
@@ -405,7 +490,10 @@ func (r *StorageMigrationReconciler) undo(ctx context.Context, m *infrav1alpha1.
 	if wait, err := r.waitForServers(ctx, m, deploymentKey(m, m.Spec.Source), 1, readWrite); err != nil || wait > 0 {
 		return wait, err
 	}
-	return 0, r.Stores.Reset(ctx)
+	if err := r.checkStorages(ctx, m); err != nil {
+		return 0, err
+	}
+	return 0, r.Stores.Reset(ctx, *r.storages)
 }
 
 // nextPhase returns m's first phase not yet done.
@@ -454,10 +542,12 @@ func (r *StorageMigrationReconciler) run(ctx context.Context, m *infrav1alpha1.S
 }
 
 // preflight checks what the move needs while writes still work: the source's
-// servers agree on their version and on the etcd prefix this move reads, and
-// serve from the move's source storage, the Deployments don't overlap, the
-// source isn't rolling out, every listed Service routes to the source's
-// servers, etcd was backed up recently, and both storages can take the move.
+// servers follow this move, agree on their version and on the etcd prefix
+// this move reads, serve from the move's source storage and shut down in
+// time, the destination's servers will follow the move, the Deployments don't
+// overlap, the source isn't rolling out, every listed Service routes to the
+// source's servers, etcd was backed up recently, and both storages can take
+// the move. It says what it found, and what would make the move slower.
 func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1alpha1.StorageMigration) (string, error) {
 	states, err := r.states(ctx, m, deploymentKey(m, m.Spec.Source))
 	if err != nil {
@@ -469,9 +559,31 @@ func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1al
 	if err := r.checkServers(m, states, nil); err != nil {
 		return "", err
 	}
-	source, _, err := r.deployments(ctx, m)
+	source, destination, err := r.deployments(ctx, m)
 	if err != nil {
 		return "", err
+	}
+	var warnings []string
+	for _, check := range []func() ([]string, error){
+		func() ([]string, error) { return checkShutdown(source, states) },
+		func() ([]string, error) { return checkDestination(m, destination) },
+	} {
+		w, err := check()
+		if err != nil {
+			return "", err
+		}
+		warnings = append(warnings, w...)
+	}
+	if replicas := ptr.Deref(destination.Spec.Replicas, 1); replicas > 0 {
+		return "", needsOperator("the destination Deployment %s has %d servers; scale it to 0 first, since a server that starts before Copy keeps the revisions it read then", destination.Name, replicas)
+	}
+	if left, err := r.serversLeft(ctx, destination); err != nil {
+		return "", err
+	} else if left > 0 {
+		return "", needsOperator("%d of the destination Deployment %s's servers are still stopping; start the move once they're gone", left, destination.Name)
+	}
+	if slices.Contains(m.Spec.Gates, infrav1alpha1.PhaseDrain) {
+		warnings = append(warnings, "the Drain gate keeps the source's servers up past Switch, where the floor isn't checked again until Check; lift it soon after Switch")
 	}
 	if st, replicas := source.Status, ptr.Deref(source.Spec.Replicas, 1); st.ObservedGeneration < source.Generation ||
 		st.UpdatedReplicas != replicas || st.Replicas != replicas || st.ReadyReplicas != replicas {
@@ -486,26 +598,40 @@ func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1al
 			return "", err
 		}
 	}
-	return r.Stores.Preflight(ctx)
+	found, err := r.Stores.Preflight(ctx)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join(append([]string{found}, warnings...), "; "), nil
 }
 
-// checkServers fails unless every server keeps shared resources under the etcd
-// prefix this move reads, runs the same version as the first source server,
-// and serves the storage the move names for its side.
+// checkServers fails unless every server follows this move, keeps shared
+// resources under the etcd prefix this move reads, runs the same version as
+// the first source server, and serves the storage the move names for its
+// side.
 func (r *StorageMigrationReconciler) checkServers(m *infrav1alpha1.StorageMigration, sources, destinations []ServerState) error {
 	sides := []struct {
 		name    string
 		storage infrav1alpha1.StorageType
+		id      string
 		servers []ServerState
 	}{
-		{"source", m.Spec.Source.Type, sources},
-		{"destination", m.Spec.Destination.Type, destinations},
+		{"source", m.Spec.Source.Type, r.storages.Source, sources},
+		{"destination", m.Spec.Destination.Type, r.storages.Destination, destinations},
 	}
 	if len(sources) == 0 {
 		return errors.New("no source server reports its state")
 	}
+	migration := m.Namespace + "/" + m.Name
 	for _, side := range sides {
 		for _, s := range side.servers {
+			switch s.Migration {
+			case migration:
+			case "":
+				return needsOperator("server %s doesn't report the storage migration it follows; it runs a version older than the move needs", s.Name)
+			default:
+				return needsOperator("server %s follows storage migration %s, not %s", s.Name, s.Migration, migration)
+			}
 			if layout, err := NewEtcdLayout(s.EtcdPrefix); err != nil || layout != r.EtcdLayout {
 				return needsOperator("server %s keeps shared resources under etcd prefix %q, and this move reads %q", s.Name, s.EtcdPrefix, r.EtcdLayout.shared)
 			}
@@ -517,6 +643,11 @@ func (r *StorageMigrationReconciler) checkServers(m *infrav1alpha1.StorageMigrat
 				return needsOperator("server %s doesn't report the storage it serves from; it runs a version older than the move needs", s.Name)
 			case !strings.EqualFold(s.Storage, string(side.storage)):
 				return needsOperator("server %s serves from %s, and this move's %s is %s; check the Deployments the move names", s.Name, s.Storage, side.name, side.storage)
+			case s.StorageID != side.id:
+				return needsOperator("server %s reaches %s, and this move's %s is %s; check the storage flags of the Deployment and the cutover", s.Name, s.StorageID, side.name, side.id)
+			}
+			if side.name == "destination" && side.storage == infrav1alpha1.StorageTypeCockroachDB && m.Status.RevisionFloor != 0 && s.RevisionFloor != m.Status.RevisionFloor {
+				return needsOperator("server %s started at revision floor %d, and the copy set %d", s.Name, s.RevisionFloor, m.Status.RevisionFloor)
 			}
 		}
 	}
@@ -653,7 +784,7 @@ func (r *StorageMigrationReconciler) copy(ctx context.Context, m *infrav1alpha1.
 	case imported && existing != floor:
 		return "", needsOperator("the destination holds floor %d from another import, and this move's is %d", existing, floor)
 	case !imported:
-		if err := r.Stores.Import(ctx, rev, floor); err != nil {
+		if err := r.Stores.Import(ctx, rev, floor, *r.storages); err != nil {
 			return "", err
 		}
 	}
@@ -955,7 +1086,7 @@ func (r *StorageMigrationReconciler) finish(ctx context.Context, m *infrav1alpha
 	if left, err := r.serversLeft(ctx, source); err != nil || left > 0 {
 		return r.ServerPoll, "", err
 	}
-	message, err := r.Stores.Finish(ctx)
+	message, err := r.Stores.Finish(ctx, *r.storages)
 	return 0, message, err
 }
 
@@ -1016,8 +1147,18 @@ func (r *StorageMigrationReconciler) compare(ctx context.Context, rev int64) (in
 
 func (r *StorageMigrationReconciler) get(ctx context.Context, key types.NamespacedName) (*infrav1alpha1.StorageMigration, error) {
 	m := &infrav1alpha1.StorageMigration{}
-	return m, r.Reader.Get(ctx, key, m)
+	if err := r.Reader.Get(ctx, key, m); err != nil {
+		return m, err
+	}
+	if r.UID != "" && m.UID != r.UID {
+		return m, fmt.Errorf("%w: its UID is %s, not %s", errReplaced, m.UID, r.UID)
+	}
+	return m, nil
 }
+
+// errReplaced is a StorageMigration made again under the name of the one the
+// cutover runs.
+var errReplaced = errors.New("another StorageMigration took its name")
 
 // updateStatus applies change to the latest status.
 func (r *StorageMigrationReconciler) updateStatus(ctx context.Context, key types.NamespacedName, change func(*infrav1alpha1.StorageMigration)) error {

@@ -582,6 +582,13 @@ follow.<br/>
         </td>
         <td>false</td>
       </tr><tr>
+        <td><b>destinationStorage</b></td>
+        <td>string</td>
+        <td>
+          <br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
         <td><b>revision</b></td>
         <td>integer</td>
         <td>
@@ -626,6 +633,16 @@ server started with this StorageMigration waits for it before serving.<br/>
 started, which is how many the destination starts.<br/>
           <br/>
             <i>Format</i>: int32<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>sourceStorage</b></td>
+        <td>string</td>
+        <td>
+          SourceStorage and DestinationStorage name the storages the cutover
+reaches, by an etcd cluster's ID or a CockroachDB cluster's ID and
+database, as the move first saw them. Every server on a side has to
+report the same, and a cutover that reaches others stops.<br/>
         </td>
         <td>false</td>
       </tr></tbody>

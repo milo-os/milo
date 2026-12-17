@@ -84,7 +84,7 @@ spec:
     metadata: {labels: *etcd}
     spec:
       serviceAccountName: milo-apiserver
-      terminationGracePeriodSeconds: 10
+      terminationGracePeriodSeconds: 30
       containers:
       - name: milo
         image: milo:cutover
@@ -103,6 +103,7 @@ spec:
         - --etcd-servers=http://etcd:2379
         - --etcd-prefix=/datum-core
         - --shutdown-delay-duration=10s
+        - --shutdown-watch-termination-grace-period=15s
         - --storage-migration=milo/m
         readinessProbe: {httpGet: {path: /readyz, port: 6443, scheme: HTTPS}, periodSeconds: 2}
         volumeMounts: [{name: certs, mountPath: /certs}]
@@ -136,6 +137,7 @@ spec:
         - --service-account-issuer=https://cutover-kind.invalid
         - --etcd-prefix=/datum-core
         - --shutdown-delay-duration=10s
+        - --shutdown-watch-termination-grace-period=15s
         - --storage-engine=cockroachdb
         - --cockroachdb-dsn=postgresql://root@cockroachdb:26257/defaultdb?sslmode=disable
         - --storage-migration=milo/m

@@ -26,7 +26,7 @@ func newResetCockroachDBCommand() *cobra.Command {
 			if cfg.Database == "" || confirm != cfg.Database {
 				return fmt.Errorf("--confirm-database must be %q, the database in --cockroachdb-dsn", cfg.Database)
 			}
-			removed, err := cockroach.EmptyDatabase(cmd.Context(), dsn)
+			removed, err := cockroach.EmptyDatabase(cmd.Context(), cockroach.Database{DSN: dsn})
 			if err != nil {
 				return err
 			}

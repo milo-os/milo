@@ -293,6 +293,8 @@ spec:
                 - ReadOnlyExceptLeases
                 - ReadOnly
                 type: string
+              destinationStorage:
+                type: string
               revision:
                 description: |-
                   Revision is the source's revision once its servers were read-only with
@@ -370,6 +372,13 @@ spec:
                   started, which is how many the destination starts.
                 format: int32
                 type: integer
+              sourceStorage:
+                description: |-
+                  SourceStorage and DestinationStorage name the storages the cutover
+                  reaches, by an etcd cluster's ID or a CockroachDB cluster's ID and
+                  database, as the move first saw them. Every server on a side has to
+                  report the same, and a cutover that reaches others stops.
+                type: string
             type: object
         required:
         - spec
