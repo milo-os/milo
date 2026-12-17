@@ -12,6 +12,7 @@ import (
 	"k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/server/healthz"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/klog/v2"
 
 	projectstorage "go.miloapis.com/milo/internal/apiserver/storage/project"
@@ -66,7 +67,7 @@ func newStorageOptions() storageOptions {
 
 func (o *storageOptions) addFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.engine, "storage-engine", o.engine, "Where the API server stores resources: etcd, or cockroachdb (experimental). Before switching to cockroachdb, apply its schema with \"milo storage migrate\" or --cockroachdb-migrate-on-start.")
-	fs.StringVar(&o.migration, "storage-migration", o.migration, "A StorageMigration in the infrastructure cluster, as <namespace>/<name>, whose status gives this server's storage its mode: ReadWrite, or ReadOnly, where reads and watches work and every write, the server's own included, fails with 429 Too Many Requests. The server doesn't serve until it has read a mode. Set it only for a move between storages.")
+	fs.StringVar(&o.migration, "storage-migration", o.migration, "A StorageMigration in the infrastructure cluster, as <namespace>/<name>, whose status gives this server's storage its mode: ReadWrite; ReadOnlyExceptLeases, where reads, watches and writes to Leases work and every other write, the server's own included, fails with 429 Too Many Requests; or ReadOnly, where every write fails. The server doesn't serve until it has read a mode. Set it only for a move between storages.")
 	o.infraCluster.AddFlags(fs)
 	fs.Var(&o.dsn, "cockroachdb-dsn", "Connection string for the CockroachDB database, such as postgresql://milo@cockroachdb:26257/milo?sslmode=verify-full. Required with --storage-engine=cockroachdb.")
 	fs.BoolVar(&o.migrate, "cockroachdb-migrate-on-start", o.migrate, "Apply pending schema migrations when the server starts, as \"milo storage migrate\" does. Servers starting together take turns. The database user then needs permission to change the schema and cluster settings.")
@@ -137,7 +138,9 @@ func (o storageOptions) storageGuard() *storagemode.Guard {
 	if o.migration == "" {
 		return nil
 	}
-	return &storagemode.Guard{}
+	guard := &storagemode.Guard{}
+	legacyregistry.CustomMustRegister(guard.Collector())
+	return guard
 }
 
 // followStorageMigration keeps guard in the mode --storage-migration gives
@@ -162,7 +165,7 @@ func (o storageOptions) followStorageMigration(ctx context.Context, guard *stora
 	if err := storagemode.Follow(ctx, lw, namespace, name, t, guard, storageMigrationFollowTimeout); err != nil {
 		return err
 	}
-	klog.InfoS("Following the storage mode of a StorageMigration", "storageMigration", o.migration, "storage", t, "readOnly", guard.ReadOnly())
+	klog.InfoS("Following the storage mode of a StorageMigration", "storageMigration", o.migration, "storage", t, "mode", guard.Mode())
 	return nil
 }
 
