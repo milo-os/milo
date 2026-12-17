@@ -150,13 +150,14 @@ const (
 	// PhaseSwitch waits until the source servers' watches have had a bookmark
 	// since the freeze, moves Lease writes from the source servers to the
 	// destination's, one side at a time, then points the Services at the
-	// destination servers. Until Drain's source servers stop listening, a
+	// destination servers once they're all ready. Until Drain's source servers stop listening, a
 	// client still connected to one can read Leases older than the
 	// destination's.
 	PhaseSwitch StorageMigrationPhase = "Switch"
-	// PhaseDrain scales the source servers to none, so their clients
-	// reconnect to the destination's, and waits until none takes a new
-	// request. Their open watches drain after that, while writes go on.
+	// PhaseDrain waits until every Service's EndpointSlices list a ready
+	// destination server, then scales the source servers to none, so their
+	// clients reconnect to the destination's, and waits until none takes a
+	// new request. Their open watches drain after that, while writes go on.
 	PhaseDrain StorageMigrationPhase = "Drain"
 	// PhaseCheck confirms that nothing changed either storage since the copy.
 	PhaseCheck StorageMigrationPhase = "Check"
@@ -189,6 +190,10 @@ const (
 	// the destination and the destination's servers may take Lease writes,
 	// so an abort syncs them back.
 	ConditionLeasesMoved = "LeasesMoved"
+	// ConditionServicesMoved is True from just before Switch points the first
+	// Service at the destination, so the move knows clients may have seen
+	// the destination's revisions even if a Service is pointed back.
+	ConditionServicesMoved = "ServicesMoved"
 )
 
 // StorageMigrationEndpoint is one side of a move.
