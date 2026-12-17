@@ -297,3 +297,11 @@ func readAll(t *testing.T, objects iter.Seq2[Object, error]) []Object {
 	}
 	return read
 }
+
+// The test cluster runs without a license.
+func TestLicensed(t *testing.T) {
+	licensed, known, err := Licensed(t.Context(), migratedDatabase(t, "license"))
+	require.NoError(t, err)
+	require.True(t, known)
+	require.False(t, licensed)
+}

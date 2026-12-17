@@ -73,3 +73,57 @@ func TestResetRetriesAnUnreachableDatabase(t *testing.T) {
 	require.Error(t, err)
 	require.NotErrorIs(t, err, errNeedsOperator)
 }
+
+// A move back's Reset removes only its own marker from etcd.
+func TestResetRemovesOnlyItsOwnMarker(t *testing.T) {
+	ctx := t.Context()
+	c := testEtcd(t)
+	layout, err := NewEtcdLayout("/datum-core")
+	require.NoError(t, err)
+	id, err := EtcdIdentity(ctx, c, layout)
+	require.NoError(t, err)
+	ids := StorageIDs{Source: "cockroachdb:1", Destination: id}
+	stores := CockroachDBToEtcd{Etcd: c, Layout: layout}.Bind(ids, "mine")
+
+	require.NoError(t, writeMarker(ctx, c, etcdMarker{Floor: 10, MirrorRevision: 20, By: "other"}))
+	require.ErrorIs(t, stores.Reset(ctx, ids), errNeedsOperator)
+	_, ok, err := readMarker(ctx, c)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	require.NoError(t, writeMarker(ctx, c, etcdMarker{Floor: 10, MirrorRevision: 20, By: "mine"}))
+	require.NoError(t, stores.Reset(ctx, ids))
+	_, ok, err = readMarker(ctx, c)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.NoError(t, stores.Reset(ctx, ids), "nothing to remove")
+}
+
+// A move needs a licensed CockroachDB unless it rehearses, and goes on, saying
+// so, when it can't tell.
+func TestLicenseVerdict(t *testing.T) {
+	for name, tc := range map[string]struct {
+		licensed, known, allow bool
+		says, refuses          string
+	}{
+		"licensed":             {licensed: true, known: true},
+		"unlicensed":           {known: true, refuses: "CockroachDB has no license"},
+		"rehearsing":           {known: true, allow: true, says: "; CockroachDB has no license"},
+		"hidden from the user": {says: "can't tell whether CockroachDB has a license"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			says, err := licenseVerdict(tc.licensed, tc.known, tc.allow)
+			if tc.refuses != "" {
+				require.ErrorIs(t, err, errNeedsOperator)
+				require.ErrorContains(t, err, tc.refuses)
+				return
+			}
+			require.NoError(t, err)
+			if tc.says == "" {
+				require.Empty(t, says)
+			} else {
+				require.Contains(t, says, tc.says)
+			}
+		})
+	}
+}
