@@ -81,13 +81,13 @@ func newRunCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			stores, err := storesFor(cmd.Context(), mgr.GetAPIReader(), types.NamespacedName{Namespace: namespace, Name: name},
+			stores, uid, err := storesFor(cmd.Context(), mgr.GetAPIReader(), types.NamespacedName{Namespace: namespace, Name: name},
 				dsn, c, layout, raise.options())
 			if err != nil {
 				return err
 			}
-			ctx, done := context.WithCancel(cmd.Context())
-			defer done()
+			ctx, stop := context.WithCancelCause(cmd.Context())
+			defer stop(nil)
 			r := &migration.StorageMigrationReconciler{
 				Reader:          mgr.GetAPIReader(),
 				Client:          mgr.GetClient(),
@@ -96,7 +96,9 @@ func newRunCommand() *cobra.Command {
 				Servers:         migration.NewPodServers(mgr.GetAPIReader(), metricsPort, metricsClient),
 				ServerPoll:      serverPoll,
 				SourceWatchHold: sourceWatchHold,
-				Done:            done,
+				Done:            func() { stop(nil) },
+				UID:             uid,
+				Stop:            stop,
 			}
 			if err := r.SetupWithManager(mgr); err != nil {
 				return err
@@ -105,6 +107,9 @@ func newRunCommand() *cobra.Command {
 				return err
 			}
 			if err := cmd.Context().Err(); err != nil {
+				return err
+			}
+			if err := context.Cause(ctx); !errors.Is(err, context.Canceled) {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "StorageMigration %s is done\n", storageMigration)
@@ -170,18 +175,18 @@ func newManager(config *rest.Config, namespace, name string) (ctrl.Manager, erro
 // storesFor returns the stores a StorageMigration moves between, from its
 // spec: forward from etcd to CockroachDB, or back.
 func storesFor(ctx context.Context, reader client.Reader, key types.NamespacedName, dsn string, c *clientv3.Client,
-	layout migration.EtcdLayout, raise migration.RaiseOptions) (migration.Stores, error) {
+	layout migration.EtcdLayout, raise migration.RaiseOptions) (migration.Stores, types.UID, error) {
 	m := &infrav1alpha1.StorageMigration{}
 	if err := reader.Get(ctx, key, m); err != nil {
-		return nil, fmt.Errorf("read StorageMigration %s: %w", key, err)
+		return nil, "", fmt.Errorf("read StorageMigration %s: %w", key, err)
 	}
 	switch [2]infrav1alpha1.StorageType{m.Spec.Source.Type, m.Spec.Destination.Type} {
 	case [2]infrav1alpha1.StorageType{infrav1alpha1.StorageTypeEtcd, infrav1alpha1.StorageTypeCockroachDB}:
-		return migration.EtcdToCockroachDB{Etcd: c, Layout: layout, DSN: dsn}, nil
+		return migration.EtcdToCockroachDB{Etcd: c, Layout: layout, DSN: dsn}, m.UID, nil
 	case [2]infrav1alpha1.StorageType{infrav1alpha1.StorageTypeCockroachDB, infrav1alpha1.StorageTypeEtcd}:
-		return migration.CockroachDBToEtcd{DSN: dsn, Etcd: c, Layout: layout, Raise: raise}, nil
+		return migration.CockroachDBToEtcd{DSN: dsn, Etcd: c, Layout: layout, Raise: raise}, m.UID, nil
 	}
-	return nil, fmt.Errorf("StorageMigration %s moves from %s to %s, which isn't supported", key, m.Spec.Source.Type, m.Spec.Destination.Type)
+	return nil, "", fmt.Errorf("StorageMigration %s moves from %s to %s, which isn't supported", key, m.Spec.Source.Type, m.Spec.Destination.Type)
 }
 
 // metricsFlags say how to reach the API servers' metrics endpoints.

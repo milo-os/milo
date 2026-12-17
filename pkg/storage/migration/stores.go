@@ -15,28 +15,44 @@ import (
 
 // EtcdToCockroachDB are the stores of a move from etcd to CockroachDB.
 type EtcdToCockroachDB struct {
-	Etcd   clientv3.KV
+	Etcd   *clientv3.Client
 	Layout EtcdLayout
 	// DSN is the CockroachDB database's connection string.
 	DSN string
+
+	// id is the database's identity, and by the move's, once Bind recorded
+	// them.
+	id, by string
 }
 
 var _ Stores = EtcdToCockroachDB{}
+
+func (s EtcdToCockroachDB) Bind(ids StorageIDs, by string) Stores {
+	s.id, s.by = ids.Destination, by
+	return s
+}
+
+// db is the database, checked on each connection once Bind ran.
+func (s EtcdToCockroachDB) db() cockroach.Database { return cockroach.Database{DSN: s.DSN, ID: s.id} }
 
 func (s EtcdToCockroachDB) SourceRevision(ctx context.Context) (int64, error) {
 	return EtcdRevision(ctx, s.Etcd)
 }
 
 func (s EtcdToCockroachDB) ImportedFloor(ctx context.Context) (int64, bool, error) {
-	return cockroach.ImportedRevisionFloor(ctx, s.DSN)
+	return cockroach.ImportedRevisionFloor(ctx, s.db())
 }
 
-func (s EtcdToCockroachDB) Import(ctx context.Context, rev, floor int64) error {
-	return compacted(rev, cockroach.ImportFromEtcd(ctx, s.DSN, rev, floor, true, ReadEtcd(ctx, s.Etcd, s.Layout, rev)))
+func (s EtcdToCockroachDB) Import(ctx context.Context, rev, floor int64, ids StorageIDs) error {
+	if err := checkEtcd(ctx, s.Etcd, s.Layout, ids.Source); err != nil {
+		return err
+	}
+	return compacted(rev, cockroach.ImportFromEtcd(ctx, s.db(),
+		cockroach.EtcdCopy{Revision: rev, Floor: floor, Frozen: true, Etcd: ids.Source, By: s.by}, ReadEtcd(ctx, s.Etcd, s.Layout, rev)))
 }
 
 func (s EtcdToCockroachDB) Compare(ctx context.Context, rev int64) (int, []Difference, error) {
-	n, diffs, err := Compare(ReadEtcd(ctx, s.Etcd, s.Layout, rev), cockroach.ReadObjects(ctx, s.DSN))
+	n, diffs, err := Compare(ReadEtcd(ctx, s.Etcd, s.Layout, rev), cockroach.ReadObjects(ctx, s.db()))
 	return n, diffs, compacted(rev, err)
 }
 
@@ -44,7 +60,7 @@ func (s EtcdToCockroachDB) Compare(ctx context.Context, rev int64) (int, []Diffe
 // under the layout from etcd, which fails on a key attached to a lease and
 // shows how long the copy will read for.
 func (s EtcdToCockroachDB) Preflight(ctx context.Context) (string, error) {
-	if err := cockroach.CheckImportTarget(ctx, s.DSN); err != nil {
+	if err := cockroach.CheckImportTarget(ctx, s.db(), s.by); err != nil {
 		return "", needsOperator("CockroachDB can't take the import: %v", err)
 	}
 	rev, err := EtcdRevision(ctx, s.Etcd)
@@ -58,8 +74,21 @@ func (s EtcdToCockroachDB) Preflight(ctx context.Context) (string, error) {
 	return fmt.Sprintf("etcd holds %d objects, read in %s; CockroachDB is empty", n, took), nil
 }
 
+func (s EtcdToCockroachDB) Identities(ctx context.Context) (StorageIDs, error) {
+	source, err := EtcdIdentity(ctx, s.Etcd, s.Layout)
+	if err != nil {
+		return StorageIDs{}, err
+	}
+	destination, err := cockroach.DatabaseIdentity(ctx, s.DSN)
+	return StorageIDs{source, destination}, err
+}
+
+// Confirm finds nothing to check: etcd's servers confirm the source at
+// Preflight, before the copy writes to the destination.
+func (s EtcdToCockroachDB) Confirm(context.Context, StorageIDs) error { return nil }
+
 func (s EtcdToCockroachDB) SourceChanges(ctx context.Context) ([]string, error) {
-	return etcdChangesSinceCopy(ctx, s.Etcd, s.Layout, cockroach.ReadKeys(ctx, s.DSN))
+	return etcdChangesSinceCopy(ctx, s.Etcd, s.Layout, cockroach.ReadKeys(ctx, s.db()))
 }
 
 func (s EtcdToCockroachDB) SyncLeasesToDestination(ctx context.Context) error {
@@ -67,27 +96,34 @@ func (s EtcdToCockroachDB) SyncLeasesToDestination(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return syncLeasesToCockroach(ctx, s.DSN, leases)
+	return syncLeasesToCockroach(ctx, s.db(), leases)
 }
 
 func (s EtcdToCockroachDB) SyncLeasesToSource(ctx context.Context) error {
-	leases, err := readCockroachLeases(ctx, s.DSN)
+	leases, err := readCockroachLeases(ctx, s.db())
 	if err != nil {
 		return err
 	}
 	return syncLeasesToEtcd(ctx, s.Etcd, s.Layout, leases)
 }
 
-func (s EtcdToCockroachDB) Reset(ctx context.Context) error {
-	if err := cockroach.ResetImport(ctx, s.DSN); err != nil {
-		return needsOperator("remove the import from CockroachDB: %v", err)
+func (s EtcdToCockroachDB) Reset(ctx context.Context, ids StorageIDs) error {
+	err := cockroach.ResetImport(ctx, s.db(), s.by)
+	if errors.Is(err, cockroach.ErrRefused) {
+		return needsOperator("remove the import from CockroachDB: %v; milo cutover reset-cockroachdb empties it", err)
+	}
+	if err != nil {
+		return fmt.Errorf("remove the import from CockroachDB: %w", err)
 	}
 	return nil
 }
 
 // Finish removes the marker a finished move back left in etcd, which would
 // stop the next move back. The rest of etcd stays, as it was at the copy.
-func (s EtcdToCockroachDB) Finish(ctx context.Context) (string, error) {
+func (s EtcdToCockroachDB) Finish(ctx context.Context, ids StorageIDs) (string, error) {
+	if err := checkEtcd(ctx, s.Etcd, s.Layout, ids.Source); err != nil {
+		return "", err
+	}
 	removed, err := removeMarker(ctx, s.Etcd)
 	if err != nil || !removed {
 		return "", err
@@ -116,12 +152,24 @@ type CockroachDBToEtcd struct {
 	Etcd   *clientv3.Client
 	Layout EtcdLayout
 	Raise  RaiseOptions
+
+	// id is the database's identity, and by the move's, once Bind recorded
+	// them.
+	id, by string
 }
 
 var _ Stores = CockroachDBToEtcd{}
 
+func (s CockroachDBToEtcd) Bind(ids StorageIDs, by string) Stores {
+	s.id, s.by = ids.Source, by
+	return s
+}
+
+// db is the database, checked on each connection once Bind ran.
+func (s CockroachDBToEtcd) db() cockroach.Database { return cockroach.Database{DSN: s.DSN, ID: s.id} }
+
 func (s CockroachDBToEtcd) SourceRevision(ctx context.Context) (int64, error) {
-	return cockroach.HighestRevision(ctx, s.DSN)
+	return cockroach.HighestRevision(ctx, s.db())
 }
 
 func (s CockroachDBToEtcd) ImportedFloor(ctx context.Context) (int64, bool, error) {
@@ -133,11 +181,14 @@ func (s CockroachDBToEtcd) ImportedFloor(ctx context.Context) (int64, bool, erro
 // revision above any CockroachDB issued, mirrors CockroachDB's objects into
 // etcd, compacts etcd, so a watch or read from before gets 410 Gone, then
 // records that.
-func (s CockroachDBToEtcd) Import(ctx context.Context, _, floor int64) error {
+func (s CockroachDBToEtcd) Import(ctx context.Context, _, floor int64, ids StorageIDs) error {
+	if err := checkEtcd(ctx, s.Etcd, s.Layout, ids.Destination); err != nil {
+		return err
+	}
 	if err := RaiseEtcdRevision(ctx, s.Etcd, floor, s.Raise); err != nil {
 		return err
 	}
-	if _, err := MirrorToEtcd(ctx, s.Etcd, s.Layout, cockroach.ReadObjects(ctx, s.DSN)); err != nil {
+	if _, err := MirrorToEtcd(ctx, s.Etcd, s.Layout, cockroach.ReadObjects(ctx, s.db())); err != nil {
 		return err
 	}
 	rev, err := EtcdRevision(ctx, s.Etcd)
@@ -151,7 +202,7 @@ func (s CockroachDBToEtcd) Import(ctx context.Context, _, floor int64) error {
 	if err := compact(ctx, s.Etcd, floor); err != nil {
 		return err
 	}
-	return writeMarker(ctx, s.Etcd, etcdMarker{Floor: floor, MirrorRevision: rev})
+	return writeMarker(ctx, s.Etcd, etcdMarker{Floor: floor, MirrorRevision: rev, By: s.by})
 }
 
 // Compare compares CockroachDB's objects with etcd's by value, since the copy
@@ -176,7 +227,7 @@ func (s CockroachDBToEtcd) Compare(ctx context.Context, _ int64) (int, []Differe
 			}
 		}
 	}
-	n, diffs, err := CompareValues(cockroach.ReadObjects(ctx, s.DSN), etcd)
+	n, diffs, err := CompareValues(cockroach.ReadObjects(ctx, s.db()), etcd)
 	if err == nil && len(changed) > 0 {
 		err = needsOperator("%d keys in etcd changed after the copy at revision %d, such as %s", len(changed), m.MirrorRevision, changed[0])
 	}
@@ -188,7 +239,7 @@ func (s CockroachDBToEtcd) Compare(ctx context.Context, _ int64) (int, []Differe
 // no earlier copy, and that etcd's databases have room for the raise. It says
 // how far etcd's revision has to rise.
 func (s CockroachDBToEtcd) Preflight(ctx context.Context) (string, error) {
-	expiring, err := cockroach.ExpiringObjects(ctx, s.DSN)
+	expiring, err := cockroach.ExpiringObjects(ctx, s.db())
 	if err != nil {
 		return "", err
 	}
@@ -203,7 +254,7 @@ func (s CockroachDBToEtcd) Preflight(ctx context.Context) (string, error) {
 	if err := checkDBSize(ctx, s.Etcd, s.Raise.MaxDBSize); err != nil {
 		return "", err
 	}
-	highest, err := cockroach.HighestRevision(ctx, s.DSN)
+	highest, err := cockroach.HighestRevision(ctx, s.db())
 	if err != nil {
 		return "", err
 	}
@@ -212,7 +263,7 @@ func (s CockroachDBToEtcd) Preflight(ctx context.Context) (string, error) {
 		return "", err
 	}
 	var largest largestObject
-	n, took, err := timedCount(largest.track(s.Layout, cockroach.ReadObjects(ctx, s.DSN)))
+	n, took, err := timedCount(largest.track(s.Layout, cockroach.ReadObjects(ctx, s.db())))
 	if err != nil {
 		return "", err
 	}
@@ -253,6 +304,31 @@ func (l largestObject) check() error {
 	return nil
 }
 
+func (s CockroachDBToEtcd) Identities(ctx context.Context) (StorageIDs, error) {
+	source, err := cockroach.DatabaseIdentity(ctx, s.DSN)
+	if err != nil {
+		return StorageIDs{}, err
+	}
+	destination, err := EtcdIdentity(ctx, s.Etcd, s.Layout)
+	return StorageIDs{source, destination}, err
+}
+
+// Confirm fails unless etcd is the one CockroachDB's objects came from, which
+// the servers of the move from it confirmed, since no server confirms it
+// before the copy writes to it.
+func (s CockroachDBToEtcd) Confirm(ctx context.Context, ids StorageIDs) error {
+	from, err := cockroach.ImportedFrom(ctx, s.db())
+	switch {
+	case err != nil:
+		return err
+	case from == "":
+		return needsOperator("CockroachDB doesn't record the etcd its objects came from, so nothing confirms %s is where they go back to", ids.Destination)
+	case from != ids.Destination:
+		return needsOperator("CockroachDB's objects came from %s, and this cutover reaches %s; check its etcd flags", from, ids.Destination)
+	}
+	return nil
+}
+
 // SourceChanges finds none: CockroachDB-backed servers count a write as under
 // way until its batch ends, so once they report none, nothing more lands.
 func (s CockroachDBToEtcd) SourceChanges(context.Context) ([]string, error) {
@@ -260,25 +336,38 @@ func (s CockroachDBToEtcd) SourceChanges(context.Context) ([]string, error) {
 }
 
 func (s CockroachDBToEtcd) SyncLeasesToDestination(ctx context.Context) error {
-	return EtcdToCockroachDB{Etcd: s.Etcd, Layout: s.Layout, DSN: s.DSN}.SyncLeasesToSource(ctx)
+	return EtcdToCockroachDB{Etcd: s.Etcd, Layout: s.Layout, DSN: s.DSN, id: s.id}.SyncLeasesToSource(ctx)
 }
 
 func (s CockroachDBToEtcd) SyncLeasesToSource(ctx context.Context) error {
-	return EtcdToCockroachDB{Etcd: s.Etcd, Layout: s.Layout, DSN: s.DSN}.SyncLeasesToDestination(ctx)
+	return EtcdToCockroachDB{Etcd: s.Etcd, Layout: s.Layout, DSN: s.DSN, id: s.id}.SyncLeasesToDestination(ctx)
 }
 
 // Reset removes the marker of a copy into etcd. The copied objects stay, and a
 // later copy writes over them.
-func (s CockroachDBToEtcd) Reset(ctx context.Context) error {
-	_, err := removeMarker(ctx, s.Etcd)
+func (s CockroachDBToEtcd) Reset(ctx context.Context, ids StorageIDs) error {
+	if err := checkEtcd(ctx, s.Etcd, s.Layout, ids.Destination); err != nil {
+		return err
+	}
+	m, ok, err := readMarker(ctx, s.Etcd)
+	switch {
+	case err != nil:
+		return err
+	case ok && m.By != s.by:
+		return needsOperator("etcd holds the marker of another move back, by %q, which its own Finish removes", m.By)
+	}
+	_, err = removeMarker(ctx, s.Etcd)
 	return err
 }
 
 // Finish empties CockroachDB, whose objects etcd now holds, so the next move
 // from etcd can import into it, and removes the copy's marker from etcd,
 // which would stop the next move back.
-func (s CockroachDBToEtcd) Finish(ctx context.Context) (string, error) {
-	removed, err := cockroach.EmptyDatabase(ctx, s.DSN)
+func (s CockroachDBToEtcd) Finish(ctx context.Context, ids StorageIDs) (string, error) {
+	if err := checkEtcd(ctx, s.Etcd, s.Layout, ids.Destination); err != nil {
+		return "", err
+	}
+	removed, err := cockroach.EmptyDatabase(ctx, s.db())
 	if err != nil {
 		return "", fmt.Errorf("empty CockroachDB: %w", err)
 	}

@@ -234,6 +234,37 @@ func TestFollowAppliesEachSidesMode(t *testing.T) {
 	})
 }
 
+// A destination's server that reaches another storage than the move records
+// stays read-only and unready, and a source's server follows its mode.
+func TestFollowHoldsADestinationOnAnotherStorage(t *testing.T) {
+	m := migration(infrav1alpha1.StorageModeReadOnlyExceptLeases, infrav1alpha1.StorageModeReadWrite)
+	m.Status.DestinationStorage = "cockroachdb:a"
+	follow := func(t infrav1alpha1.StorageType, id string) *Guard {
+		guard := &Guard{}
+		guard.SetStorageIdentity(id, 0)
+		reconcile(guard, t, m)
+		return guard
+	}
+	ready := func(g *Guard) error { return g.StorageCheck().Check(nil) }
+
+	other := follow(infrav1alpha1.StorageTypeCockroachDB, "cockroachdb:b")
+	require.Equal(t, infrav1alpha1.StorageModeReadOnly, other.Mode())
+	require.ErrorContains(t, ready(other), "reaches storage cockroachdb:b")
+
+	destination := follow(infrav1alpha1.StorageTypeCockroachDB, "cockroachdb:a")
+	require.Equal(t, infrav1alpha1.StorageModeReadWrite, destination.Mode())
+	require.NoError(t, ready(destination))
+
+	source := follow(infrav1alpha1.StorageTypeEtcd, "etcd:1/datum-core/")
+	require.Equal(t, infrav1alpha1.StorageModeReadOnlyExceptLeases, source.Mode())
+	require.NoError(t, ready(source))
+
+	m.Status.DestinationStorage = "cockroachdb:b"
+	reconcile(other, infrav1alpha1.StorageTypeCockroachDB, m)
+	require.Equal(t, infrav1alpha1.StorageModeReadWrite, other.Mode())
+	require.NoError(t, ready(other))
+}
+
 // Decorate gives Leases' storage the Lease mode, and every other storage the
 // mode for the rest.
 func TestDecorateKnowsLeaseStorage(t *testing.T) {

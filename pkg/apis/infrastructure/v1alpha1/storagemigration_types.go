@@ -214,6 +214,15 @@ type StorageMigrationStatus struct {
 	// +optional
 	DestinationMode StorageMode `json:"destinationMode,omitempty"`
 
+	// SourceStorage and DestinationStorage name the storages the cutover
+	// reaches, by an etcd cluster's ID or a CockroachDB cluster's ID and
+	// database, as the move first saw them. Every server on a side has to
+	// report the same, and a cutover that reaches others stops.
+	// +optional
+	SourceStorage string `json:"sourceStorage,omitempty"`
+	// +optional
+	DestinationStorage string `json:"destinationStorage,omitempty"`
+
 	// Revision is the source's revision once its servers were read-only with
 	// no write under way. The copy reads the source at it.
 	// +optional

@@ -2,7 +2,9 @@ package migration
 
 import (
 	"bytes"
+	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -38,16 +40,36 @@ func TestLargestObject(t *testing.T) {
 func TestFinishRemovesAnEarlierMoveBacksMarker(t *testing.T) {
 	ctx := t.Context()
 	c := testEtcd(t)
-	stores := EtcdToCockroachDB{Etcd: c}
-	message, err := stores.Finish(ctx)
+	layout, err := NewEtcdLayout("/datum-core")
+	require.NoError(t, err)
+	stores := EtcdToCockroachDB{Etcd: c, Layout: layout}
+	id, err := EtcdIdentity(ctx, c, layout)
+	require.NoError(t, err)
+	ids := StorageIDs{Source: id}
+	message, err := stores.Finish(ctx, ids)
 	require.NoError(t, err)
 	require.Empty(t, message)
 
 	require.NoError(t, writeMarker(ctx, c, etcdMarker{Floor: 10, MirrorRevision: 20}))
-	message, err = stores.Finish(ctx)
+	_, err = stores.Finish(ctx, StorageIDs{Source: "etcd:0000000000000001/datum-core/"})
+	require.ErrorIs(t, err, errNeedsOperator, "another etcd")
+	other, err := NewEtcdLayout("/registry")
+	require.NoError(t, err)
+	_, err = EtcdToCockroachDB{Etcd: c, Layout: other}.Finish(ctx, ids)
+	require.ErrorIs(t, err, errNeedsOperator, "another prefix")
+	message, err = stores.Finish(ctx, ids)
 	require.NoError(t, err)
 	require.Contains(t, message, "removed the marker")
 	_, ok, err := readMarker(ctx, c)
 	require.NoError(t, err)
 	require.False(t, ok)
+}
+
+// A reset that can't reach CockroachDB fails for a retry, not for an operator.
+func TestResetRetriesAnUnreachableDatabase(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	err := EtcdToCockroachDB{DSN: "postgresql://root@127.0.0.1:1/milo?sslmode=disable&connect_timeout=2"}.Reset(ctx, StorageIDs{})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, errNeedsOperator)
 }

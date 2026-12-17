@@ -9,8 +9,11 @@ import (
 	"time"
 
 	"github.com/spf13/pflag"
+	"go.etcd.io/etcd/client/pkg/v3/transport"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/server/healthz"
+	"k8s.io/apiserver/pkg/storage/storagebackend"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/klog/v2"
@@ -21,6 +24,7 @@ import (
 	infracluster "go.miloapis.com/milo/internal/infra-cluster"
 	infrav1alpha1 "go.miloapis.com/milo/pkg/apis/infrastructure/v1alpha1"
 	"go.miloapis.com/milo/pkg/storage/cockroach"
+	"go.miloapis.com/milo/pkg/storage/migration"
 )
 
 const (
@@ -211,7 +215,7 @@ func (o storageOptions) withoutEtcdServersError(errs []error) []error {
 	})
 }
 
-func (o storageOptions) open(ctx context.Context) (generic.StorageDecorator, func(), healthz.HealthChecker, error) {
+func (o storageOptions) open(ctx context.Context, guard *storagemode.Guard) (generic.StorageDecorator, func(), healthz.HealthChecker, error) {
 	if o.engine != storageEngineCockroachDB {
 		return nil, func() {}, nil, nil
 	}
@@ -239,6 +243,14 @@ func (o storageOptions) open(ctx context.Context) (generic.StorageDecorator, fun
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if guard != nil {
+		id, err := backend.Identity(ctx)
+		if err != nil {
+			backend.Close()
+			return nil, nil, nil, err
+		}
+		guard.SetStorageIdentity(id, backend.RevisionFloor())
+	}
 	klog.InfoS("Storing resources in CockroachDB", "maxConns", o.maxConns, "groupCommit", o.groupCommit, "migrateOnStart", o.migrate,
 		"replayWindow", o.replayWindow, "replayEvents", o.replayEvents, "lagReadiness", o.lagReadiness, "watchFeed", o.watchFeed)
 	check := healthz.NamedCheck("cockroachdb", func(r *http.Request) error {
@@ -250,4 +262,35 @@ func (o storageOptions) open(ctx context.Context) (generic.StorageDecorator, fun
 		return backend.WatchReady()
 	})
 	return cockroach.Decorator(backend, projectstorage.ProjectFromPrefix), backend.Close, check, nil
+}
+
+// reportEtcdIdentity exports the etcd cluster the server keeps its objects in,
+// which a storage migration checks against the one it moves.
+func reportEtcdIdentity(ctx context.Context, guard *storagemode.Guard, t storagebackend.TransportConfig, prefix string) error {
+	layout, err := migration.NewEtcdLayout(prefix)
+	if err != nil {
+		return err
+	}
+	cfg := clientv3.Config{Endpoints: t.ServerList, DialTimeout: 10 * time.Second, Context: ctx}
+	if t.CertFile != "" || t.TrustedCAFile != "" {
+		tlsInfo := transport.TLSInfo{CertFile: t.CertFile, KeyFile: t.KeyFile, TrustedCAFile: t.TrustedCAFile}
+		tls, err := tlsInfo.ClientConfig()
+		if err != nil {
+			return fmt.Errorf("load the etcd TLS files: %w", err)
+		}
+		cfg.TLS = tls
+	}
+	c, err := clientv3.New(cfg)
+	if err != nil {
+		return fmt.Errorf("connect to etcd: %w", err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	id, err := migration.EtcdIdentity(ctx, c, layout)
+	if err != nil {
+		return err
+	}
+	guard.SetStorageIdentity(id, 0)
+	return nil
 }

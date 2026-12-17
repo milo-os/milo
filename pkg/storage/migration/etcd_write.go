@@ -204,6 +204,8 @@ func (b *txnBatcher) flush(ctx context.Context) error {
 type etcdMarker struct {
 	Floor          int64 `json:"floor"`
 	MirrorRevision int64 `json:"mirrorRevision"`
+	// By names the storage migration that wrote the marker.
+	By string `json:"by,omitempty"`
 }
 
 func readMarker(ctx context.Context, kv clientv3.KV) (etcdMarker, bool, error) {

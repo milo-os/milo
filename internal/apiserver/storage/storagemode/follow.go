@@ -74,8 +74,18 @@ func Follow(ctx context.Context, lw cache.ListerWatcher, namespace, name string,
 }
 
 // reconcile puts the guard in the mode m gives servers on storage t. It keeps
-// the guard's mode when m gives none.
+// the guard's mode when m gives none. A destination's server that reaches
+// another storage than m records stays read-only.
 func reconcile(guard *Guard, t infrav1alpha1.StorageType, m *infrav1alpha1.StorageMigration) {
+	if want := m.Status.DestinationStorage; t == m.Spec.Destination.Type && want != "" && guard.identity != want {
+		wrong := fmt.Sprintf("the server reaches storage %s, and StorageMigration %s moves to %s", guard.identity, klog.KObj(m), want)
+		if guard.wrongStorage.Swap(&wrong) == nil {
+			klog.ErrorS(nil, "Keeping the storage read-only", "reason", wrong)
+		}
+		guard.SetMode(infrav1alpha1.StorageModeReadOnly)
+		return
+	}
+	guard.wrongStorage.Store(nil)
 	mode := m.ModeFor(t)
 	if !mode.Valid() {
 		klog.InfoS("The StorageMigration gives no mode for this storage; keeping the storage mode",

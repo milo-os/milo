@@ -74,20 +74,20 @@ func (f *readFlags) add(fs *pflag.FlagSet) {
 }
 
 // readEtcd connects to etcd and returns the client, which the caller closes,
-// the revision to read at, and the objects at that revision.
-func (f *readFlags) readEtcd(ctx context.Context) (*clientv3.Client, int64, iter.Seq2[cockroach.Object, error], error) {
+// the layout, the revision to read at, and the objects at that revision.
+func (f *readFlags) readEtcd(ctx context.Context) (*clientv3.Client, migration.EtcdLayout, int64, iter.Seq2[cockroach.Object, error], error) {
 	c, layout, err := f.etcd.connect(ctx)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, migration.EtcdLayout{}, 0, nil, err
 	}
 	rev := f.revision
 	if rev == 0 {
 		if rev, err = migration.EtcdRevision(ctx, c); err != nil {
 			c.Close()
-			return nil, 0, nil, err
+			return nil, migration.EtcdLayout{}, 0, nil, err
 		}
 	}
-	return c, rev, migration.ReadEtcd(ctx, c, layout, rev), nil
+	return c, layout, rev, migration.ReadEtcd(ctx, c, layout, rev), nil
 }
 
 func newImportCommand() *cobra.Command {
@@ -105,13 +105,18 @@ func newImportCommand() *cobra.Command {
 			if read.dsn == "" || buffer <= 0 {
 				return errors.New("--cockroachdb-dsn and a positive --revision-buffer are required")
 			}
-			c, rev, objects, err := read.readEtcd(cmd.Context())
+			c, layout, rev, objects, err := read.readEtcd(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer c.Close()
+			source, err := migration.EtcdIdentity(cmd.Context(), c, layout)
+			if err != nil {
+				return err
+			}
 			floor := rev + buffer
-			if err := cockroach.ImportFromEtcd(cmd.Context(), read.dsn, rev, floor, false, objects); err != nil {
+			from := cockroach.EtcdCopy{Revision: rev, Floor: floor, Etcd: source}
+			if err := cockroach.ImportFromEtcd(cmd.Context(), cockroach.Database{DSN: read.dsn}, from, objects); err != nil {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "imported the objects at etcd revision %d; every project's revisions continue from %d\n", rev, floor)
@@ -135,12 +140,12 @@ func newCompareCommand() *cobra.Command {
 			if read.dsn == "" {
 				return errors.New("--cockroachdb-dsn is required")
 			}
-			c, rev, objects, err := read.readEtcd(cmd.Context())
+			c, _, rev, objects, err := read.readEtcd(cmd.Context())
 			if err != nil {
 				return err
 			}
 			defer c.Close()
-			n, diffs, err := migration.Compare(objects, cockroach.ReadObjects(cmd.Context(), read.dsn))
+			n, diffs, err := migration.Compare(objects, cockroach.ReadObjects(cmd.Context(), cockroach.Database{DSN: read.dsn}))
 			if err != nil {
 				return err
 			}

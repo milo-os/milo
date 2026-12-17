@@ -128,6 +128,29 @@ func etcdChangesSinceCopy(ctx context.Context, kv clientv3.KV, l EtcdLayout, cop
 	return changed, nil
 }
 
+// EtcdIdentity names the etcd cluster c reaches by its cluster ID, and where
+// in it the layout keeps the shared resources.
+func EtcdIdentity(ctx context.Context, c *clientv3.Client, l EtcdLayout) (string, error) {
+	resp, err := c.MemberList(ctx)
+	if err != nil {
+		return "", fmt.Errorf("read etcd's cluster ID: %w", err)
+	}
+	return fmt.Sprintf("etcd:%016x%s", resp.Header.ClusterId, l.shared), nil
+}
+
+// checkEtcd fails unless c reaches the etcd want names, as EtcdIdentity
+// names it.
+func checkEtcd(ctx context.Context, c *clientv3.Client, l EtcdLayout, want string) error {
+	id, err := EtcdIdentity(ctx, c, l)
+	if err != nil {
+		return err
+	}
+	if id != want {
+		return needsOperator("etcd is %s, not %s", id, want)
+	}
+	return nil
+}
+
 // EtcdRevision returns etcd's current revision.
 func EtcdRevision(ctx context.Context, kv clientv3.KV) (int64, error) {
 	resp, err := kv.Get(ctx, projectsPrefix, clientv3.WithCountOnly())

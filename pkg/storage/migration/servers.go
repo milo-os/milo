@@ -28,6 +28,8 @@ const (
 	leaseWritesInFlightMetric = "milo_storage_lease_writes_in_flight"
 	leaseWritesStoppedMetric  = "milo_storage_lease_writes_stopped"
 	infoMetric                = "milo_storage_info"
+	identityMetric            = "milo_storage_identity"
+	revisionFloorMetric       = "milo_storage_revision_floor"
 )
 
 // Dialer opens a connection, as net.Dialer.DialContext does.
@@ -163,21 +165,41 @@ func parseState(families map[string]*dto.MetricFamily) (ServerState, error) {
 		LeaseWrites:         gauge(leasesReadOnlyMetric) == 0,
 		LeaseWritesInFlight: int64(gauge(leaseWritesInFlightMetric)),
 		LeaseWritesStopped:  gauge(leaseWritesStoppedMetric) == 1,
+		RevisionFloor:       int64(gauge(revisionFloorMetric)),
+	}
+	var errs []error
+	duration := func(label string, v string) time.Duration {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s %s label: %w", infoMetric, label, err))
+		}
+		return d
 	}
 	for _, l := range metric(infoMetric).GetLabel() {
-		switch l.GetName() {
+		switch v := l.GetValue(); l.GetName() {
 		case "version":
-			state.Version = l.GetValue()
+			state.Version = v
 		case "etcd_prefix":
-			state.EtcdPrefix = l.GetValue()
+			state.EtcdPrefix = v
 		case "storage":
-			state.Storage = l.GetValue()
+			state.Storage = v
+		case "migration":
+			state.Migration = v
+		case "shutdown_delay":
+			state.ShutdownDelay = duration(l.GetName(), v)
+		case "watch_termination_grace":
+			state.WatchTerminationGrace = duration(l.GetName(), v)
+		}
+	}
+	for _, l := range metric(identityMetric).GetLabel() {
+		if l.GetName() == "id" {
+			state.StorageID = l.GetValue()
 		}
 	}
 	if len(missing) > 0 {
-		return ServerState{}, fmt.Errorf("the server doesn't report %v; it runs a version without storage moves", missing)
+		return ServerState{}, fmt.Errorf("the server doesn't report %v; it runs a version without storage moves, or follows none", missing)
 	}
-	return state, nil
+	return state, errors.Join(errs...)
 }
 
 // terminated reports whether pod's containers all stopped for good.

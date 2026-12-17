@@ -4,12 +4,16 @@ package storagemode
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"sync/atomic"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apiserver/pkg/registry/generic"
+	"k8s.io/apiserver/pkg/server/healthz"
 	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/apiserver/pkg/storage/storagebackend"
 	"k8s.io/apiserver/pkg/storage/storagebackend/factory"
@@ -77,22 +81,67 @@ var kinds = [...]struct {
 var infoMetric = k8smetrics.NewGaugeVec(&k8smetrics.GaugeOpts{
 	Name: "milo_storage_info",
 	Help: "1, labelled with the API server's version, the etcd prefix it keeps shared resources under, " +
-		"and the storage engine it serves from. A storage migration checks the version and prefix are the same " +
-		"on both sides of the move, and that each side serves the engine the move names for it.",
+		"the storage engine it serves from, the storage migration it follows, and how long it waits " +
+		"before it stops listening and for its watches to close once it shuts down. A storage migration " +
+		"checks these before it holds writes.",
 	StabilityLevel: k8smetrics.ALPHA,
-}, []string{"version", "etcd_prefix", "storage"})
+}, []string{"version", "etcd_prefix", "storage", "migration", "shutdown_delay", "watch_termination_grace"})
+
+var identityMetric = k8smetrics.NewGaugeVec(&k8smetrics.GaugeOpts{
+	Name: "milo_storage_identity",
+	Help: "1, labelled with the storage the API server reaches: an etcd cluster's ID, or a CockroachDB " +
+		"database's. A storage migration checks it against the storage it moves.",
+	StabilityLevel: k8smetrics.ALPHA,
+}, []string{"id"})
+
+var floorMetric = k8smetrics.NewGauge(&k8smetrics.GaugeOpts{
+	Name: "milo_storage_revision_floor",
+	Help: "Every project's revision before its first write, as a CockroachDB-backed API server read it " +
+		"when it started, which a storage migration checks against the floor its copy set. 0 on etcd.",
+	StabilityLevel: k8smetrics.ALPHA,
+})
 
 func init() {
 	for _, k := range kinds {
 		legacyregistry.MustRegister(k.readOnly, k.inFlight)
 	}
-	legacyregistry.MustRegister(infoMetric)
+	legacyregistry.MustRegister(infoMetric, identityMetric, floorMetric)
 }
 
-// SetServerInfo exports the server's version, the etcd prefix it keeps shared
-// resources under, and the storage engine it serves from.
-func SetServerInfo(version, etcdPrefix, storage string) {
-	infoMetric.WithLabelValues(version, etcdPrefix, storage).Set(1)
+// ServerInfo is what an API server reports about itself for storage moves.
+type ServerInfo struct {
+	Version, EtcdPrefix, Storage string
+	// Migration is the StorageMigration the server follows, as
+	// <namespace>/<name>, or empty when it follows none.
+	Migration string
+	// ShutdownDelay is how long a server that shuts down keeps listening,
+	// and WatchTerminationGrace how long it then gives its watches to close.
+	ShutdownDelay, WatchTerminationGrace time.Duration
+}
+
+// SetServerInfo exports info.
+func SetServerInfo(info ServerInfo) {
+	infoMetric.WithLabelValues(info.Version, info.EtcdPrefix, info.Storage, info.Migration,
+		info.ShutdownDelay.String(), info.WatchTerminationGrace.String()).Set(1)
+}
+
+// SetStorageIdentity exports the storage the server reaches, and the
+// revision floor it read from CockroachDB, or 0. Call it before Follow.
+func (g *Guard) SetStorageIdentity(id string, floor int64) {
+	g.identity = id
+	identityMetric.WithLabelValues(id).Set(1)
+	floorMetric.Set(float64(floor))
+}
+
+// StorageCheck fails while the server reaches another storage than the one
+// the move it follows records as its destination.
+func (g *Guard) StorageCheck() healthz.HealthChecker {
+	return healthz.NamedCheck("storage-migration", func(*http.Request) error {
+		if wrong := g.wrongStorage.Load(); wrong != nil {
+			return errors.New(*wrong)
+		}
+		return nil
+	})
 }
 
 // A Guard rejects writes to the storage that its mode doesn't allow. The zero
@@ -100,6 +149,10 @@ func SetServerInfo(version, etcdPrefix, storage string) {
 type Guard struct {
 	readOnly [len(kinds)]atomic.Bool
 	inFlight [len(kinds)]atomic.Int64
+	// identity is the storage the server reaches, and wrongStorage why it
+	// isn't the one the move records, if it isn't.
+	identity     string
+	wrongStorage atomic.Pointer[string]
 }
 
 // SetMode puts the storage in mode. Writes already past the guard finish.
