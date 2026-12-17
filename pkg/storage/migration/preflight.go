@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -12,7 +13,14 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	infrav1alpha1 "go.miloapis.com/milo/pkg/apis/infrastructure/v1alpha1"
 )
@@ -129,11 +137,14 @@ func (r *StorageMigrationReconciler) review(ctx context.Context, needs []authori
 	return nil
 }
 
-// accessName names attrs as "verb resource[/subresource] in namespace".
+// accessName names attrs as "verb resource[/subresource] [name] in namespace".
 func accessName(attrs authorizationv1.ResourceAttributes) string {
 	resource := attrs.Resource
 	if attrs.Subresource != "" {
 		resource += "/" + attrs.Subresource
+	}
+	if attrs.Name != "" {
+		resource += " " + attrs.Name
 	}
 	return fmt.Sprintf("%s %s in %s", attrs.Verb, resource, attrs.Namespace)
 }
@@ -184,4 +195,130 @@ func (r *StorageMigrationReconciler) checkRevisionBuffer(ctx context.Context, m 
 			"recreate the move with revisionBuffer at least %d, or shorter timeouts", perSecond, moves, longest, m.Spec.RevisionBuffer, revisionBufferFactor*moves)
 	}
 	return fmt.Sprintf("the source's revision moves %.1f a second, %d in the %s a move can take", perSecond, moves, longest), nil
+}
+
+// kustomizationGVK is a Flux Kustomization, which applies objects from Git
+// and labels each with its own namespace and name.
+var kustomizationGVK = schema.GroupVersionKind{Group: "kustomize.toolkit.fluxcd.io", Version: "v1", Kind: "Kustomization"}
+
+const (
+	fluxNameLabel      = "kustomize.toolkit.fluxcd.io/name"
+	fluxNamespaceLabel = "kustomize.toolkit.fluxcd.io/namespace"
+)
+
+// fluxToSuspend returns the Flux Kustomizations, not suspended yet, that
+// apply the Deployments or a listed Service, which would put back the
+// replicas and selectors the move changes, once it knows the cutover may
+// suspend them. It reads each before Preflight changes anything, and stops
+// for an operator when one a label names isn't there.
+func (r *StorageMigrationReconciler) fluxToSuspend(ctx context.Context, m *infrav1alpha1.StorageMigration, deployments ...*appsv1.Deployment) ([]*unstructured.Unstructured, error) {
+	objects := make([]client.Object, 0, len(deployments)+len(m.Spec.ServiceRefs))
+	for _, d := range deployments {
+		objects = append(objects, d)
+	}
+	for _, ref := range m.Spec.ServiceRefs {
+		svc := &corev1.Service{}
+		if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: ref.Name}, svc); err != nil {
+			return nil, err
+		}
+		objects = append(objects, svc)
+	}
+	var owners []types.NamespacedName
+	for _, o := range objects {
+		name, namespace := o.GetLabels()[fluxNameLabel], o.GetLabels()[fluxNamespaceLabel]
+		switch {
+		case name == "":
+			continue
+		case namespace == "":
+			return nil, needsOperator("%s carries Flux's %s label but not its %s label", o.GetName(), fluxNameLabel, fluxNamespaceLabel)
+		}
+		owners = append(owners, types.NamespacedName{Namespace: namespace, Name: name})
+	}
+	slices.SortFunc(owners, func(a, b types.NamespacedName) int { return strings.Compare(a.String(), b.String()) })
+	var toSuspend []*unstructured.Unstructured
+	var needs []authorizationv1.ResourceAttributes
+	for _, owner := range slices.Compact(owners) {
+		k := &unstructured.Unstructured{}
+		k.SetGroupVersionKind(kustomizationGVK)
+		err := r.Reader.Get(ctx, owner, k)
+		switch {
+		case apierrors.IsNotFound(err) || meta.IsNoMatchError(err):
+			return nil, needsOperator("Flux Kustomization %s, which applies what the move changes, isn't in the cluster: %v", owner, err)
+		case err != nil:
+			return nil, fmt.Errorf("read Flux Kustomization %s: %w", owner, err)
+		}
+		if suspended, _, _ := unstructured.NestedBool(k.Object, "spec", "suspend"); suspended {
+			continue
+		}
+		toSuspend = append(toSuspend, k)
+		needs = append(needs, authorizationv1.ResourceAttributes{Namespace: owner.Namespace, Group: kustomizationGVK.Group, Resource: "kustomizations", Name: owner.Name, Verb: "patch"})
+	}
+	return toSuspend, r.review(ctx, needs)
+}
+
+// suspendFlux suspends each of kustomizations, and records it before
+// suspending it. It says which it suspended.
+func (r *StorageMigrationReconciler) suspendFlux(ctx context.Context, m *infrav1alpha1.StorageMigration, kustomizations []*unstructured.Unstructured) (string, error) {
+	var suspended []string
+	for _, k := range kustomizations {
+		owner := client.ObjectKeyFromObject(k).String()
+		if err := r.updateStatus(ctx, client.ObjectKeyFromObject(m), func(m *infrav1alpha1.StorageMigration) {
+			if !slices.Contains(m.Status.SuspendedKustomizations, owner) {
+				m.Status.SuspendedKustomizations = append(m.Status.SuspendedKustomizations, owner)
+			}
+		}); err != nil {
+			return "", err
+		}
+		patch := client.MergeFrom(k.DeepCopy())
+		if err := unstructured.SetNestedField(k.Object, true, "spec", "suspend"); err != nil {
+			return "", err
+		}
+		klog.InfoS("Suspending a Flux Kustomization for the move", "kustomization", owner)
+		if err := r.Client.Patch(ctx, k, patch); err != nil {
+			return "", err
+		}
+		suspended = append(suspended, owner)
+	}
+	if len(suspended) == 0 {
+		return "", nil
+	}
+	return "suspended Flux Kustomizations " + strings.Join(suspended, ", "), nil
+}
+
+// checkSwitched fails once something outside the move, such as a GitOps
+// controller resumed too early, scales the destination's servers down, points
+// a listed Service away from them, or, when the source's servers are stopped,
+// scales those back up.
+func (r *StorageMigrationReconciler) checkSwitched(ctx context.Context, m *infrav1alpha1.StorageMigration, sourceStopped bool) error {
+	source, destination, err := r.deployments(ctx, m)
+	if err != nil {
+		return err
+	}
+	if err := checkDestinationScaled(m, destination); err != nil {
+		return err
+	}
+	if replicas := ptr.Deref(source.Spec.Replicas, 1); sourceStopped && replicas > 0 {
+		return needsOperator("something scaled the source Deployment %s back to %d servers, which serve stale reads; scale it to 0, and stop what changed it", source.Name, replicas)
+	}
+	want := destination.Spec.Selector.MatchLabels
+	for _, ref := range m.Spec.ServiceRefs {
+		svc := &corev1.Service{}
+		if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: m.Namespace, Name: ref.Name}, svc); err != nil {
+			return err
+		}
+		if !maps.Equal(svc.Spec.Selector, want) {
+			return needsOperator("something pointed Service %s at %v, away from the destination's servers; set its selector to %v, and stop what changed it", svc.Name, svc.Spec.Selector, want)
+		}
+	}
+	return nil
+}
+
+// checkDestinationScaled fails once something outside the move scales the
+// destination below the servers Start gave it.
+func checkDestinationScaled(m *infrav1alpha1.StorageMigration, destination *appsv1.Deployment) error {
+	if replicas := ptr.Deref(destination.Spec.Replicas, 1); replicas < m.Status.SourceReplicas {
+		return needsOperator("something scaled the destination Deployment %s down to %d servers, from the %d Start gave it; scale it back, and stop what changed it",
+			destination.Name, replicas, m.Status.SourceReplicas)
+	}
+	return nil
 }

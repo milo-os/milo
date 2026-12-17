@@ -652,6 +652,17 @@ database, as the move first saw them. Every server on a side has to
 report the same, and a cutover that reaches others stops.<br/>
         </td>
         <td>false</td>
+      </tr><tr>
+        <td><b>suspendedKustomizations</b></td>
+        <td>[]string</td>
+        <td>
+          SuspendedKustomizations are the Flux Kustomizations, as
+<namespace>/<name>, that Preflight suspended because they apply the
+Deployments or the Services. The move never resumes them: once it is
+done, the cluster differs from what they apply until Git catches up,
+and after an abort an operator resumes them.<br/>
+        </td>
+        <td>false</td>
       </tr></tbody>
 </table>
 

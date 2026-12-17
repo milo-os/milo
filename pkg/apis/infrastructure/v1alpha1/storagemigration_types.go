@@ -245,6 +245,15 @@ type StorageMigrationStatus struct {
 	// +optional
 	SourceReplicas int32 `json:"sourceReplicas,omitempty"`
 
+	// SuspendedKustomizations are the Flux Kustomizations, as
+	// <namespace>/<name>, that Preflight suspended because they apply the
+	// Deployments or the Services. The move never resumes them: once it is
+	// done, the cluster differs from what they apply until Git catches up,
+	// and after an abort an operator resumes them.
+	// +optional
+	// +listType=set
+	SuspendedKustomizations []string `json:"suspendedKustomizations,omitempty"`
+
 	// Servers are the API servers the move last read, on either side.
 	// +optional
 	// +listType=map
