@@ -1,0 +1,15 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: notification-email-template-reader
+  annotations:
+    kubernetes.io/display-name: Notification Email Template Viewer
+    kubernetes.io/description: View notification email templates
+spec:
+  launchStage: Beta
+  includedPermissions:
+    # Read-only permissions for EmailTemplate resources
+    - notification.miloapis.com/emailtemplates.get
+    - notification.miloapis.com/emailtemplates/status.get
+    - notification.miloapis.com/emailtemplates.list
+    - notification.miloapis.com/emailtemplates.watch

@@ -25,6 +25,7 @@ resources:
   - notification-email-reader.yaml
   - notification-email-creator.yaml
   - notification-email-admin.yaml
+  - notification-email-template-reader.yaml
   - notification-email-broadcast-reader.yaml
   - notification-email-broadcast-creator.yaml
   - notification-email-broadcast-admin.yaml
