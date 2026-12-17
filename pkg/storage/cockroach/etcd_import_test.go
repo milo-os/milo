@@ -107,6 +107,11 @@ func TestImportFromEtcdSplitsALargeProject(t *testing.T) {
 	}
 	require.NoError(t, ImportFromEtcd(ctx, dsn, 500, 1000, false, seqOf(objects)))
 	require.Equal(t, objects, readAll(t, ReadObjects(ctx, dsn)))
+
+	for i := range objects {
+		objects[i].Value = nil
+	}
+	require.Equal(t, objects, readAll(t, ReadKeys(ctx, dsn)), "keys and revisions, without values")
 }
 
 // Many projects, each split over batches, import whole while the batches
@@ -143,6 +148,89 @@ func TestImportFromEtcdManyBatches(t *testing.T) {
 
 	require.NoError(t, ImportFromEtcd(ctx, dsn, rev, rev+1000, true, seqOf(objects)))
 	require.Equal(t, objects, readAll(t, ReadObjects(ctx, dsn)))
+}
+
+// An import that API servers wrote only Leases to resets, since a move hands
+// leader election to its destination before it can still abort.
+func TestResetImportAfterLeaseWrites(t *testing.T) {
+	ctx := t.Context()
+	dsn := migratedDatabase(t, "milo_import_reset_test")
+	require.NoError(t, ImportFromEtcd(ctx, dsn, 500, 1000, false, seqOf([]Object{
+		{Key: "/pods/test-ns/s", Revision: 50, Value: storedPod(t, "/datum-core/pods/test-ns/s", "s")},
+	})))
+
+	b, err := Open(ctx, dsn, testOptions())
+	require.NoError(t, err)
+	t.Cleanup(b.Close)
+	require.NoError(t, b.hub.waitReady(ctx))
+	leases := testConfig("")
+	leases.ResourcePrefix = "/leases/"
+	lease := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "l", Namespace: "test-ns"}}
+	require.NoError(t, newTestStore(t, b, leases).Create(ctx, "/leases/test-ns/l", lease, &example.Pod{}, 0))
+	b.Close()
+
+	require.NoError(t, ResetImport(ctx, dsn))
+	require.NoError(t, CheckImportTarget(ctx, dsn))
+}
+
+// WriteObjects writes as API servers do, above the floor, so watches see its
+// changes, and a delete of a key with no live object changes nothing.
+func TestWriteObjects(t *testing.T) {
+	ctx := t.Context()
+	dsn := migratedDatabase(t, "milo_write_objects_test")
+	const rev, floor = 500, 1000
+	stored := func(name string) []byte {
+		data, err := runtime.Encode(testCodec(), &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"}})
+		require.NoError(t, err)
+		return append([]byte("test!"), data...)
+	}
+	require.NoError(t, ImportFromEtcd(ctx, dsn, rev, floor, false, seqOf([]Object{
+		{Key: "/leases/ns/gone", Revision: 40, Value: stored("gone")},
+		{Key: "/leases/ns/l", Revision: 50, Value: stored("l")},
+		{Key: "/pods/ns/p", Revision: 60, Value: stored("p")},
+	})))
+
+	b, err := Open(ctx, dsn, testOptions())
+	require.NoError(t, err)
+	t.Cleanup(b.Close)
+	require.NoError(t, b.hub.waitReady(ctx))
+	leases := testConfig("")
+	leases.ResourcePrefix = "/leases/"
+	w, err := newTestStore(t, b, leases).Watch(ctx, "/leases/", storage.ListOptions{ResourceVersion: fmt.Sprint(floor), Predicate: storage.Everything, Recursive: true})
+	require.NoError(t, err)
+	t.Cleanup(w.Stop)
+
+	require.NoError(t, WriteObjects(ctx, dsn, "", []Object{{Key: "/leases/ns/l", Value: stored("l")}}, []string{"/leases/ns/gone", "/leases/ns/never"}))
+	modified := nextEvent(t, w)
+	require.Equal(t, watch.Modified, modified.Type)
+	require.Equal(t, fmt.Sprint(floor+1), modified.Object.(*example.Pod).ResourceVersion)
+	deleted := nextEvent(t, w)
+	require.Equal(t, watch.Deleted, deleted.Type)
+	require.Equal(t, "gone", deleted.Object.(*example.Pod).Name)
+
+	require.Equal(t, []Object{{Key: "/leases/ns/l", Revision: floor + 1, Value: stored("l")}}, readAll(t, ReadLeases(ctx, dsn)))
+	highest, err := HighestRevision(ctx, dsn)
+	require.NoError(t, err)
+	require.Equal(t, int64(floor+2), highest)
+}
+
+// WriteObjects writes more than one CockroachDB statement takes in several
+// transactions, each change still at the project's next revision.
+func TestWriteObjectsSplitsLargeWrites(t *testing.T) {
+	ctx := t.Context()
+	dsn := migratedDatabase(t, "milo_write_objects_large_test")
+	const floor = 1000
+	require.NoError(t, ImportFromEtcd(ctx, dsn, 500, floor, false, seqOf(nil)))
+	var puts []Object
+	for i := range 100 {
+		puts = append(puts, Object{Key: fmt.Sprintf("/leases/ns/l%03d", i), Value: bytes.Repeat([]byte("v"), 180<<10)})
+	}
+	require.NoError(t, WriteObjects(ctx, dsn, "p", puts, nil))
+	written := readAll(t, ReadLeases(ctx, dsn))
+	require.Len(t, written, 100)
+	for i, o := range written {
+		require.Equal(t, int64(floor+1+i), o.Revision, o.Key)
+	}
 }
 
 // storedPod is a pod's value as keyBoundTransformer stores it under etcdKey.
