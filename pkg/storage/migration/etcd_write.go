@@ -49,9 +49,11 @@ type RaiseOptions struct {
 	// API servers on etcd keep their recent history while the versions the
 	// raise writes don't pile up.
 	CompactEvery int64
-	// MaxDBSizeInUse stops the raise, before it writes on, once any member's
-	// database holds more bytes than this. Zero doesn't check.
-	MaxDBSizeInUse int64
+	// MaxDBSize stops the raise, before it writes on, once any member's
+	// database takes more bytes than this. etcd's quota counts the space its
+	// database takes, freed pages included, not only what it holds. Zero
+	// doesn't check.
+	MaxDBSize int64
 }
 
 // RaiseEtcdRevision writes to a key outside every API server's prefix until
@@ -81,7 +83,7 @@ func RaiseEtcdRevision(ctx context.Context, c *clientv3.Client, target int64, o 
 					if err := compact(ctx, c, rev-o.CompactEvery); err != nil {
 						return err
 					}
-					if err := checkDBSize(ctx, c, o.MaxDBSizeInUse); err != nil {
+					if err := checkDBSize(ctx, c, o.MaxDBSize); err != nil {
 						return err
 					}
 				}
@@ -105,10 +107,10 @@ func compact(ctx context.Context, c *clientv3.Client, rev int64) error {
 	return nil
 }
 
-// checkDBSize fails unless every etcd member's database holds at most
-// maxInUse bytes. Zero doesn't check.
-func checkDBSize(ctx context.Context, c *clientv3.Client, maxInUse int64) error {
-	if maxInUse == 0 {
+// checkDBSize fails unless every etcd member's database takes at most max
+// bytes. Zero doesn't check.
+func checkDBSize(ctx context.Context, c *clientv3.Client, max int64) error {
+	if max == 0 {
 		return nil
 	}
 	for _, endpoint := range c.Endpoints() {
@@ -116,9 +118,9 @@ func checkDBSize(ctx context.Context, c *clientv3.Client, maxInUse int64) error 
 		if err != nil {
 			return fmt.Errorf("read the status of etcd member %s: %w", endpoint, err)
 		}
-		if status.DbSizeInUse > maxInUse {
-			return needsOperator("etcd member %s holds %d bytes, more than the %d the raise may fill; defragment it, then run again",
-				endpoint, status.DbSizeInUse, maxInUse)
+		if status.DbSize > max {
+			return needsOperator("etcd member %s's database takes %d bytes, more than the %d the raise may fill; defragment it, then run again",
+				endpoint, status.DbSize, max)
 		}
 	}
 	return nil

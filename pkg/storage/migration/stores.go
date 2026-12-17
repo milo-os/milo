@@ -200,7 +200,7 @@ func (s CockroachDBToEtcd) Preflight(ctx context.Context) (string, error) {
 	} else if ok {
 		return "", needsOperator("etcd holds an earlier copy; abort that move first")
 	}
-	if err := checkDBSize(ctx, s.Etcd, s.Raise.MaxDBSizeInUse); err != nil {
+	if err := checkDBSize(ctx, s.Etcd, s.Raise.MaxDBSize); err != nil {
 		return "", err
 	}
 	highest, err := cockroach.HighestRevision(ctx, s.DSN)
