@@ -62,7 +62,7 @@ func (s EtcdToCockroachDB) Compare(ctx context.Context, rev int64) (int, []Diffe
 // Preflight checks CockroachDB can take an import, and reads every object
 // under the layout from etcd, which fails on a key attached to a lease and
 // shows how long the copy will read for.
-func (s EtcdToCockroachDB) Preflight(ctx context.Context) (string, error) {
+func (s EtcdToCockroachDB) Preflight(ctx context.Context, _ int64) (string, error) {
 	license, err := checkLicense(ctx, s.DSN, s.AllowUnlicensed)
 	if err != nil {
 		return "", err
@@ -271,9 +271,11 @@ func (s CockroachDBToEtcd) Compare(ctx context.Context, _ int64) (int, []Differe
 
 // Preflight checks no CockroachDB object expires, since etcd would need a
 // lease for it, that every object fits in one etcd request, that etcd holds
-// no earlier copy, and that etcd's databases have room for the raise. It says
-// how far etcd's revision has to rise.
-func (s CockroachDBToEtcd) Preflight(ctx context.Context) (string, error) {
+// no earlier copy, and that etcd's databases have room for the raise. Then it
+// raises etcd's revision to buffer past CockroachDB's highest, while writes still
+// work, so Copy only has to raise it as far as CockroachDB's revision moves
+// until the freeze. It says how far it raised it.
+func (s CockroachDBToEtcd) Preflight(ctx context.Context, buffer int64) (string, error) {
 	license, err := checkLicense(ctx, s.DSN, s.AllowUnlicensed)
 	if err != nil {
 		return "", err
@@ -309,7 +311,14 @@ func (s CockroachDBToEtcd) Preflight(ctx context.Context) (string, error) {
 	if err := largest.check(); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("CockroachDB holds %d objects, read in %s, the largest %d bytes; etcd's revision has to rise by %d", n, took, largest.bytes, max(0, highest-rev)) + license, nil
+	if err := RaiseEtcdRevision(ctx, s.Etcd, highest+buffer, s.Raise); err != nil {
+		return "", err
+	}
+	raised, err := EtcdRevision(ctx, s.Etcd)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("CockroachDB holds %d objects, read in %s, the largest %d bytes; raised etcd's revision by %d to %d", n, took, largest.bytes, raised-rev, raised) + license, nil
 }
 
 // largestObject is the object with the largest etcd key and value it has

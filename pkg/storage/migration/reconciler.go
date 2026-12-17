@@ -90,9 +90,10 @@ type Stores interface {
 	// Compare returns how many objects the source holds at rev and each one
 	// the destination doesn't hold alike.
 	Compare(ctx context.Context, rev int64) (int, []Difference, error)
-	// Preflight checks both storages can take the move, and says what it
-	// found, such as how long reading the source takes.
-	Preflight(ctx context.Context) (string, error)
+	// Preflight checks both storages can take the move, readies the
+	// destination for revisions buffer above the source's, and says what it
+	// found and did, such as how long reading the source takes.
+	Preflight(ctx context.Context, buffer int64) (string, error)
 	// Reset removes the destination's copy, so a move can start over.
 	Reset(ctx context.Context, ids StorageIDs) error
 	// Identities name the storages the cutover reaches, as servers name the
@@ -678,7 +679,7 @@ func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1al
 	if err != nil {
 		return "", err
 	}
-	found, err := r.Stores.Preflight(ctx)
+	found, err := r.Stores.Preflight(ctx, m.Spec.RevisionBuffer)
 	if err != nil {
 		return "", err
 	}
