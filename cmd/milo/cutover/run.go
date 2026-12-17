@@ -35,6 +35,7 @@ func newRunCommand() *cobra.Command {
 	var etcd etcdFlags
 	infraCluster := infracluster.Options{KubeconfigFile: "-"}
 	var storageMigration, dsn string
+	var allowUnlicensed bool
 	var metrics metricsFlags
 	metricsPort := 6443
 	serverPoll := 500 * time.Millisecond
@@ -83,7 +84,7 @@ func newRunCommand() *cobra.Command {
 				return err
 			}
 			stores, uid, err := storesFor(cmd.Context(), mgr.GetAPIReader(), types.NamespacedName{Namespace: namespace, Name: name},
-				dsn, c, layout, raise.options())
+				dsn, allowUnlicensed, c, layout, raise.options())
 			if err != nil {
 				return err
 			}
@@ -122,6 +123,7 @@ func newRunCommand() *cobra.Command {
 	infraCluster.AddFlags(cmd.Flags())
 	cmd.Flags().StringVar(&storageMigration, "storage-migration", "", "The StorageMigration to run, as <namespace>/<name>, in the infrastructure cluster.")
 	addDSNFlag(cmd.Flags(), &dsn)
+	cmd.Flags().BoolVar(&allowUnlicensed, "allow-unlicensed-cockroachdb", false, "Run the move with an unlicensed CockroachDB, which can be throttled to a few transactions at once; for rehearsals.")
 	cmd.Flags().DurationVar(&sourceWatchHold, "source-watch-hold", sourceWatchHold, "How long after writes stop Switch starts, and with it Drain stopping the source's servers. "+
 		"With their 10s shutdown delay, their watches stay open over a minute, so each gets a bookmark at the source's last revision and a move to CockroachDB resumes it rather than listing again.")
 	cmd.Flags().IntVar(&metricsPort, "metrics-port", metricsPort, "The API servers' secure port, where each pod serves /metrics.")
@@ -178,7 +180,7 @@ func newManager(config *rest.Config, namespace, name string) (ctrl.Manager, erro
 
 // storesFor returns the stores a StorageMigration moves between, from its
 // spec: forward from etcd to CockroachDB, or back.
-func storesFor(ctx context.Context, reader client.Reader, key types.NamespacedName, dsn string, c *clientv3.Client,
+func storesFor(ctx context.Context, reader client.Reader, key types.NamespacedName, dsn string, allowUnlicensed bool, c *clientv3.Client,
 	layout migration.EtcdLayout, raise migration.RaiseOptions) (migration.Stores, types.UID, error) {
 	m := &infrav1alpha1.StorageMigration{}
 	if err := reader.Get(ctx, key, m); err != nil {
@@ -186,9 +188,9 @@ func storesFor(ctx context.Context, reader client.Reader, key types.NamespacedNa
 	}
 	switch [2]infrav1alpha1.StorageType{m.Spec.Source.Type, m.Spec.Destination.Type} {
 	case [2]infrav1alpha1.StorageType{infrav1alpha1.StorageTypeEtcd, infrav1alpha1.StorageTypeCockroachDB}:
-		return migration.EtcdToCockroachDB{Etcd: c, Layout: layout, DSN: dsn}, m.UID, nil
+		return migration.EtcdToCockroachDB{Etcd: c, Layout: layout, DSN: dsn, AllowUnlicensed: allowUnlicensed}, m.UID, nil
 	case [2]infrav1alpha1.StorageType{infrav1alpha1.StorageTypeCockroachDB, infrav1alpha1.StorageTypeEtcd}:
-		return migration.CockroachDBToEtcd{DSN: dsn, Etcd: c, Layout: layout, Raise: raise}, m.UID, nil
+		return migration.CockroachDBToEtcd{DSN: dsn, Etcd: c, Layout: layout, Raise: raise, AllowUnlicensed: allowUnlicensed}, m.UID, nil
 	}
 	return nil, "", fmt.Errorf("StorageMigration %s moves from %s to %s, which isn't supported", key, m.Spec.Source.Type, m.Spec.Destination.Type)
 }

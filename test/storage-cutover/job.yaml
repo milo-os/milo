@@ -26,5 +26,6 @@ spec:
         - --metrics-key-file=/certs/cutover.key
         - --server-poll-interval=1s
         - --revision-sample=5s
+        - --allow-unlicensed-cockroachdb
         volumeMounts: [{name: certs, mountPath: /certs}]
       volumes: [{name: certs, secret: {secretName: milo-certs}}]

@@ -19,6 +19,9 @@ type EtcdToCockroachDB struct {
 	Layout EtcdLayout
 	// DSN is the CockroachDB database's connection string.
 	DSN string
+	// AllowUnlicensed lets the move run with an unlicensed CockroachDB, as a
+	// rehearsal may.
+	AllowUnlicensed bool
 
 	// id is the database's identity, and by the move's, once Bind recorded
 	// them.
@@ -60,6 +63,10 @@ func (s EtcdToCockroachDB) Compare(ctx context.Context, rev int64) (int, []Diffe
 // under the layout from etcd, which fails on a key attached to a lease and
 // shows how long the copy will read for.
 func (s EtcdToCockroachDB) Preflight(ctx context.Context) (string, error) {
+	license, err := checkLicense(ctx, s.DSN, s.AllowUnlicensed)
+	if err != nil {
+		return "", err
+	}
 	if err := cockroach.CheckImportTarget(ctx, s.db(), s.by); err != nil {
 		return "", needsOperator("CockroachDB can't take the import: %v", err)
 	}
@@ -71,7 +78,32 @@ func (s EtcdToCockroachDB) Preflight(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("etcd holds %d objects, read in %s; CockroachDB is empty", n, took), nil
+	return fmt.Sprintf("etcd holds %d objects, read in %s; CockroachDB is empty", n, took) + license, nil
+}
+
+// checkLicense fails unless the CockroachDB cluster behind dsn has a license,
+// since an unlicensed one is throttled to a handful of transactions at once a
+// week after it starts, or allowUnlicensed. It says, after a separator, when
+// the move runs unlicensed or can't tell.
+func checkLicense(ctx context.Context, dsn string, allowUnlicensed bool) (string, error) {
+	licensed, known, err := cockroach.Licensed(ctx, dsn)
+	if err != nil {
+		return "", err
+	}
+	return licenseVerdict(licensed, known, allowUnlicensed)
+}
+
+// licenseVerdict is checkLicense's answer for what the cluster reported.
+func licenseVerdict(licensed, known, allowUnlicensed bool) (string, error) {
+	switch {
+	case !known:
+		return "; can't tell whether CockroachDB has a license, which takes the VIEWCLUSTERSETTING privilege", nil
+	case licensed:
+		return "", nil
+	case allowUnlicensed:
+		return "; CockroachDB has no license", nil
+	}
+	return "", needsOperator("CockroachDB has no license, so it can be throttled during the move; add one, or pass --allow-unlicensed-cockroachdb to rehearse")
 }
 
 func (s EtcdToCockroachDB) Identities(ctx context.Context) (StorageIDs, error) {
@@ -152,6 +184,9 @@ type CockroachDBToEtcd struct {
 	Etcd   *clientv3.Client
 	Layout EtcdLayout
 	Raise  RaiseOptions
+	// AllowUnlicensed lets the move run with an unlicensed CockroachDB, as a
+	// rehearsal may.
+	AllowUnlicensed bool
 
 	// id is the database's identity, and by the move's, once Bind recorded
 	// them.
@@ -239,6 +274,10 @@ func (s CockroachDBToEtcd) Compare(ctx context.Context, _ int64) (int, []Differe
 // no earlier copy, and that etcd's databases have room for the raise. It says
 // how far etcd's revision has to rise.
 func (s CockroachDBToEtcd) Preflight(ctx context.Context) (string, error) {
+	license, err := checkLicense(ctx, s.DSN, s.AllowUnlicensed)
+	if err != nil {
+		return "", err
+	}
 	expiring, err := cockroach.ExpiringObjects(ctx, s.db())
 	if err != nil {
 		return "", err
@@ -270,7 +309,7 @@ func (s CockroachDBToEtcd) Preflight(ctx context.Context) (string, error) {
 	if err := largest.check(); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("CockroachDB holds %d objects, read in %s, the largest %d bytes; etcd's revision has to rise by %d", n, took, largest.bytes, max(0, highest-rev)), nil
+	return fmt.Sprintf("CockroachDB holds %d objects, read in %s, the largest %d bytes; etcd's revision has to rise by %d", n, took, largest.bytes, max(0, highest-rev)) + license, nil
 }
 
 // largestObject is the object with the largest etcd key and value it has
