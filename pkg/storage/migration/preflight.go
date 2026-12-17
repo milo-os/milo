@@ -112,6 +112,7 @@ func (r *StorageMigrationReconciler) checkAccess(ctx context.Context, m *infrav1
 		{Namespace: m.Namespace, Resource: "services", Verb: "get"},
 		{Namespace: m.Namespace, Resource: "services", Verb: "patch"},
 		{Namespace: m.Namespace, Resource: "pods", Verb: "list"},
+		{Namespace: m.Namespace, Group: "discovery.k8s.io", Resource: "endpointslices", Verb: "list"},
 	}
 	if b := m.Spec.EtcdBackup; b != nil {
 		needs = append(needs, authorizationv1.ResourceAttributes{Namespace: b.Namespace, Group: "batch", Resource: "jobs", Verb: "list"})

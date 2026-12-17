@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -46,6 +48,9 @@ type PodServers struct {
 	Client *http.Client
 	// Dial checks whether a server still listens.
 	Dial Dialer
+	// dropping are the pods, by UID, already reported to drop connections
+	// once they stopped listening.
+	dropping *sync.Map
 }
 
 var _ Servers = PodServers{}
@@ -53,17 +58,27 @@ var _ Servers = PodServers{}
 // NewPodServers returns PodServers that check whether a server listens by
 // connecting to it, waiting a second at most.
 func NewPodServers(reader client.Reader, port int, c *http.Client) PodServers {
-	return PodServers{Reader: reader, Port: port, Client: c, Dial: (&net.Dialer{Timeout: time.Second}).DialContext}
+	return PodServers{Reader: reader, Port: port, Client: c, Dial: (&net.Dialer{Timeout: time.Second}).DialContext, dropping: &sync.Map{}}
 }
 
 func (s PodServers) States(ctx context.Context, deployment types.NamespacedName) ([]ServerState, error) {
+	return s.states(ctx, deployment, func(*corev1.Pod) bool { return true })
+}
+
+func (s PodServers) ReadyStates(ctx context.Context, deployment types.NamespacedName) ([]ServerState, error) {
+	return s.states(ctx, deployment, podReady)
+}
+
+// states reads the state of the Deployment's running pods that include
+// returns true for.
+func (s PodServers) states(ctx context.Context, deployment types.NamespacedName, include func(*corev1.Pod) bool) ([]ServerState, error) {
 	pods, err := s.pods(ctx, deployment)
 	if err != nil {
 		return nil, err
 	}
 	states := make([]ServerState, 0, len(pods))
 	for _, pod := range pods {
-		if pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" {
+		if pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" || !include(&pod) {
 			continue
 		}
 		state, err := s.state(ctx, "https://"+net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(s.Port))+"/metrics")
@@ -83,8 +98,21 @@ func (s PodServers) Listening(ctx context.Context, deployment types.NamespacedNa
 	}
 	var listening []string
 	for _, pod := range pods {
-		if !stoppedListening(ctx, s.Dial, &pod, s.Port) {
-			listening = append(listening, pod.Name)
+		stopped, err := stoppedListening(ctx, s.Dial, &pod, s.Port)
+		if stopped {
+			continue
+		}
+		listening = append(listening, pod.Name)
+		if err == nil {
+			continue
+		}
+		reported := false
+		if s.dropping != nil {
+			_, reported = s.dropping.LoadOrStore(pod.UID, true)
+		}
+		if !reported {
+			klog.InfoS("A source server neither takes nor refuses connections while it shuts down, so Drain waits for its pod to exit",
+				"pod", pod.Name, "err", err)
 		}
 	}
 	return listening, nil
@@ -105,24 +133,29 @@ func (s PodServers) pods(ctx context.Context, deployment types.NamespacedName) (
 
 // stoppedListening reports whether pod takes no new request: it has
 // terminated, such as when evicted, or it is shutting down and no longer
-// runs or its port refuses connections. A server
-// closes its port for good once its shutdown delay ends. Any other answer,
-// a timeout included, leaves it listening.
-func stoppedListening(ctx context.Context, dial Dialer, pod *corev1.Pod, port int) bool {
+// runs or its port refuses connections. A server closes its port for good
+// once its shutdown delay ends. Any other answer leaves it listening, and a
+// shutting-down server's port that neither takes nor refuses a connection,
+// as when the network drops packets to closed ports, returns the dial's
+// error.
+func stoppedListening(ctx context.Context, dial Dialer, pod *corev1.Pod, port int) (bool, error) {
 	switch {
 	case terminated(pod):
-		return true
+		return true, nil
 	case pod.DeletionTimestamp == nil:
-		return false
+		return false, nil
 	case pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "":
-		return true
+		return true, nil
 	}
 	conn, err := dial(ctx, "tcp", net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(port)))
-	if err == nil {
+	switch {
+	case err == nil:
 		conn.Close()
-		return false
+		return false, nil
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return true, nil
 	}
-	return errors.Is(err, syscall.ECONNREFUSED)
+	return false, err
 }
 
 func (s PodServers) state(ctx context.Context, url string) (ServerState, error) {
@@ -200,6 +233,15 @@ func parseState(families map[string]*dto.MetricFamily) (ServerState, error) {
 		return ServerState{}, fmt.Errorf("the server doesn't report %v; it runs a version without storage moves, or follows none", missing)
 	}
 	return state, errors.Join(errs...)
+}
+
+func podReady(pod *corev1.Pod) bool {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 // terminated reports whether pod's containers all stopped for good.

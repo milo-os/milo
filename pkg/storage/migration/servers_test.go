@@ -2,8 +2,10 @@ package migration
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"net"
+	"net/http"
 	"os"
 	"syscall"
 	"testing"
@@ -11,8 +13,11 @@ import (
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 // Only a server that is shutting down and refuses connections has stopped
@@ -40,17 +45,22 @@ func TestStoppedListening(t *testing.T) {
 		pod     *corev1.Pod
 		dial    Dialer
 		stopped bool
+		// drops is whether the port neither took nor refused the
+		// connection.
+		drops bool
 	}{
-		"shutting down and refusing":                          {pod(true, corev1.PodRunning), refuses, true},
-		"shutting down and gone":                              {pod(true, corev1.PodSucceeded), accepts, true},
-		"shutting down and listening":                         {pod(true, corev1.PodRunning), accepts, false},
-		"shutting down and timing out":                        {pod(true, corev1.PodRunning), fails(os.ErrDeadlineExceeded), false},
-		"shutting down and unreachable":                       {pod(true, corev1.PodRunning), fails(os.NewSyscallError("connect", syscall.EHOSTUNREACH)), false},
-		"refusing but not shutting down, as while restarting": {pod(false, corev1.PodRunning), refuses, false},
-		"evicted, which leaves no deletion timestamp":         {pod(false, corev1.PodFailed), accepts, true},
+		"shutting down and refusing":                          {pod(true, corev1.PodRunning), refuses, true, false},
+		"shutting down and gone":                              {pod(true, corev1.PodSucceeded), accepts, true, false},
+		"shutting down and listening":                         {pod(true, corev1.PodRunning), accepts, false, false},
+		"shutting down and timing out":                        {pod(true, corev1.PodRunning), fails(os.ErrDeadlineExceeded), false, true},
+		"shutting down and unreachable":                       {pod(true, corev1.PodRunning), fails(os.NewSyscallError("connect", syscall.EHOSTUNREACH)), false, true},
+		"refusing but not shutting down, as while restarting": {pod(false, corev1.PodRunning), refuses, false, false},
+		"evicted, which leaves no deletion timestamp":         {pod(false, corev1.PodFailed), accepts, true, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.Equal(t, c.stopped, stoppedListening(t.Context(), c.dial, c.pod, 6443))
+			stopped, err := stoppedListening(t.Context(), c.dial, c.pod, 6443)
+			require.Equal(t, c.stopped, stopped)
+			require.Equal(t, c.drops, err != nil, "%v", err)
 		})
 	}
 }
@@ -91,3 +101,34 @@ func TestParseState(t *testing.T) {
 		require.ErrorContains(t, err, name)
 	}
 }
+
+// ReadyStates skips servers that aren't ready, whose metrics may not answer,
+// and States still reads them.
+func TestReadyStatesSkipsServersNotReady(t *testing.T) {
+	labels := map[string]string{"app": "milo"}
+	d := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "milo", Name: "milo"},
+		Spec:       appsv1.DeploymentSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "milo", Name: "milo-0", Labels: labels},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "192.0.2.1",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}},
+	}
+	reader := fake.NewClientBuilder().WithObjects(d, pod).Build()
+	unreachable := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("no route to host")
+	})}
+	servers := NewPodServers(reader, 6443, unreachable)
+	key := types.NamespacedName{Namespace: "milo", Name: "milo"}
+
+	_, err := servers.States(t.Context(), key)
+	require.ErrorContains(t, err, "no route to host")
+	ready, err := servers.ReadyStates(t.Context(), key)
+	require.NoError(t, err)
+	require.Empty(t, ready)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
