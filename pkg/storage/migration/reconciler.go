@@ -150,6 +150,9 @@ type StorageMigrationReconciler struct {
 	// and one whose watch closes first resumes too far back for CockroachDB
 	// and lists again.
 	SourceWatchHold time.Duration
+	// RevisionSample is how long Preflight watches the source's revision to
+	// learn how fast it moves.
+	RevisionSample time.Duration
 	// Done is called once every phase is done.
 	Done func()
 	// UID is the StorageMigration's as the cutover first read it, so it acts
@@ -243,7 +246,9 @@ func (r *StorageMigrationReconciler) Reconcile(ctx context.Context, req reconcil
 		r.Done()
 		return reconcile.Result{}, nil
 	}
-	if slices.Contains(m.Spec.Gates, phase) {
+	// A gate holds a phase that hasn't started, so it can't stop one partway,
+	// along with the timeout that would abort it.
+	if c := meta.FindStatusCondition(m.Status.Conditions, string(phase)); slices.Contains(m.Spec.Gates, phase) && (c == nil || c.Status != metav1.ConditionUnknown) {
 		klog.InfoS("Waiting for the gate to be removed", "storageMigration", req.NamespacedName, "phase", phase)
 		return reconcile.Result{}, nil
 	}
@@ -546,8 +551,8 @@ func (r *StorageMigrationReconciler) run(ctx context.Context, m *infrav1alpha1.S
 // this move reads, serve from the move's source storage and shut down in
 // time, the destination's servers will follow the move, the Deployments don't
 // overlap, the source isn't rolling out, every listed Service routes to the
-// source's servers, etcd was backed up recently, and both storages can take
-// the move. It says what it found, and what would make the move slower.
+// source's servers, etcd was backed up recently, the revision buffer covers
+// the source's writes, and both storages can take the move. It says what it found, and what would make the move slower.
 func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1alpha1.StorageMigration) (string, error) {
 	if err := r.checkAccess(ctx, m); err != nil {
 		return "", err
@@ -601,11 +606,16 @@ func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1al
 			return "", err
 		}
 	}
+	moves, err := r.checkRevisionBuffer(ctx, m, source)
+	if err != nil {
+		return "", err
+	}
 	found, err := r.Stores.Preflight(ctx)
 	if err != nil {
 		return "", err
 	}
-	return strings.Join(append([]string{found}, warnings...), "; "), nil
+	said := append([]string{found, moves}, warnings...)
+	return strings.Join(slices.DeleteFunc(said, func(s string) bool { return s == "" }), "; "), nil
 }
 
 // checkServers fails unless every server follows this move, keeps shared

@@ -254,8 +254,8 @@ forward() {
 back() {
   step "pre-raise etcd's revision, then move back to etcd behind a Finish gate, creating a Lease while writes are held"
   run_milo raise cutover raise-revision --etcd-servers=http://etcd:2379 --etcd-prefix=/datum-core \
-    "--cockroachdb-dsn=$dsn" --margin=5000
-  start_move CockroachDB Etcd 1000 '[ReadOnly, Switch, Finish]'
+    "--cockroachdb-dsn=$dsn" --margin=60000
+  start_move CockroachDB Etcd 50000 '[ReadOnly, Switch, Finish]'
   set_gates '["Switch", "Finish"]'
   local lease; lease=frozen-$(date +%s)
   create_lease_while_frozen "$lease" '["Finish"]'
