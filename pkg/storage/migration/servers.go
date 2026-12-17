@@ -40,10 +40,8 @@ type PodServers struct {
 	// Port is the servers' secure port, where they serve /metrics.
 	Port int
 	// Client verifies the servers' certificate, which names them by Service
-	// rather than pod IP.
+	// rather than pod IP, and authenticates to the metrics endpoints.
 	Client *http.Client
-	// Token authenticates to the metrics endpoints when set.
-	Token string
 	// Dial checks whether a server still listens.
 	Dial Dialer
 }
@@ -52,8 +50,8 @@ var _ Servers = PodServers{}
 
 // NewPodServers returns PodServers that check whether a server listens by
 // connecting to it, waiting a second at most.
-func NewPodServers(reader client.Reader, port int, c *http.Client, token string) PodServers {
-	return PodServers{Reader: reader, Port: port, Client: c, Token: token, Dial: (&net.Dialer{Timeout: time.Second}).DialContext}
+func NewPodServers(reader client.Reader, port int, c *http.Client) PodServers {
+	return PodServers{Reader: reader, Port: port, Client: c, Dial: (&net.Dialer{Timeout: time.Second}).DialContext}
 }
 
 func (s PodServers) States(ctx context.Context, deployment types.NamespacedName) ([]ServerState, error) {
@@ -129,9 +127,6 @@ func (s PodServers) state(ctx context.Context, url string) (ServerState, error) 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return ServerState{}, err
-	}
-	if s.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+s.Token)
 	}
 	resp, err := s.Client.Do(req)
 	if err != nil {
