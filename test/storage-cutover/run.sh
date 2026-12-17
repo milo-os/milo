@@ -8,7 +8,6 @@ repo=$(cd "$here/../.." && pwd)
 work=$repo/bin/storage-cutover
 cluster=${CUTOVER_KIND_CLUSTER:-storage-cutover}
 kubeconfig=$work/kubeconfig
-dsn="postgresql://root@cockroachdb:26257/defaultdb?sslmode=disable"
 
 kubectl() { command kubectl --kubeconfig "$kubeconfig" --context "kind-$cluster" "$@"; }
 k() { kubectl -n milo "$@"; }
@@ -122,16 +121,6 @@ wait_condition() {
   for _ in $(seq "${3:-300}"); do [ "$(condition "$1")" = "$2" ] && return; sleep 1; done
   k get storagemigration m -o yaml >&2
   fail "condition $1 never became $2"
-}
-
-# run_milo NAME ARGS... runs `milo ARGS` in a pod to completion and prints its
-# last log line.
-run_milo() {
-  local name=$1; shift
-  k delete pod "$name" --ignore-not-found --wait >/dev/null
-  k run "$name" --image=milo:cutover --image-pull-policy=Never --restart=Never -- "$@" >/dev/null
-  k wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$name" --timeout=180s >/dev/null || fail "milo $1 $2 failed"
-  echo "  $(k logs "$name" | tail -1)"
 }
 
 # Every move needs a recent etcd backup, as in production.
@@ -252,9 +241,7 @@ forward() {
 }
 
 back() {
-  step "pre-raise etcd's revision, then move back to etcd behind a Finish gate, creating a Lease while writes are held"
-  run_milo raise cutover raise-revision --etcd-servers=http://etcd:2379 --etcd-prefix=/datum-core \
-    "--cockroachdb-dsn=$dsn" --margin=60000
+  step "move back to etcd behind a Finish gate, creating a Lease while writes are held"
   start_move CockroachDB Etcd 50000 '[ReadOnly, Switch, Finish]'
   set_gates '["Switch", "Finish"]'
   local lease; lease=frozen-$(date +%s)

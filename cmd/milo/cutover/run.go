@@ -50,7 +50,7 @@ func newRunCommand() *cobra.Command {
 			"Preflight checks the servers, a recent etcd backup and both storages while writes still work, ReadOnly makes the servers read-only and records the source's revision, Copy copies and compares the objects, " +
 			"Start starts the destination's servers, Switch moves Lease writes and then the Services to them, Drain stops the source's servers taking requests, " +
 			"Check confirms nothing changed either storage since, AllowWrites makes the destination's servers read-write, and Finish removes what the move left behind once the source's servers exit. " +
-			"It moves from etcd to CockroachDB, or back: going back raises etcd's revision past CockroachDB's first, which raise-revision can do ahead of time. " +
+			"It moves from etcd to CockroachDB, or back: going back raises etcd's revision past CockroachDB's in Preflight, while writes still work. " +
 			"It reads each server's state from the metrics of the Deployment's pods. " +
 			"It waits at each phase listed in spec.gates until the gate is removed, and at a phase that failed until the spec changes. " +
 			"With spec.abort, it undoes a move that hasn't reached Switch instead. " +
