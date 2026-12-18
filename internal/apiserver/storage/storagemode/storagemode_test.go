@@ -126,6 +126,26 @@ func TestGuardReportsWritesStopped(t *testing.T) {
 	require.Equal(t, 1.0, scraped("milo_storage_lease_writes_stopped"))
 }
 
+// A write the storage still has under way after its caller returned keeps
+// writes from counting as stopped.
+func TestGuardCountsTheStoragesWrites(t *testing.T) {
+	guard := &Guard{}
+	var underWay [2]int64
+	guard.CountWritesUnderWay(func(leases bool) int64 {
+		if leases {
+			return underWay[1]
+		}
+		return underWay[0]
+	})
+	guard.SetMode(infrav1alpha1.StorageModeReadOnly)
+	underWay[0] = 1
+	require.False(t, guard.stopped(others))
+	require.True(t, guard.stopped(leases))
+	underWay[0], underWay[1] = 0, 1
+	require.True(t, guard.stopped(others))
+	require.False(t, guard.stopped(leases))
+}
+
 // While the storage is read-only except for Leases, a Lease's storage takes
 // writes and counts them apart from the others, and once it is read-only,
 // it rejects them too.

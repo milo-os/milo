@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,8 +38,8 @@ import (
 // fails, ambiguous commits included, every write in it gets the error. A write
 // whose caller gives up before its batch starts is dropped. Once its batch has
 // started, it may still land, and the caller sees only its context's error, as
-// with an etcd request that times out. newCommitter describes how admission
-// wraps the batches.
+// with an etcd request that times out. The write counts as under way until
+// its batch ends. newCommitter describes how admission wraps the batches.
 
 const (
 	// maxBatchWrites and maxBatchBytes bound one batch. A batch always takes
@@ -66,6 +67,8 @@ type groupCommitter struct {
 
 	mu     sync.Mutex
 	queues queues
+
+	underWay *writesUnderWay
 }
 
 // queues holds each project's queued writes. Only its methods change it, so
@@ -100,11 +103,16 @@ func (q queues) drain(project string) []*queuedWrite {
 	return queued
 }
 
-// withdraw drops c from project's queue, unless a batch has taken it.
-func (q queues) withdraw(project string, c *queuedWrite) {
-	if queued, ok := q[project]; ok {
-		q[project] = slices.DeleteFunc(queued, func(p *queuedWrite) bool { return p == c })
+// withdraw drops c from project's queue, and reports false if a batch has
+// taken it.
+func (q queues) withdraw(project string, c *queuedWrite) bool {
+	queued := q[project]
+	i := slices.Index(queued, c)
+	if i < 0 {
+		return false
 	}
+	q[project] = slices.Delete(queued, i, i+1)
+	return true
 }
 
 // queuedWrite is one write waiting for its batch.
@@ -113,17 +121,23 @@ type queuedWrite struct {
 	ctx    context.Context
 	queued time.Time
 	done   chan writeOutcome
+	// underWay counts the write from when it's queued until it's answered
+	// or withdrawn.
+	underWay *atomic.Int64
 }
 
-func newQueuedWrite(ctx context.Context, w write) *queuedWrite {
-	return &queuedWrite{write: w, ctx: ctx, queued: time.Now(), done: make(chan writeOutcome, 1)}
+func newQueuedWrite(ctx context.Context, w write, underWay *atomic.Int64) *queuedWrite {
+	return &queuedWrite{write: w, ctx: ctx, queued: time.Now(), done: make(chan writeOutcome, 1), underWay: underWay}
 }
 
-func (c *queuedWrite) finish(result writeResult, err error) { c.done <- writeOutcome{result, err} }
+func (c *queuedWrite) finish(result writeResult, err error) {
+	c.underWay.Add(-1)
+	c.done <- writeOutcome{result, err}
+}
 
-func newGroupCommitter(next batchCommitter) *groupCommitter {
+func newGroupCommitter(next batchCommitter, underWay *writesUnderWay) *groupCommitter {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &groupCommitter{next: next, ctx: ctx, cancel: cancel, queues: queues{}}
+	return &groupCommitter{next: next, ctx: ctx, cancel: cancel, queues: queues{}, underWay: underWay}
 }
 
 // stop ends every project's goroutine. Writes still queued get
@@ -140,12 +154,13 @@ func (g *groupCommitter) stop() {
 // but one already in a batch may still land, as with an etcd request that
 // times out.
 func (g *groupCommitter) commit(ctx context.Context, project string, w write) (writeResult, error) {
-	c := newQueuedWrite(ctx, w)
 	g.mu.Lock()
 	if g.ctx.Err() != nil {
 		g.mu.Unlock()
 		return writeResult{}, errBackendClosed
 	}
+	c := newQueuedWrite(ctx, w, g.underWay.of(w.key))
+	c.underWay.Add(1)
 	if g.queues.push(project, c) {
 		g.wg.Go(func() { g.run(project) })
 	}
@@ -184,7 +199,9 @@ func (g *groupCommitter) take(project string) ([]*queuedWrite, bool) {
 func (g *groupCommitter) withdraw(project string, c *queuedWrite) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.queues.withdraw(project, c)
+	if g.queues.withdraw(project, c) {
+		c.underWay.Add(-1)
+	}
 }
 
 // nextBatch splits pending into the next batch and the writes left for

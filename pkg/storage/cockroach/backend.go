@@ -32,6 +32,7 @@ type Backend struct {
 	hub          *hub
 	feed         *feed
 	committer    committer
+	underWay     writesUnderWay
 	sweeper      *sweeper
 	lagReadiness time.Duration
 	lists        listSlots
@@ -257,7 +258,7 @@ func Open(ctx context.Context, dsn string, opts ...Option) (*Backend, error) {
 	b.committer, stopWrites = newCommitter(b.tryCommitBatch,
 		newAdmission("project", cmp.Or(o.projectWrites, projectWrites), o.admissionWait),
 		newAdmission("server", cmp.Or(o.transactions, int(cfg.MaxConns)*3/4), o.admissionWait),
-		tombstones, o.groupCommit)
+		tombstones, o.groupCommit, &b.underWay)
 	b.onClose(stopWrites)
 
 	// A tombstone outlasts the events that replay its delete, so a feed that
