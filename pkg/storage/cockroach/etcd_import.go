@@ -338,17 +338,38 @@ func ReadKeys(ctx context.Context, db Database) iter.Seq2[Object, error] {
 	return readObjects(ctx, db, `NULL::BYTES`, `key <> ''`)
 }
 
-// ReadLeases is ReadObjects for coordination.k8s.io Leases only.
-func ReadLeases(ctx context.Context, db Database) iter.Seq2[Object, error] {
-	return readObjects(ctx, db, `value`, `key LIKE '/leases/%'`)
+// ReadLeases is ReadObjects for coordination.k8s.io Leases only. Given the
+// projects, it reads only their Leases, by each project's range of keys, and
+// no other object; without them it reads the whole table.
+func ReadLeases(ctx context.Context, db Database, projects []string) iter.Seq2[Object, error] {
+	if projects == nil {
+		return readObjects(ctx, db, `value`, `key LIKE '/leases/%'`)
+	}
+	return readObjects(ctx, db, `value`, `project = ANY($1) AND key >= '/leases/' AND key < '/leases0'`, projects)
+}
+
+// Projects returns every project db holds an object of, reading the whole
+// table.
+func Projects(ctx context.Context, db Database) ([]string, error) {
+	var projects []string
+	err := withPool(ctx, db, func(pool *pgxpool.Pool) error {
+		rows, _ := pool.Query(ctx, `SELECT DISTINCT project FROM objects`)
+		var err error
+		projects, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read the projects: %w", err)
+	}
+	return projects, nil
 }
 
 // readObjects returns the live objects where holds, with value as their
 // value, ordered by project and key, in one consistent read.
-func readObjects(ctx context.Context, db Database, value, where string) iter.Seq2[Object, error] {
+func readObjects(ctx context.Context, db Database, value, where string, args ...any) iter.Seq2[Object, error] {
 	return func(yield func(Object, error) bool) {
 		err := withPool(ctx, db, func(pool *pgxpool.Pool) error {
-			rows, _ := pool.Query(ctx, `SELECT project, key, rv, `+value+` FROM objects WHERE `+where+` AND NOT deleted ORDER BY project, key`)
+			rows, _ := pool.Query(ctx, `SELECT project, key, rv, `+value+` FROM objects WHERE `+where+` AND NOT deleted ORDER BY project, key`, args...)
 			defer rows.Close()
 			for rows.Next() {
 				var o Object
@@ -375,31 +396,55 @@ func readObjects(ctx context.Context, db Database, value, where string) iter.Seq
 // after another. Run it only while no API server writes to the project, since
 // it doesn't check what changed since its caller read.
 func WriteObjects(ctx context.Context, db Database, project string, puts []Object, deletes []string) error {
-	return withPool(ctx, db, func(pool *pgxpool.Pool) error {
+	return WriteProjects(ctx, db, []ProjectWrite{{Project: project, Puts: puts, Deletes: deletes}}, 1)
+}
+
+// ProjectWrite is what WriteProjects writes into one project.
+type ProjectWrite struct {
+	Project string
+	Puts    []Object
+	Deletes []string
+}
+
+// WriteProjects is WriteObjects for each write, over one pool, up to
+// parallel projects at once.
+func WriteProjects(ctx context.Context, db Database, writes []ProjectWrite, parallel int) error {
+	return withPoolOf(ctx, db, int32(parallel), func(pool *pgxpool.Pool) error {
 		floor, err := readRevisionFloor(ctx, pool)
 		if err != nil {
 			return err
 		}
-		for len(puts) > 0 {
-			n, size := 0, 0
-			for n < len(puts) && n < importBatch && (n == 0 || size+len(puts[n].Key)+len(puts[n].Value) <= importBatchBytes) {
-				size += len(puts[n].Key) + len(puts[n].Value)
-				n++
-			}
-			if err := writeObjects(ctx, pool, floor, project, puts[:n], nil); err != nil {
-				return err
-			}
-			puts = puts[n:]
+		g, ctx := errgroup.WithContext(ctx)
+		g.SetLimit(parallel)
+		for _, w := range writes {
+			g.Go(func() error { return writeProject(ctx, pool, floor, w.Project, w.Puts, w.Deletes) })
 		}
-		for len(deletes) > 0 {
-			n := min(len(deletes), importBatch)
-			if err := writeObjects(ctx, pool, floor, project, nil, deletes[:n]); err != nil {
-				return err
-			}
-			deletes = deletes[n:]
-		}
-		return nil
+		return g.Wait()
 	})
+}
+
+// writeProject writes into one project, in transactions of at most
+// importBatch objects and importBatchBytes bytes, one after another.
+func writeProject(ctx context.Context, pool *pgxpool.Pool, floor int64, project string, puts []Object, deletes []string) error {
+	for len(puts) > 0 {
+		n, size := 0, 0
+		for n < len(puts) && n < importBatch && (n == 0 || size+len(puts[n].Key)+len(puts[n].Value) <= importBatchBytes) {
+			size += len(puts[n].Key) + len(puts[n].Value)
+			n++
+		}
+		if err := writeObjects(ctx, pool, floor, project, puts[:n], nil); err != nil {
+			return err
+		}
+		puts = puts[n:]
+	}
+	for len(deletes) > 0 {
+		n := min(len(deletes), importBatch)
+		if err := writeObjects(ctx, pool, floor, project, nil, deletes[:n]); err != nil {
+			return err
+		}
+		deletes = deletes[n:]
+	}
+	return nil
 }
 
 // writeObjects is WriteObjects for one transaction.
@@ -449,15 +494,21 @@ func writeObjects(ctx context.Context, pool *pgxpool.Pool, floor int64, project 
 
 // HighestRevision returns the highest revision any project in the database at
 // db has issued, or the floor, which every project without a write is at,
-// when that is higher. A client can hold no higher revision.
-func HighestRevision(ctx context.Context, db Database) (int64, error) {
+// when that is higher. A client can hold no higher revision. Given the
+// projects, it reads only their head rows; without them it reads the whole
+// table.
+func HighestRevision(ctx context.Context, db Database, projects []string) (int64, error) {
 	var floor, highest int64
 	err := withPool(ctx, db, func(pool *pgxpool.Pool) error {
 		var err error
 		if floor, err = readRevisionFloor(ctx, pool); err != nil {
 			return err
 		}
-		if err := pool.QueryRow(ctx, `SELECT COALESCE(max(rv), 0) FROM objects WHERE key = ''`).Scan(&highest); err != nil {
+		query, args := `SELECT COALESCE(max(rv), 0) FROM objects WHERE key = ''`, []any{}
+		if projects != nil {
+			query, args = `SELECT COALESCE(max(rv), 0) FROM objects WHERE project = ANY($1) AND key = ''`, []any{projects}
+		}
+		if err := pool.QueryRow(ctx, query, args...).Scan(&highest); err != nil {
 			return fmt.Errorf("read the highest revision: %w", err)
 		}
 		return nil

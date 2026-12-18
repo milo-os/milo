@@ -226,6 +226,20 @@ type StorageMigrationStatus struct {
 	// +optional
 	DestinationMode StorageMode `json:"destinationMode,omitempty"`
 
+	// ModeChange counts the changes to SourceMode and DestinationMode. Each
+	// API server reports the count from the status whose mode it took, so
+	// the cutover takes a server's answer only once it answers the last
+	// change.
+	// +optional
+	ModeChange int64 `json:"modeChange,omitempty"`
+
+	// LeaseHandoffDeadline is when the Lease handoff under way stops waiting
+	// for the destination's servers. Switch sets it as it stops the source's
+	// Lease writes, from the Leases' durations. Until the Services move, a
+	// Switch that would wait past it fails, and the move aborts.
+	// +optional
+	LeaseHandoffDeadline *metav1.MicroTime `json:"leaseHandoffDeadline,omitempty"`
+
 	// SourceStorage and DestinationStorage name the storages the cutover
 	// reaches, by an etcd cluster's ID or a CockroachDB cluster's ID and
 	// database, as the move first saw them. Every server on a side has to

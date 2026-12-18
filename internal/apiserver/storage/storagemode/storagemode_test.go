@@ -52,121 +52,91 @@ func (s *countingStorage) Get(context.Context, string, storage.GetOptions, runti
 	return nil
 }
 
-func TestGuardRejectsWritesWhileReadOnly(t *testing.T) {
-	ctx := t.Context()
-	inner := &countingStorage{}
-	guard := &Guard{}
-	s := guardedStorage{Interface: inner, guard: guard}
-	writes := func() []error {
-		return []error{
-			s.Create(ctx, "/k", nil, nil, 0),
-			s.Delete(ctx, "/k", nil, nil, nil, nil, storage.DeleteOptions{}),
-			s.GuaranteedUpdate(ctx, "/k", nil, false, nil, nil, nil),
+// Each mode rejects its kinds of writes, which count as stopped once none is
+// under way in the guard or in the storage. A scrape shows the same.
+func TestGuard(t *testing.T) {
+	resources := [...]schema.GroupResource{others: {Resource: "configmaps"}, leases: leaseResource}
+	readOnlyMetrics := [...]string{others: "milo_storage_read_only", leases: "milo_storage_leases_read_only"}
+	stoppedMetrics := [...]string{others: "milo_storage_writes_stopped", leases: "milo_storage_lease_writes_stopped"}
+	for _, c := range []struct {
+		mode     infrav1alpha1.StorageMode
+		readOnly [len(kinds)]bool
+	}{
+		{infrav1alpha1.StorageModeReadWrite, [...]bool{false, false}},
+		{infrav1alpha1.StorageModeReadOnlyExceptLeases, [...]bool{true, false}},
+		{infrav1alpha1.StorageModeReadOnly, [...]bool{true, true}},
+	} {
+		for i := range kinds {
+			k := kind(i)
+			t.Run(string(c.mode)+"/"+resources[k].Resource, func(t *testing.T) {
+				ctx := t.Context()
+				guard, inner := &Guard{}, &countingStorage{}
+				underWay := map[bool]int64{}
+				guard.CountWritesUnderWay(func(l bool) int64 { return underWay[l] })
+				registry := k8smetrics.NewKubeRegistry()
+				registry.CustomMustRegister(guard.Collector())
+				scraped := func(name string) float64 {
+					t.Helper()
+					families, err := registry.Gather()
+					require.NoError(t, err)
+					for _, f := range families {
+						if f.GetName() == name {
+							return f.GetMetric()[0].GetGauge().GetValue()
+						}
+					}
+					t.Fatalf("%s isn't exported", name)
+					return 0
+				}
+				decorate := guard.Decorate(func(*storagebackend.ConfigForResource, string, func(runtime.Object) (string, error),
+					func() runtime.Object, func() runtime.Object, storage.AttrFunc, storage.IndexerFuncs, *cache.Indexers,
+				) (storage.Interface, factory.DestroyFunc, error) {
+					return inner, func() {}, nil
+				})
+				s, _, err := decorate(&storagebackend.ConfigForResource{GroupResource: resources[k]}, "", nil, nil, nil, nil, nil, nil)
+				require.NoError(t, err)
+
+				inner.duringWrite = func() {
+					guard.SetMode(c.mode)
+					require.Equal(t, int64(1), guard.inFlight[k].Load())
+					require.Zero(t, guard.inFlight[1-k].Load(), "each kind counts apart")
+					require.False(t, guard.stopped(k), "a write is under way")
+					require.Zero(t, scraped(stoppedMetrics[k]))
+				}
+				require.NoError(t, s.Create(ctx, "/k", nil, nil, 0), "accepted before the mode changed")
+				inner.duringWrite = nil
+				guard.applyModeChange(3)
+				require.Equal(t, c.mode, guard.Mode())
+				require.Equal(t, 3.0, scraped("milo_storage_mode_change"))
+				for j := range kinds {
+					require.Equal(t, gauge(c.readOnly[j]), scraped(readOnlyMetrics[j]), readOnlyMetrics[j])
+					require.Equal(t, gauge(c.readOnly[j]), scraped(stoppedMetrics[j]), stoppedMetrics[j])
+				}
+
+				writes := 1
+				for _, err := range []error{
+					s.Create(ctx, "/k", nil, nil, 0),
+					s.Delete(ctx, "/k", nil, nil, nil, nil, storage.DeleteOptions{}),
+					s.GuaranteedUpdate(ctx, "/k", nil, false, nil, nil, nil),
+				} {
+					if c.readOnly[k] {
+						require.True(t, apierrors.IsTooManyRequests(err), "%v", err)
+					} else {
+						require.NoError(t, err)
+						writes++
+					}
+				}
+				require.Equal(t, writes, inner.writes)
+				require.NoError(t, s.Get(ctx, "/k", storage.GetOptions{}, nil))
+				require.Equal(t, 1, inner.reads)
+				require.Zero(t, guard.inFlight[k].Load())
+
+				underWay[k == leases] = 1
+				require.False(t, guard.stopped(k), "the storage has a write under way")
+				underWay[k == leases], underWay[k != leases] = 0, 1
+				require.Equal(t, c.readOnly[k], guard.stopped(k), "the storage counts each kind apart")
+			})
 		}
 	}
-
-	for _, err := range writes() {
-		require.NoError(t, err)
-	}
-	guard.SetMode(infrav1alpha1.StorageModeReadOnly)
-	for _, err := range writes() {
-		require.True(t, apierrors.IsTooManyRequests(err), "%v", err)
-	}
-	require.NoError(t, s.Get(ctx, "/k", storage.GetOptions{}, nil))
-	require.Equal(t, 3, inner.writes)
-	require.Equal(t, 1, inner.reads)
-	require.Zero(t, guard.inFlight[others].Load())
-}
-
-// A write that passed the guard counts as under way until it returns, even
-// once the storage is read-only.
-func TestGuardCountsWritesInFlight(t *testing.T) {
-	guard := &Guard{}
-	inner := &countingStorage{}
-	inner.duringWrite = func() {
-		guard.SetMode(infrav1alpha1.StorageModeReadOnly)
-		require.Equal(t, int64(1), guard.inFlight[others].Load())
-	}
-	require.NoError(t, guardedStorage{Interface: inner, guard: guard}.Create(t.Context(), "/k", nil, nil, 0))
-	require.Zero(t, guard.inFlight[others].Load())
-}
-
-// Writes stop once the storage is read-only and the last write that passed
-// the guard returns, and a scrape shows the same.
-func TestGuardReportsWritesStopped(t *testing.T) {
-	guard := &Guard{}
-	registry := k8smetrics.NewKubeRegistry()
-	registry.CustomMustRegister(guard.Collector())
-	scraped := func(name string) float64 {
-		t.Helper()
-		families, err := registry.Gather()
-		require.NoError(t, err)
-		for _, f := range families {
-			if f.GetName() == name {
-				return f.GetMetric()[0].GetGauge().GetValue()
-			}
-		}
-		t.Fatalf("%s isn't exported", name)
-		return 0
-	}
-
-	require.False(t, guard.stopped(others))
-	inner := &countingStorage{}
-	inner.duringWrite = func() {
-		guard.SetMode(infrav1alpha1.StorageModeReadOnlyExceptLeases)
-		require.False(t, guard.stopped(others), "a write is under way")
-		require.Zero(t, scraped("milo_storage_writes_stopped"))
-	}
-	require.NoError(t, guardedStorage{Interface: inner, guard: guard}.Create(t.Context(), "/k", nil, nil, 0))
-	require.True(t, guard.stopped(others))
-	require.Equal(t, 1.0, scraped("milo_storage_writes_stopped"))
-	require.Zero(t, scraped("milo_storage_lease_writes_stopped"), "Leases still take writes")
-
-	guard.SetMode(infrav1alpha1.StorageModeReadOnly)
-	require.Equal(t, 1.0, scraped("milo_storage_lease_writes_stopped"))
-}
-
-// A write the storage still has under way after its caller returned keeps
-// writes from counting as stopped.
-func TestGuardCountsTheStoragesWrites(t *testing.T) {
-	guard := &Guard{}
-	var underWay [2]int64
-	guard.CountWritesUnderWay(func(leases bool) int64 {
-		if leases {
-			return underWay[1]
-		}
-		return underWay[0]
-	})
-	guard.SetMode(infrav1alpha1.StorageModeReadOnly)
-	underWay[0] = 1
-	require.False(t, guard.stopped(others))
-	require.True(t, guard.stopped(leases))
-	underWay[0], underWay[1] = 0, 1
-	require.True(t, guard.stopped(others))
-	require.False(t, guard.stopped(leases))
-}
-
-// While the storage is read-only except for Leases, a Lease's storage takes
-// writes and counts them apart from the others, and once it is read-only,
-// it rejects them too.
-func TestGuardAcceptsLeaseWritesUntilReadOnly(t *testing.T) {
-	ctx := t.Context()
-	guard := &Guard{}
-	guard.SetMode(infrav1alpha1.StorageModeReadOnlyExceptLeases)
-	inner := &countingStorage{}
-	lease := guardedStorage{Interface: inner, guard: guard, kind: leases}
-	inner.duringWrite = func() {
-		require.Equal(t, int64(1), guard.inFlight[leases].Load())
-		require.Zero(t, guard.inFlight[others].Load())
-	}
-	require.NoError(t, lease.Create(ctx, "/leases/ns/l", nil, nil, 0))
-	require.True(t, apierrors.IsTooManyRequests(guardedStorage{Interface: inner, guard: guard}.Create(ctx, "/k", nil, nil, 0)))
-	require.Equal(t, infrav1alpha1.StorageModeReadOnlyExceptLeases, guard.Mode())
-
-	guard.SetMode(infrav1alpha1.StorageModeReadOnly)
-	require.True(t, apierrors.IsTooManyRequests(lease.Create(ctx, "/leases/ns/l", nil, nil, 0)))
-	require.Equal(t, 1, inner.writes)
-	require.Zero(t, guard.inFlight[leases].Load())
 }
 
 func migration(sourceMode, destinationMode infrav1alpha1.StorageMode) *infrav1alpha1.StorageMigration {
@@ -239,12 +209,16 @@ func TestFollowAppliesEachSidesMode(t *testing.T) {
 		require.True(t, destination.ReadOnly())
 
 		send(func(w *watch.FakeWatcher) {
-			w.Modify(migration(infrav1alpha1.StorageModeReadOnly, infrav1alpha1.StorageModeReadWrite))
+			m := migration(infrav1alpha1.StorageModeReadOnly, infrav1alpha1.StorageModeReadWrite)
+			m.Status.ModeChange = 4
+			w.Modify(m)
 		})
 		require.True(t, source.ReadOnly())
 		require.False(t, destination.ReadOnly())
+		require.Equal(t, int64(4), source.modeChange.Load(), "the change the mode came from")
 
 		send(func(w *watch.FakeWatcher) { w.Modify(migration("", "")) })
+		require.Equal(t, int64(4), source.modeChange.Load(), "no mode, so no change taken")
 		require.True(t, source.ReadOnly())
 		require.False(t, destination.ReadOnly())
 
@@ -283,25 +257,4 @@ func TestFollowHoldsADestinationOnAnotherStorage(t *testing.T) {
 	reconcile(other, infrav1alpha1.StorageTypeCockroachDB, m)
 	require.Equal(t, infrav1alpha1.StorageModeReadWrite, other.Mode())
 	require.NoError(t, ready(other))
-}
-
-// Decorate gives Leases' storage the Lease mode, and every other storage the
-// mode for the rest.
-func TestDecorateKnowsLeaseStorage(t *testing.T) {
-	guard := &Guard{}
-	guard.SetMode(infrav1alpha1.StorageModeReadOnlyExceptLeases)
-	decorate := guard.Decorate(func(*storagebackend.ConfigForResource, string, func(runtime.Object) (string, error),
-		func() runtime.Object, func() runtime.Object, storage.AttrFunc, storage.IndexerFuncs, *cache.Indexers,
-	) (storage.Interface, factory.DestroyFunc, error) {
-		return &countingStorage{}, func() {}, nil
-	})
-	for gr, accepted := range map[schema.GroupResource]bool{
-		{Group: "coordination.k8s.io", Resource: "leases"}: true,
-		{Group: "", Resource: "configmaps"}:                false,
-	} {
-		s, _, err := decorate(&storagebackend.ConfigForResource{GroupResource: gr}, "", nil, nil, nil, nil, nil, nil)
-		require.NoError(t, err)
-		err = s.Create(t.Context(), "/k", nil, nil, 0)
-		require.Equal(t, accepted, err == nil, "%s: %v", gr, err)
-	}
 }

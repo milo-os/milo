@@ -80,7 +80,7 @@ func TestParseState(t *testing.T) {
 	for name, value := range map[string]float64{
 		readOnlyMetric: 1, writesInFlightMetric: 2, writesStoppedMetric: 0,
 		leasesReadOnlyMetric: 0, leaseWritesInFlightMetric: 1, leaseWritesStoppedMetric: 0,
-		revisionFloorMetric: 0,
+		revisionFloorMetric: 0, modeChangeMetric: 3,
 	} {
 		families[name] = family(name, value)
 	}
@@ -91,10 +91,10 @@ func TestParseState(t *testing.T) {
 		ReadOnly: true, WritesInFlight: 2, LeaseWrites: true, LeaseWritesInFlight: 1,
 		Version: "v1", EtcdPrefix: "/datum-core", Storage: "etcd",
 		Migration: "milo/m", ShutdownDelay: 10 * time.Second, WatchTerminationGrace: 15 * time.Second,
-		StorageID: "etcd:00000000000000aa",
+		StorageID: "etcd:00000000000000aa", ModeChange: 3,
 	}, state)
 
-	for _, name := range []string{leaseWritesStoppedMetric, identityMetric} {
+	for _, name := range []string{leaseWritesStoppedMetric, identityMetric, modeChangeMetric} {
 		without := maps.Clone(families)
 		delete(without, name)
 		_, err = parseState(without)

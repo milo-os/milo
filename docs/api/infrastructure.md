@@ -596,6 +596,30 @@ follow.<br/>
         </td>
         <td>false</td>
       </tr><tr>
+        <td><b>leaseHandoffDeadline</b></td>
+        <td>string</td>
+        <td>
+          LeaseHandoffDeadline is when the Lease handoff under way stops waiting
+for the destination's servers. Switch sets it as it stops the source's
+Lease writes, from the Leases' durations. Until the Services move, a
+Switch that would wait past it fails, and the move aborts.<br/>
+          <br/>
+            <i>Format</i>: date-time<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>modeChange</b></td>
+        <td>integer</td>
+        <td>
+          ModeChange counts the changes to SourceMode and DestinationMode. Each
+API server reports the count from the status whose mode it took, so
+the cutover takes a server's answer only once it answers the last
+change.<br/>
+          <br/>
+            <i>Format</i>: int64<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
         <td><b>revision</b></td>
         <td>integer</td>
         <td>

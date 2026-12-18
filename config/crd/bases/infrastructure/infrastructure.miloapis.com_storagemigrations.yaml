@@ -302,6 +302,22 @@ spec:
                 type: string
               destinationStorage:
                 type: string
+              leaseHandoffDeadline:
+                description: |-
+                  LeaseHandoffDeadline is when the Lease handoff under way stops waiting
+                  for the destination's servers. Switch sets it as it stops the source's
+                  Lease writes, from the Leases' durations. Until the Services move, a
+                  Switch that would wait past it fails, and the move aborts.
+                format: date-time
+                type: string
+              modeChange:
+                description: |-
+                  ModeChange counts the changes to SourceMode and DestinationMode. Each
+                  API server reports the count from the status whose mode it took, so
+                  the cutover takes a server's answer only once it answers the last
+                  change.
+                format: int64
+                type: integer
               revision:
                 description: |-
                   Revision is the source's revision once its servers were read-only with

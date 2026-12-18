@@ -32,6 +32,7 @@ const (
 	infoMetric                = "milo_storage_info"
 	identityMetric            = "milo_storage_identity"
 	revisionFloorMetric       = "milo_storage_revision_floor"
+	modeChangeMetric          = "milo_storage_mode_change"
 )
 
 // Dialer opens a connection, as net.Dialer.DialContext does.
@@ -199,6 +200,7 @@ func parseState(families map[string]*dto.MetricFamily) (ServerState, error) {
 		LeaseWritesInFlight: int64(gauge(leaseWritesInFlightMetric)),
 		LeaseWritesStopped:  gauge(leaseWritesStoppedMetric) == 1,
 		RevisionFloor:       int64(gauge(revisionFloorMetric)),
+		ModeChange:          int64(gauge(modeChangeMetric)),
 	}
 	var errs []error
 	duration := func(label string, v string) time.Duration {

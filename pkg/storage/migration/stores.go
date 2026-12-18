@@ -38,7 +38,7 @@ func (s EtcdToCockroachDB) Bind(ids StorageIDs, by string) Stores {
 // db is the database, checked on each connection once Bind ran.
 func (s EtcdToCockroachDB) db() cockroach.Database { return cockroach.Database{DSN: s.DSN, ID: s.id} }
 
-func (s EtcdToCockroachDB) SourceRevision(ctx context.Context) (int64, error) {
+func (s EtcdToCockroachDB) SourceRevision(ctx context.Context, _ LeaseCut) (int64, error) {
 	return EtcdRevision(ctx, s.Etcd)
 }
 
@@ -123,16 +123,31 @@ func (s EtcdToCockroachDB) SourceChanges(ctx context.Context) ([]string, error) 
 	return etcdChangesSinceCopy(ctx, s.Etcd, s.Layout, cockroach.ReadKeys(ctx, s.db()))
 }
 
-func (s EtcdToCockroachDB) SyncLeasesToDestination(ctx context.Context) error {
-	leases, err := readEtcdLeases(ctx, s.Etcd, s.Layout)
+func (s EtcdToCockroachDB) PresyncLeases(ctx context.Context) (LeaseCut, error) {
+	leases, rev, err := readEtcdLeases(ctx, s.Etcd, s.Layout)
+	if err != nil {
+		return LeaseCut{}, err
+	}
+	if err := syncLeasesToCockroach(ctx, s.db(), leases); err != nil {
+		return LeaseCut{}, err
+	}
+	projects, err := cockroach.Projects(ctx, s.db())
+	return LeaseCut{leases: leases, rev: rev, projects: projects}, err
+}
+
+// SyncLeaseChanges watches etcd from the cut's revision, so it reads only what
+// changed.
+func (s EtcdToCockroachDB) SyncLeaseChanges(ctx context.Context, cut LeaseCut) error {
+	changes, err := etcdLeaseChanges(ctx, s.Etcd, s.Layout, cut.rev)
 	if err != nil {
 		return err
 	}
-	return syncLeasesToCockroach(ctx, s.db(), leases)
+	leases, puts, deletes := applyLeaseChanges(cut.leases, changes)
+	return writeCockroachLeases(ctx, s.db(), cut.projects, leases, puts, deletes)
 }
 
 func (s EtcdToCockroachDB) SyncLeasesToSource(ctx context.Context) error {
-	leases, err := readCockroachLeases(ctx, s.db())
+	leases, err := readCockroachLeases(ctx, s.db(), nil)
 	if err != nil {
 		return err
 	}
@@ -203,8 +218,8 @@ func (s CockroachDBToEtcd) Bind(ids StorageIDs, by string) Stores {
 // db is the database, checked on each connection once Bind ran.
 func (s CockroachDBToEtcd) db() cockroach.Database { return cockroach.Database{DSN: s.DSN, ID: s.id} }
 
-func (s CockroachDBToEtcd) SourceRevision(ctx context.Context) (int64, error) {
-	return cockroach.HighestRevision(ctx, s.db())
+func (s CockroachDBToEtcd) SourceRevision(ctx context.Context, cut LeaseCut) (int64, error) {
+	return cockroach.HighestRevision(ctx, s.db(), cut.projects)
 }
 
 func (s CockroachDBToEtcd) ImportedFloor(ctx context.Context) (int64, bool, error) {
@@ -295,7 +310,7 @@ func (s CockroachDBToEtcd) Preflight(ctx context.Context, buffer int64) (string,
 	if err := checkDBSize(ctx, s.Etcd, s.Raise.MaxDBSize); err != nil {
 		return "", err
 	}
-	highest, err := cockroach.HighestRevision(ctx, s.db())
+	highest, err := cockroach.HighestRevision(ctx, s.db(), nil)
 	if err != nil {
 		return "", err
 	}
@@ -383,12 +398,34 @@ func (s CockroachDBToEtcd) SourceChanges(context.Context) ([]string, error) {
 	return nil, nil
 }
 
-func (s CockroachDBToEtcd) SyncLeasesToDestination(ctx context.Context) error {
-	return EtcdToCockroachDB{Etcd: s.Etcd, Layout: s.Layout, DSN: s.DSN, id: s.id}.SyncLeasesToSource(ctx)
+func (s CockroachDBToEtcd) PresyncLeases(ctx context.Context) (LeaseCut, error) {
+	projects, err := cockroach.Projects(ctx, s.db())
+	if err != nil {
+		return LeaseCut{}, err
+	}
+	leases, err := readCockroachLeases(ctx, s.db(), projects)
+	if err != nil {
+		return LeaseCut{}, err
+	}
+	return LeaseCut{leases: leases, projects: projects}, syncLeasesToEtcd(ctx, s.Etcd, s.Layout, leases)
+}
+
+// SyncLeaseChanges reads CockroachDB's Leases again, in one query, and writes
+// into etcd only how they differ from the cut's.
+func (s CockroachDBToEtcd) SyncLeaseChanges(ctx context.Context, cut LeaseCut) error {
+	leases, err := readCockroachLeases(ctx, s.db(), cut.projects)
+	if err != nil {
+		return err
+	}
+	return syncLeaseChangesToEtcd(ctx, s.Etcd, s.Layout, cut, leases)
 }
 
 func (s CockroachDBToEtcd) SyncLeasesToSource(ctx context.Context) error {
-	return EtcdToCockroachDB{Etcd: s.Etcd, Layout: s.Layout, DSN: s.DSN, id: s.id}.SyncLeasesToDestination(ctx)
+	leases, _, err := readEtcdLeases(ctx, s.Etcd, s.Layout)
+	if err != nil {
+		return err
+	}
+	return syncLeasesToCockroach(ctx, s.db(), leases)
 }
 
 // Reset removes the marker of a copy into etcd. The copied objects stay, and a

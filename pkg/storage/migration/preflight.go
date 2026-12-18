@@ -112,6 +112,7 @@ func (r *StorageMigrationReconciler) checkAccess(ctx context.Context, m *infrav1
 		{Namespace: m.Namespace, Resource: "services", Verb: "get"},
 		{Namespace: m.Namespace, Resource: "services", Verb: "patch"},
 		{Namespace: m.Namespace, Resource: "pods", Verb: "list"},
+		{Namespace: m.Namespace, Resource: "pods", Verb: "delete"},
 		{Namespace: m.Namespace, Group: "discovery.k8s.io", Resource: "endpointslices", Verb: "list"},
 	}
 	if b := m.Spec.EtcdBackup; b != nil {
@@ -171,7 +172,7 @@ func (r *StorageMigrationReconciler) checkRevisionBuffer(ctx context.Context, m 
 	if copyTimeout <= 0 || startTimeout <= 0 {
 		return "", needsOperator("Copy and Start need positive timeouts, since otherwise nothing bounds how far the source's revision moves before the move checks its floor")
 	}
-	first, err := r.Stores.SourceRevision(ctx)
+	first, err := r.Stores.SourceRevision(ctx, LeaseCut{})
 	if err != nil {
 		return "", err
 	}
@@ -180,7 +181,7 @@ func (r *StorageMigrationReconciler) checkRevisionBuffer(ctx context.Context, m 
 		return "", ctx.Err()
 	case <-time.After(r.RevisionSample):
 	}
-	last, err := r.Stores.SourceRevision(ctx)
+	last, err := r.Stores.SourceRevision(ctx, LeaseCut{})
 	if err != nil {
 		return "", err
 	}
