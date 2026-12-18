@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -88,18 +90,54 @@ type writeOutcome struct {
 //  7. attempt runs one transaction.
 //
 // It also returns what stops the stack when the backend closes.
-func newCommitter(attempt batchFunc, projectSlots, serverSlots *admission, tombstones *tombstoneQueue, groupCommit bool) (committer, func()) {
+func newCommitter(attempt batchFunc, projectSlots, serverSlots *admission, tombstones *tombstoneQueue, groupCommit bool, underWay *writesUnderWay) (committer, func()) {
 	var txn batchCommitter = observedBatches{attempt}
 	txn = retryingBatches{txn}
 	txn = queuedDeletes{txn, tombstones}
 	txn = admittedBatches{serverSlots, txn}
-	var perProject committer = unbatched{txn}
+	var perProject committer = countedWrites{unbatched{txn}, underWay}
 	stop := func() {}
 	if groupCommit {
-		g := newGroupCommitter(txn)
+		g := newGroupCommitter(txn, underWay)
 		perProject, stop = g, g.stop
 	}
 	return admittedWrites{projectSlots, perProject}, stop
+}
+
+// writesUnderWay counts the writes that may still land, Leases apart from
+// the rest, so a storage migration can tell when the storage is quiet. A
+// write counts until its transaction ends, even when its caller has given up.
+type writesUnderWay [2]atomic.Int64
+
+// of returns the count for key's writes.
+func (u *writesUnderWay) of(key string) *atomic.Int64 {
+	if strings.HasPrefix(key, leasesKeyPrefix) {
+		return &u[1]
+	}
+	return &u[0]
+}
+
+// load returns how many writes to Leases, or to anything else, may still
+// land.
+func (u *writesUnderWay) load(leases bool) int64 {
+	if leases {
+		return u[1].Load()
+	}
+	return u[0].Load()
+}
+
+// countedWrites counts each write as under way while next commits it, which
+// runs its transaction under the caller's context.
+type countedWrites struct {
+	next     committer
+	underWay *writesUnderWay
+}
+
+func (c countedWrites) commit(ctx context.Context, project string, w write) (writeResult, error) {
+	n := c.underWay.of(w.key)
+	n.Add(1)
+	defer n.Add(-1)
+	return c.next.commit(ctx, project, w)
 }
 
 // committer commits one write into a project.

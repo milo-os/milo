@@ -58,6 +58,11 @@ func (b *Backend) Identity(ctx context.Context) (string, error) {
 // b read it when it opened.
 func (b *Backend) RevisionFloor() int64 { return b.floor }
 
+// WritesUnderWay returns how many writes to Leases, or to anything else,
+// may still land, including those whose callers gave up once their batch
+// started.
+func (b *Backend) WritesUnderWay(leases bool) int64 { return b.underWay.load(leases) }
+
 func databaseIdentity(ctx context.Context, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }) (string, error) {

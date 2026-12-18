@@ -149,11 +149,19 @@ func (g *Guard) StorageCheck() healthz.HealthChecker {
 type Guard struct {
 	readOnly [len(kinds)]atomic.Bool
 	inFlight [len(kinds)]atomic.Int64
+	// underWay, when set, reports the writes the storage may still land after
+	// their callers returned.
+	underWay func(leases bool) int64
 	// identity is the storage the server reaches, and wrongStorage why it
 	// isn't the one the move records, if it isn't.
 	identity     string
 	wrongStorage atomic.Pointer[string]
 }
+
+// CountWritesUnderWay makes writes the storage reports as under way count
+// too, such as one whose caller gave up while its transaction runs. Call it
+// before the guard takes writes.
+func (g *Guard) CountWritesUnderWay(underWay func(leases bool) int64) { g.underWay = underWay }
 
 // SetMode puts the storage in mode. Writes already past the guard finish.
 func (g *Guard) SetMode(mode infrav1alpha1.StorageMode) {
@@ -194,9 +202,12 @@ func (g *Guard) WriteErr() error {
 
 // stopped reports whether no write of kind k can reach the storage: it rejects
 // them, and none that it accepted is under way. A write counts itself before
-// it reads the mode, so reading the mode first and the count second can't
-// miss one.
-func (g *Guard) stopped(k kind) bool { return g.readOnly[k].Load() && g.inFlight[k].Load() == 0 }
+// it reads the mode, and the storage counts it before the guard stops, so
+// reading the mode, then the guard's count, then the storage's can't miss
+// one.
+func (g *Guard) stopped(k kind) bool {
+	return g.readOnly[k].Load() && g.inFlight[k].Load() == 0 && (g.underWay == nil || g.underWay(k == leases) == 0)
+}
 
 // write runs f unless the storage rejects writes of kind k, counting the write
 // as under way until f returns. verb and key name the write in the log.

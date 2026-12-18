@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -232,7 +233,7 @@ func TestGroupCommitInteriorListsShareTheirConnection(t *testing.T) {
 }
 
 func testWrite(ctx context.Context, key string, size int) *queuedWrite {
-	return newQueuedWrite(ctx, createWrite(key, make([]byte, size), 0))
+	return newQueuedWrite(ctx, createWrite(key, make([]byte, size), 0), &atomic.Int64{})
 }
 
 // batches splits pending into the batches nextBatch takes, one after another.
@@ -281,7 +282,7 @@ func TestNextBatch(t *testing.T) {
 func TestGroupCommitBatchesQueuedWrites(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		next := newGate()
-		g := newGroupCommitter(next)
+		g := newGroupCommitter(next, &writesUnderWay{})
 		defer g.stop()
 		first := commitAsync(t.Context(), g, "project", "first")
 		require.Len(t, <-next.started, 1)
@@ -306,7 +307,7 @@ func TestGroupCommitBatchesQueuedWrites(t *testing.T) {
 func TestGroupCommitEndsIdleProjects(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		next := newGate()
-		g := newGroupCommitter(next)
+		g := newGroupCommitter(next, &writesUnderWay{})
 		defer g.stop()
 		done := commitAsync(t.Context(), g, "project", "a")
 		<-next.started
@@ -324,7 +325,8 @@ func TestGroupCommitEndsIdleProjects(t *testing.T) {
 func TestGroupCommitWithdrawsCancelledWrites(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		next := newGate()
-		g := newGroupCommitter(next)
+		underWay := &writesUnderWay{}
+		g := newGroupCommitter(next, underWay)
 		defer g.stop()
 		stalled := commitAsync(t.Context(), g, "project", "stalled")
 		<-next.started
@@ -340,12 +342,31 @@ func TestGroupCommitWithdrawsCancelledWrites(t *testing.T) {
 		g.mu.Lock()
 		require.Len(t, g.queues["project"], 1)
 		g.mu.Unlock()
+		require.EqualValues(t, 2, underWay.load(false), "the stalled write and the retry, not the withdrawn ones")
 
 		next.proceed <- struct{}{}
 		require.NoError(t, (<-stalled).err)
 		require.Equal(t, []write{createWrite("retried", nil, 0)}, <-next.started)
 		next.proceed <- struct{}{}
 		require.NoError(t, (<-retried).err)
+		require.Zero(t, underWay.load(false))
+	})
+}
+
+// Writes to Leases count apart from the rest, and an unbatched write counts
+// while its transaction runs.
+func TestCountedWritesSplitLeases(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		next := newGate()
+		underWay := &writesUnderWay{}
+		c := countedWrites{unbatched{next}, underWay}
+		done := commitAsync(t.Context(), c, "project", leasesKeyPrefix+"ns/l")
+		<-next.started
+		require.EqualValues(t, 1, underWay.load(true))
+		require.Zero(t, underWay.load(false))
+		next.proceed <- struct{}{}
+		require.NoError(t, (<-done).err)
+		require.Zero(t, underWay.load(true))
 	})
 }
 
@@ -354,7 +375,8 @@ func TestGroupCommitWithdrawsCancelledWrites(t *testing.T) {
 func TestGroupCommitReturnsWhenCancelledMidBatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		next := newGate()
-		g := newGroupCommitter(next)
+		underWay := &writesUnderWay{}
+		g := newGroupCommitter(next, underWay)
 		defer g.stop()
 		a := newAdmission("project", 1, time.Second)
 		ctx, cancel := context.WithCancel(t.Context())
@@ -363,8 +385,10 @@ func TestGroupCommitReturnsWhenCancelledMidBatch(t *testing.T) {
 		cancel()
 		require.ErrorIs(t, (<-done).err, context.Canceled)
 		require.Empty(t, a.keys)
+		require.EqualValues(t, 1, underWay.load(false), "the write may still land")
 		next.proceed <- struct{}{}
 		synctest.Wait()
+		require.Zero(t, underWay.load(false))
 	})
 }
 
@@ -373,7 +397,7 @@ func TestGroupCommitReturnsWhenCancelledMidBatch(t *testing.T) {
 func TestGroupCommitStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		next := newGate()
-		g := newGroupCommitter(next)
+		g := newGroupCommitter(next, &writesUnderWay{})
 		active := commitAsync(t.Context(), g, "project", "active")
 		<-next.started
 		waiting := commitAsync(t.Context(), g, "project", "queued")

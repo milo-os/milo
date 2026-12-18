@@ -251,6 +251,9 @@ func (o storageOptions) open(ctx context.Context, guard *storagemode.Guard) (gen
 		}
 		guard.SetStorageIdentity(id, backend.RevisionFloor())
 	}
+	if guard != nil {
+		guard.CountWritesUnderWay(backend.WritesUnderWay)
+	}
 	klog.InfoS("Storing resources in CockroachDB", "maxConns", o.maxConns, "groupCommit", o.groupCommit, "migrateOnStart", o.migrate,
 		"replayWindow", o.replayWindow, "replayEvents", o.replayEvents, "lagReadiness", o.lagReadiness, "watchFeed", o.watchFeed)
 	check := healthz.NamedCheck("cockroachdb", func(r *http.Request) error {
