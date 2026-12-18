@@ -70,7 +70,7 @@ func newRaiseRevisionCommand() *cobra.Command {
 			defer c.Close()
 			target := to
 			if dsn != "" {
-				highest, err := cockroach.HighestRevision(cmd.Context(), cockroach.Database{DSN: dsn})
+				highest, err := cockroach.HighestRevision(cmd.Context(), cockroach.Database{DSN: dsn}, nil)
 				if err != nil {
 					return err
 				}

@@ -41,7 +41,6 @@ func newRunCommand() *cobra.Command {
 	serverPoll := 500 * time.Millisecond
 	sourceWatchHold := 55 * time.Second
 	revisionSample := 30 * time.Second
-	leaseHandoffTimeout := 5 * time.Second
 	raise := defaultRaiseFlags()
 	cmd := &cobra.Command{
 		Use:   "run",
@@ -65,11 +64,6 @@ func newRunCommand() *cobra.Command {
 				// A phase waits by asking to run again after the poll, so with
 				// none it would move on without waiting.
 				return fmt.Errorf("--server-poll-interval has to be positive, got %s", serverPoll)
-			}
-			if leaseHandoffTimeout <= 2*serverPoll {
-				// The handoff waits a poll or more for the destination's
-				// servers to take Lease writes.
-				return fmt.Errorf("--lease-handoff-timeout has to be over twice --server-poll-interval %s, got %s", serverPoll, leaseHandoffTimeout)
 			}
 			metricsClient, err := metrics.client()
 			if err != nil {
@@ -97,18 +91,17 @@ func newRunCommand() *cobra.Command {
 			ctx, stop := context.WithCancelCause(cmd.Context())
 			defer stop(nil)
 			r := &migration.StorageMigrationReconciler{
-				Reader:              mgr.GetAPIReader(),
-				Client:              mgr.GetClient(),
-				Stores:              stores,
-				EtcdLayout:          layout,
-				Servers:             migration.NewPodServers(mgr.GetAPIReader(), metricsPort, metricsClient),
-				ServerPoll:          serverPoll,
-				SourceWatchHold:     sourceWatchHold,
-				RevisionSample:      revisionSample,
-				LeaseHandoffTimeout: leaseHandoffTimeout,
-				Done:                func() { stop(nil) },
-				UID:                 uid,
-				Stop:                stop,
+				Reader:          mgr.GetAPIReader(),
+				Client:          mgr.GetClient(),
+				Stores:          stores,
+				EtcdLayout:      layout,
+				Servers:         migration.NewPodServers(mgr.GetAPIReader(), metricsPort, metricsClient),
+				ServerPoll:      serverPoll,
+				SourceWatchHold: sourceWatchHold,
+				RevisionSample:  revisionSample,
+				Done:            func() { stop(nil) },
+				UID:             uid,
+				Stop:            stop,
 			}
 			if err := r.SetupWithManager(mgr); err != nil {
 				return err
@@ -138,8 +131,6 @@ func newRunCommand() *cobra.Command {
 	raise.add(cmd.Flags())
 	cmd.Flags().DurationVar(&revisionSample, "revision-sample", revisionSample, "How long Preflight watches the source's revision to learn how fast it moves, "+
 		"which the move's revisionBuffer has to cover.")
-	cmd.Flags().DurationVar(&leaseHandoffTimeout, "lease-handoff-timeout", leaseHandoffTimeout, "How long Switch may leave both sides without Lease writes "+
-		"before it gives the source them back and aborts; keep it well below leader election's renew deadline.")
 	cmd.Flags().DurationVar(&serverPoll, "server-poll-interval", serverPoll, "How often to read the servers' metrics while waiting for them to be read-only with no write under way.")
 	return cmd
 }

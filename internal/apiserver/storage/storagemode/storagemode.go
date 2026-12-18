@@ -40,16 +40,14 @@ const (
 // a move takes to hand them to the other side's servers, and leader election
 // has to renew within its deadline.
 var kinds = [...]struct {
-	readOnly, inFlight *k8smetrics.Gauge
-	stopped            *k8smetrics.Desc
-	rejection          error
+	inFlight          *k8smetrics.Gauge
+	readOnly, stopped *k8smetrics.Desc
+	rejection         error
 }{
 	others: {
-		readOnly: k8smetrics.NewGauge(&k8smetrics.GaugeOpts{
-			Name:           "milo_storage_read_only",
-			Help:           "1 while the API server's storage rejects writes other than to Leases, the server's own included, and 0 otherwise.",
-			StabilityLevel: k8smetrics.ALPHA,
-		}),
+		readOnly: k8smetrics.NewDesc("milo_storage_read_only",
+			"1 while the API server's storage rejects writes other than to Leases, the server's own included, and 0 otherwise.",
+			nil, nil, k8smetrics.ALPHA, ""),
 		inFlight: k8smetrics.NewGauge(&k8smetrics.GaugeOpts{
 			Name:           "milo_storage_writes_in_flight",
 			Help:           "Writes to the API server's storage other than to Leases that are under way, the server's own included.",
@@ -61,11 +59,9 @@ var kinds = [...]struct {
 		rejection: apierrors.NewTooManyRequests("the API server is read-only while its storage moves; retry later", 5),
 	},
 	leases: {
-		readOnly: k8smetrics.NewGauge(&k8smetrics.GaugeOpts{
-			Name:           "milo_storage_leases_read_only",
-			Help:           "1 while the API server's storage rejects writes to coordination.k8s.io Leases, and 0 otherwise.",
-			StabilityLevel: k8smetrics.ALPHA,
-		}),
+		readOnly: k8smetrics.NewDesc("milo_storage_leases_read_only",
+			"1 while the API server's storage rejects writes to coordination.k8s.io Leases, and 0 otherwise.",
+			nil, nil, k8smetrics.ALPHA, ""),
 		inFlight: k8smetrics.NewGauge(&k8smetrics.GaugeOpts{
 			Name:           "milo_storage_lease_writes_in_flight",
 			Help:           "Writes to Leases in the API server's storage that are under way.",
@@ -103,7 +99,7 @@ var floorMetric = k8smetrics.NewGauge(&k8smetrics.GaugeOpts{
 
 func init() {
 	for _, k := range kinds {
-		legacyregistry.MustRegister(k.readOnly, k.inFlight)
+		legacyregistry.MustRegister(k.inFlight)
 	}
 	legacyregistry.MustRegister(infoMetric, identityMetric, floorMetric)
 }
@@ -156,6 +152,9 @@ type Guard struct {
 	// isn't the one the move records, if it isn't.
 	identity     string
 	wrongStorage atomic.Pointer[string]
+	// modeChange is the change of the StorageMigration's modes the guard's
+	// mode comes from.
+	modeChange atomic.Int64
 }
 
 // CountWritesUnderWay makes writes the storage reports as under way count
@@ -171,8 +170,11 @@ func (g *Guard) SetMode(mode infrav1alpha1.StorageMode) {
 
 func (g *Guard) setReadOnly(k kind, readOnly bool) {
 	g.readOnly[k].Store(readOnly)
-	kinds[k].readOnly.Set(gauge(readOnly))
 }
+
+// applyModeChange records that the guard's mode is the one the
+// StorageMigration's status gave at its change n.
+func (g *Guard) applyModeChange(n int64) { g.modeChange.Store(n) }
 
 // Mode returns the storage's mode.
 func (g *Guard) Mode() infrav1alpha1.StorageMode {
@@ -225,7 +227,16 @@ func (g *Guard) write(k kind, verb, key string, f func() error) error {
 	return f()
 }
 
-// Collector exports, at each scrape, whether each kind of write has stopped.
+// modeChangeDesc describes the change of the StorageMigration's modes a
+// server's mode comes from.
+var modeChangeDesc = k8smetrics.NewDesc("milo_storage_mode_change",
+	"The StorageMigration's count of mode changes when the API server took the mode it is in, so a storage migration tells a server's answer to its last change from one to an earlier change.",
+	nil, nil, k8smetrics.ALPHA, "")
+
+// Collector exports, at each scrape, the mode change the guard follows, then
+// whether each kind of write is rejected and has stopped. It reads the change
+// first, and the guard records it after the mode, so the scrape's mode is that
+// change's or a later one's.
 func (g *Guard) Collector() k8smetrics.StableCollector { return &stoppedCollector{guard: g} }
 
 type stoppedCollector struct {
@@ -234,13 +245,17 @@ type stoppedCollector struct {
 }
 
 func (c *stoppedCollector) DescribeWithStability(ch chan<- *k8smetrics.Desc) {
+	ch <- modeChangeDesc
 	for _, k := range kinds {
+		ch <- k.readOnly
 		ch <- k.stopped
 	}
 }
 
 func (c *stoppedCollector) CollectWithStability(ch chan<- k8smetrics.Metric) {
+	ch <- k8smetrics.NewLazyConstMetric(modeChangeDesc, k8smetrics.GaugeValue, float64(c.guard.modeChange.Load()))
 	for k := range kinds {
+		ch <- k8smetrics.NewLazyConstMetric(kinds[k].readOnly, k8smetrics.GaugeValue, gauge(c.guard.readOnly[k].Load()))
 		ch <- k8smetrics.NewLazyConstMetric(kinds[k].stopped, k8smetrics.GaugeValue, gauge(c.guard.stopped(kind(k))))
 	}
 }

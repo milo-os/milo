@@ -46,6 +46,9 @@ type ServerState struct {
 	// scraped separately, can't show.
 	WritesStopped      bool
 	LeaseWritesStopped bool
+	// ModeChange is the StorageMigration's count of mode changes when the
+	// server took its mode.
+	ModeChange int64
 	// Version and EtcdPrefix identify the server's binary and where in etcd
 	// it keeps shared resources.
 	Version, EtcdPrefix string
@@ -79,8 +82,9 @@ type Servers interface {
 
 // Stores are the storages a move copies between.
 type Stores interface {
-	// SourceRevision returns the source's current revision.
-	SourceRevision(ctx context.Context) (int64, error)
+	// SourceRevision returns the source's current revision. Given a cut from
+	// PresyncLeases, it may read only the projects the cut holds.
+	SourceRevision(ctx context.Context, cut LeaseCut) (int64, error)
 	// ImportedFloor returns the floor an import set in the destination, and
 	// whether one did.
 	ImportedFloor(ctx context.Context) (int64, bool, error)
@@ -111,10 +115,15 @@ type Stores interface {
 	// SourceChanges returns the source's keys, Leases aside, that changed
 	// since the copy, by a write its servers no longer counted as under way.
 	SourceChanges(ctx context.Context) ([]string, error)
-	// SyncLeasesToDestination makes the destination hold exactly the
-	// source's Leases, and SyncLeasesToSource the other way. Each runs while
-	// neither side takes Lease writes.
-	SyncLeasesToDestination(ctx context.Context) error
+	// PresyncLeases makes the destination hold exactly the source's Leases,
+	// while the source's servers may still renew them, and returns what it
+	// synced. Once neither side takes Lease writes, SyncLeaseChanges writes
+	// to the destination what changed in the source since, or fails with
+	// errCutGone when it can't tell.
+	PresyncLeases(ctx context.Context) (LeaseCut, error)
+	SyncLeaseChanges(ctx context.Context, cut LeaseCut) error
+	// SyncLeasesToSource makes the source hold exactly the destination's
+	// Leases, while neither side takes Lease writes.
 	SyncLeasesToSource(ctx context.Context) error
 	// Finish removes what the move left behind that would stop the next one,
 	// once no source server is left, and says what it removed.
@@ -155,9 +164,6 @@ type StorageMigrationReconciler struct {
 	// and one whose watch closes first resumes too far back for CockroachDB
 	// and lists again.
 	SourceWatchHold time.Duration
-	// LeaseHandoffTimeout is how long Switch may leave both sides without
-	// Lease writes before it gives the source them back and fails.
-	LeaseHandoffTimeout time.Duration
 	// RevisionSample is how long Preflight watches the source's revision to
 	// learn how fast it moves.
 	RevisionSample time.Duration
@@ -169,9 +175,16 @@ type StorageMigrationReconciler struct {
 	UID  types.UID
 	Stop func(error)
 
-	// silentReads counts the abort's failed reads of the destination's
-	// servers in a row.
-	silentReads int
+	// destinationStopping is when the abort started waiting for the
+	// destination's servers to stop Lease writes.
+	destinationStopping time.Time
+	// handoff is the Lease handoff under way, if any.
+	handoff *leaseHandoff
+	// leaseWritesBack says a handoff gave the source its Lease writes back,
+	// and renewalsFrom when every source server took them, so the next
+	// handoff waits for leaders to renew.
+	leaseWritesBack bool
+	renewalsFrom    time.Time
 
 	// storages are what Stores.Identities returned, once read.
 	storages *StorageIDs
@@ -236,6 +249,12 @@ func (r *StorageMigrationReconciler) Reconcile(ctx context.Context, req reconcil
 		if !moved {
 			return r.abort(ctx, m)
 		}
+	}
+	// A cutover that restarted during the Lease handoff doesn't know what the
+	// destination holds, so it gives the source its Lease writes back, before
+	// it reaches either storage, and the handoff starts over.
+	if c := meta.FindStatusCondition(m.Status.Conditions, infrav1alpha1.ConditionLeasesMoved); c != nil && c.Status == metav1.ConditionUnknown && r.handoff == nil {
+		return next, r.giveLeaseWritesBack(ctx, req.NamespacedName, m.Status.ModeChange, errors.New("the cutover restarted during the Lease handoff"))
 	}
 	// Every step after this one changes the storages, so a cutover that
 	// reaches others than the move started with stops before any.
@@ -506,23 +525,29 @@ func (r *StorageMigrationReconciler) undo(ctx context.Context, m *infrav1alpha1.
 	// destination's, so the sync back runs only before.
 	if leasesMoved && m.Status.SourceMode != infrav1alpha1.StorageModeReadWrite {
 		wait, err := r.waitForServers(ctx, m, deploymentKey(m, m.Spec.Destination), 0, leaseWritesStopped)
-		if err != nil && r.silentReads < maxSilentReads {
-			r.silentReads++
-			klog.InfoS("Reading the destination's servers again", "err", err)
-			return r.ServerPoll, nil
-		}
-		if err != nil {
-			// A server that can't say it stopped taking Lease writes stops
-			// for good once it exits, though leaders can't renew until then.
-			klog.InfoS("Stopping the destination's servers, since one can't say whether it takes Lease writes", "err", err)
+		if err != nil || wait > 0 {
+			if r.destinationStopping.IsZero() {
+				r.destinationStopping = time.Now()
+			}
+			if time.Since(r.destinationStopping) < destinationStopWait {
+				klog.InfoS("Waiting for the destination's servers to stop Lease writes", "err", err)
+				return r.ServerPoll, nil
+			}
+			// A server that doesn't say it stopped taking Lease writes, whether
+			// its metrics don't answer or it doesn't follow its mode, stops for
+			// good once it exits, though leaders can't renew until then.
+			klog.InfoS("Stopping the destination's servers, since one doesn't say it stopped Lease writes", "err", err)
+			// Scaling down first would start their graceful stop, which a
+			// shorter grace doesn't cut short.
+			if err := r.killServers(ctx, destination); err != nil {
+				return 0, err
+			}
 			if err := r.scale(ctx, destination, 0); err != nil {
 				return 0, err
 			}
 			if left, err := r.serversLeft(ctx, destination); err != nil || left > 0 {
 				return r.ServerPoll, err
 			}
-		} else if r.silentReads = 0; wait > 0 {
-			return wait, nil
 		}
 		if err := r.checkStorages(ctx, m); err != nil {
 			return 0, err
@@ -619,6 +644,22 @@ func (r *StorageMigrationReconciler) run(ctx context.Context, m *infrav1alpha1.S
 // Flux Kustomizations that would undo the move. It says what it found and
 // did, and what would make the move slower.
 func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1alpha1.StorageMigration) (string, error) {
+	// Setting the starting modes counts as a change, so a status without one
+	// lost it to a CRD that prunes the field, and servers' answers to earlier
+	// changes would pass for answers to the latest.
+	if m.Status.ModeChange == 0 {
+		key := client.ObjectKeyFromObject(m)
+		if err := r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) { m.Status.ModeChange = max(m.Status.ModeChange, 1) }); err != nil {
+			return "", err
+		}
+		latest, err := r.get(ctx, key)
+		if err != nil {
+			return "", err
+		}
+		if latest.Status.ModeChange == 0 {
+			return "", needsOperator("the StorageMigration's status lost modeChange, which an older CRD on the hosting cluster prunes; apply this release's StorageMigration CRD, then retry Preflight")
+		}
+	}
 	if err := r.checkAccess(ctx, m); err != nil {
 		return "", err
 	}
@@ -786,7 +827,7 @@ func (r *StorageMigrationReconciler) readOnly(ctx context.Context, m *infrav1alp
 	if m.Status.Revision != 0 {
 		return 0, nil
 	}
-	rev, err := r.Stores.SourceRevision(ctx)
+	rev, err := r.Stores.SourceRevision(ctx, LeaseCut{})
 	if err != nil {
 		return 0, err
 	}
@@ -805,11 +846,26 @@ func (r *StorageMigrationReconciler) waitForServers(ctx context.Context, m *infr
 	if err != nil {
 		return 0, err
 	}
-	if len(states) < want || slices.ContainsFunc(states, func(s ServerState) bool { return !ready(s) }) {
-		klog.V(2).InfoS("Waiting for the servers", "deployment", deployment, "want", want, "servers", states)
+	change, err := r.modeChange(ctx, m)
+	if err != nil {
+		return 0, err
+	}
+	if len(states) < want || slices.ContainsFunc(states, func(s ServerState) bool { return s.ModeChange < change || !ready(s) }) {
+		klog.V(2).InfoS("Waiting for the servers", "deployment", deployment, "want", want, "modeChange", change, "servers", states)
 		return r.ServerPoll, nil
 	}
 	return 0, nil
+}
+
+// modeChange returns the count of the latest change to the modes. A server
+// that reports an earlier count answers an earlier change: one slow to follow
+// the status can report Lease writes stopped by a change since undone.
+func (r *StorageMigrationReconciler) modeChange(ctx context.Context, m *infrav1alpha1.StorageMigration) (int64, error) {
+	latest, err := r.get(ctx, client.ObjectKeyFromObject(m))
+	if err != nil {
+		return 0, err
+	}
+	return max(latest.Status.ModeChange, m.Status.ModeChange), nil
 }
 
 // What a phase waits for each server to report.
@@ -976,6 +1032,24 @@ func (r *StorageMigrationReconciler) switchServers(ctx context.Context, m *infra
 	// to be ready first.
 	leasesMoved := meta.IsStatusConditionTrue(m.Status.Conditions, infrav1alpha1.ConditionLeasesMoved)
 	handingOver := !leasesMoved && m.Status.SourceMode == infrav1alpha1.StorageModeReadOnly
+	servicesMoved := meta.IsStatusConditionTrue(m.Status.Conditions, infrav1alpha1.ConditionServicesMoved)
+	// Once Leases moved, committing the switch ends the freeze sooner than an
+	// abort, which copies every Lease back, so Switch commits whenever it can
+	// and fails only once it would wait past the handoff's deadline.
+	untilDeadline := func(wait time.Duration, err error) (time.Duration, error) {
+		if !leasesMoved || servicesMoved {
+			return wait, err
+		}
+		left := time.Until(handoffDeadline(m))
+		if left <= 0 {
+			const late = "the destination's servers didn't take Lease writes by the Lease handoff's deadline, so the Services can't move"
+			if err != nil {
+				return 0, needsOperator("%s: %v", late, err)
+			}
+			return 0, needsOperator(late)
+		}
+		return min(wait, left), err
+	}
 	want := m.Status.SourceReplicas
 	if leasesMoved || handingOver {
 		// No side takes Lease renewals until the handoff ends, and the
@@ -985,9 +1059,9 @@ func (r *StorageMigrationReconciler) switchServers(ctx context.Context, m *infra
 	if st := destination.Status; st.ObservedGeneration < destination.Generation || st.ReadyReplicas < want {
 		klog.V(2).InfoS("Waiting for the destination servers to be ready", "deployment", destination.Name, "ready", st.ReadyReplicas, "want", want)
 		if handingOver {
-			return r.ServerPoll, r.giveLeaseWritesBack(ctx, key, errors.New("no destination server is ready"))
+			return r.ServerPoll, r.giveLeaseWritesBack(ctx, key, r.handoffChange(m), errors.New("no destination server is ready"))
 		}
-		return r.ServerPoll, nil
+		return untilDeadline(r.ServerPoll, nil)
 	}
 	// The source's Leases are final once it stops taking Lease writes, and the
 	// destination's are as the copy left them. Syncing again once the
@@ -996,6 +1070,10 @@ func (r *StorageMigrationReconciler) switchServers(ctx context.Context, m *infra
 		if wait, err := r.handOverLeases(ctx, m); err != nil || wait > 0 {
 			return wait, err
 		}
+		if m, err = r.get(ctx, key); err != nil {
+			return 0, err
+		}
+		leasesMoved = true
 	} else if err := r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
 		m.Status.SourceMode = infrav1alpha1.StorageModeReadOnly
 	}); err != nil {
@@ -1005,18 +1083,26 @@ func (r *StorageMigrationReconciler) switchServers(ctx context.Context, m *infra
 	// stopped being ready doesn't hold up renewals on the others.
 	ready, err := r.Servers.ReadyStates(ctx, deploymentKey(m, m.Spec.Destination))
 	if err != nil {
-		return 0, err
+		return untilDeadline(0, err)
 	}
-	if len(ready) == 0 || slices.ContainsFunc(ready, func(s ServerState) bool { return !leaseWrites(s) }) {
+	change, err := r.modeChange(ctx, m)
+	if err != nil {
+		return untilDeadline(0, err)
+	}
+	if len(ready) == 0 || slices.ContainsFunc(ready, func(s ServerState) bool { return s.ModeChange < change || !leaseWrites(s) }) {
 		klog.V(2).InfoS("Waiting for the ready destination servers to take Lease writes", "deployment", destination.Name, "servers", ready)
-		return r.ServerPoll, nil
+		return untilDeadline(r.ServerPoll, nil)
 	}
-	if !meta.IsStatusConditionTrue(m.Status.Conditions, infrav1alpha1.ConditionServicesMoved) {
+	if !servicesMoved {
 		// Past this, the move can't go back, so the source's revision has to
 		// leave room for the rest of the move, which a destination slow to be
 		// ready could have used up, and an abort requested meanwhile comes
 		// first.
-		if err := r.checkHeadroom(ctx, m); err != nil {
+		var cut LeaseCut
+		if r.handoff != nil {
+			cut = r.handoff.cut
+		}
+		if err := r.checkHeadroom(ctx, m, cut); err != nil {
 			return 0, err
 		}
 		abort := false
@@ -1034,22 +1120,27 @@ func (r *StorageMigrationReconciler) switchServers(ctx context.Context, m *infra
 			return next.RequeueAfter, nil
 		}
 	}
+	r.handoff = nil
 	return 0, r.selectServers(ctx, m, destination, "Pointing the Service at the destination servers")
 }
 
-// handOverLeases stops the source's Lease writes, syncs its Leases to the
-// destination, and lets the destination take Lease writes. No leader can renew
-// in between, so it checks the floor before it starts, and on any failure, or
-// once LeaseHandoffTimeout passes, gives the source its Lease writes back, so
-// leaders keep their Leases while an operator looks.
+// handOverLeases syncs the source's Leases to the destination while their
+// holders still renew them, stops the source's Lease writes, writes to the
+// destination what changed since, and lets the destination take Lease writes.
+// No leader can renew in between, so it checks the floor before it starts,
+// and on any failure, or once the handoff takes longer than its Leases' holders
+// allow, gives the source its Lease writes back, so leaders keep their Leases
+// while an operator looks.
 func (r *StorageMigrationReconciler) handOverLeases(ctx context.Context, m *infrav1alpha1.StorageMigration) (time.Duration, error) {
 	key := client.ObjectKeyFromObject(m)
-	started := time.Now()
-	if c := meta.FindStatusCondition(m.Status.Conditions, infrav1alpha1.ConditionLeasesMoved); c != nil && m.Status.SourceMode == infrav1alpha1.StorageModeReadOnly {
-		started = c.LastTransitionTime.Time
+	if m.Status.SourceMode == infrav1alpha1.StorageModeReadOnly && r.handoff == nil {
+		return next.RequeueAfter, r.giveLeaseWritesBack(ctx, key, m.Status.ModeChange, errors.New("no Lease handoff is under way in this cutover"))
 	}
 	if m.Status.SourceMode != infrav1alpha1.StorageModeReadOnly {
-		if _, err := r.checkFloor(ctx, m); err != nil {
+		if wait, err := r.waitForRenewals(ctx, m); err != nil || wait > 0 {
+			return wait, err
+		}
+		if _, err := r.checkFloor(ctx, m, LeaseCut{}); err != nil {
 			return 0, err
 		}
 		// A write its caller gave up on can still land after the freeze, which
@@ -1061,81 +1152,222 @@ func (r *StorageMigrationReconciler) handOverLeases(ctx context.Context, m *infr
 		if len(changed) > 0 {
 			return 0, needsOperator("%d keys changed in the source since the copy at revision %d, such as %s", len(changed), m.Status.Revision, changed[0])
 		}
-		// The condition records when no side took Lease writes any more, which
-		// the handoff's deadline counts from, across reconciles and restarts.
-		started = time.Now()
-		if err := r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
+		before, read := m.Status.ModeChange, time.Now()
+		cut, err := r.Stores.PresyncLeases(ctx)
+		if err != nil {
+			return 0, err
+		}
+		budget := handoffBudget(cut.leases, read)
+		if budget <= 2*r.ServerPoll {
+			return 0, needsOperator("the Leases' holders allow %s without a renewal, too short to stop the source's Lease writes and see them stopped, which takes over two server polls of %s",
+				budget, r.ServerPoll)
+		}
+		deadline := metav1.NewMicroTime(time.Now().Add(budget))
+		ours := false
+		stopped, err := r.updateStatusTo(ctx, key, func(m *infrav1alpha1.StorageMigration) {
+			// Another cutover may have changed the modes since the presync.
+			if ours = m.Status.ModeChange == before && m.Status.SourceMode != infrav1alpha1.StorageModeReadOnly; !ours {
+				return
+			}
 			m.Status.SourceMode = infrav1alpha1.StorageModeReadOnly
+			m.Status.LeaseHandoffDeadline = &deadline
 			meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
 				Type: infrav1alpha1.ConditionLeasesMoved, Status: metav1.ConditionUnknown, Reason: "HandingOver",
 				Message: "Neither side takes Lease writes until the destination holds the source's Leases", ObservedGeneration: m.Generation,
 			})
-		}); err != nil {
+		})
+		if err != nil {
 			return 0, err
 		}
+		if !ours {
+			return 0, r.superseded(before)
+		}
+		if stopped.Status.LeaseHandoffDeadline == nil {
+			err := needsOperator("the StorageMigration's status lost leaseHandoffDeadline, which an older CRD on the hosting cluster prunes; apply this release's StorageMigration CRD, then retry Switch")
+			return 0, r.endHandoff(ctx, key, stopped.Status.ModeChange, err)
+		}
+		r.handoff = &leaseHandoff{cut: cut, budget: budget, stop: stopped.Status.ModeChange}
+		m = stopped
 	}
-	deadline := started.Add(r.LeaseHandoffTimeout)
+	h, deadline := r.handoff, handoffDeadline(m)
 	handoff, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	var wait time.Duration
-	err := handoff.Err()
-	if err == nil {
-		wait, err = r.syncLeases(handoff, m)
-	}
-	if err == nil && !time.Now().Before(deadline) && wait > 0 {
+	wait, err := r.syncLeases(handoff, m, h)
+	if err == nil && wait > 0 && !time.Now().Before(deadline) {
 		err = context.DeadlineExceeded
 	}
 	if err != nil {
-		if handoff.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
-			err = needsOperator("the Lease handoff didn't finish within %s: %v", r.LeaseHandoffTimeout, err)
+		// The handoff's context may have run out. The reconcile's own runs
+		// out once this cutover stops leading, and then the next leader gives
+		// the Lease writes back.
+		switch {
+		case errors.Is(err, errNoLongerLeads):
+			return 0, err
+		case errors.Is(err, errCutGone):
+			return next.RequeueAfter, r.giveLeaseWritesBack(ctx, key, h.stop, err)
 		}
-		// The handoff's context may have run out, and leaders can't renew
-		// until this lands.
-		back, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		return 0, errors.Join(err, r.giveLeaseWritesBack(back, key, err))
+		if handoff.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+			err = needsOperator("the Lease handoff didn't finish within %s, a third of the shortest duration of a held Lease: %v", h.budget, err)
+		}
+		return 0, r.endHandoff(ctx, key, h.stop, err)
 	}
 	if wait > 0 {
-		wait = min(wait, time.Until(deadline))
+		return min(wait, time.Until(deadline)), nil
 	}
-	return wait, nil
+	return 0, nil
 }
 
-// giveLeaseWritesBack lets the source's servers take Lease writes again,
-// unless the destination took them over: the status write that records the
-// handoff can land even when its response fails.
-func (r *StorageMigrationReconciler) giveLeaseWritesBack(ctx context.Context, key types.NamespacedName, why error) error {
-	return r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
-		if !meta.IsStatusConditionTrue(m.Status.Conditions, infrav1alpha1.ConditionLeasesMoved) {
-			klog.InfoS("Giving the source's servers their Lease writes back", "storageMigration", key, "err", why)
-			m.Status.SourceMode = infrav1alpha1.StorageModeReadOnlyExceptLeases
-			meta.RemoveStatusCondition(&m.Status.Conditions, infrav1alpha1.ConditionLeasesMoved)
+// handoffDeadline returns when the Lease handoff in m's status stops waiting,
+// or the zero time, long past, when it records none.
+func handoffDeadline(m *infrav1alpha1.StorageMigration) time.Time {
+	if m.Status.LeaseHandoffDeadline == nil {
+		return time.Time{}
+	}
+	return m.Status.LeaseHandoffDeadline.Time
+}
+
+// handoffChange returns the mode change that stopped the source's Lease
+// writes for this cutover's handoff, or, with none under way here, m's latest.
+func (r *StorageMigrationReconciler) handoffChange(m *infrav1alpha1.StorageMigration) int64 {
+	if r.handoff != nil {
+		return r.handoff.stop
+	}
+	return m.Status.ModeChange
+}
+
+// leaseRetryPeriod is how often client-go leader election usually tries to
+// renew a Lease.
+const leaseRetryPeriod = 2 * time.Second
+
+// waitForRenewals returns how long to wait before a handoff: until every
+// source server takes Lease writes, and after one gave them back, a retry
+// period more, so leaders renew before the next freeze.
+func (r *StorageMigrationReconciler) waitForRenewals(ctx context.Context, m *infrav1alpha1.StorageMigration) (time.Duration, error) {
+	// A cutover that restarted after a give-back doesn't know of it, so every
+	// handoff waits for the source's servers to take Lease writes.
+	if wait, err := r.waitForServers(ctx, m, deploymentKey(m, m.Spec.Source), 0, leaseWrites); err != nil || wait > 0 {
+		return wait, err
+	}
+	if !r.leaseWritesBack {
+		return 0, nil
+	}
+	if r.renewalsFrom.IsZero() {
+		r.renewalsFrom = time.Now()
+	}
+	if wait := time.Until(r.renewalsFrom.Add(leaseRetryPeriod)); wait > 0 {
+		return wait, nil
+	}
+	r.leaseWritesBack, r.renewalsFrom = false, time.Time{}
+	return 0, nil
+}
+
+// leaseHandoff is a Lease handoff under way in this cutover: what the
+// presync left the destination holding, how long the handoff may take, and
+// the mode change that stopped the source's Lease writes for it.
+type leaseHandoff struct {
+	cut    LeaseCut
+	budget time.Duration
+	stop   int64
+}
+
+// giveLeaseWritesBack lets the source's servers take Lease writes again, if
+// the modes are still those of mode change stop: a handoff another cutover
+// started since, or one the destination took over, keeps them. The status
+// write that records the handoff can land even when its response fails.
+func (r *StorageMigrationReconciler) giveLeaseWritesBack(ctx context.Context, key types.NamespacedName, stop int64, why error) error {
+	_, err := r.returnLeaseWrites(ctx, key, stop, why)
+	return err
+}
+
+// returnLeaseWrites is giveLeaseWritesBack, reporting whether another
+// cutover changed the modes since mode change stop: this one writes only the
+// commit, mode change stop+1, before giving the writes back, and another
+// gives them back or stops them before it commits.
+func (r *StorageMigrationReconciler) returnLeaseWrites(ctx context.Context, key types.NamespacedName, stop int64, why error) (superseded bool, err error) {
+	r.handoff = nil
+	err = r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
+		moved := meta.IsStatusConditionTrue(m.Status.Conditions, infrav1alpha1.ConditionLeasesMoved)
+		superseded = m.Status.ModeChange != stop && (m.Status.ModeChange != stop+1 || !moved)
+		if m.Status.ModeChange != stop || moved {
+			klog.InfoS("Leaving the Lease writes as they are, since the modes changed", "storageMigration", key, "modeChange", m.Status.ModeChange, "expected", stop)
+			return
 		}
+		klog.InfoS("Giving the source's servers their Lease writes back", "storageMigration", key, "err", why)
+		m.Status.SourceMode = infrav1alpha1.StorageModeReadOnlyExceptLeases
+		m.Status.LeaseHandoffDeadline = nil
+		meta.RemoveStatusCondition(&m.Status.Conditions, infrav1alpha1.ConditionLeasesMoved)
+		r.leaseWritesBack, r.renewalsFrom = true, time.Time{}
 	})
+	return superseded, err
 }
 
-// syncLeases waits until the source's servers take no Lease write, syncs
-// their Leases to the destination, and lets the destination take Lease writes.
-func (r *StorageMigrationReconciler) syncLeases(ctx context.Context, m *infrav1alpha1.StorageMigration) (time.Duration, error) {
+// endHandoff gives the source its Lease writes back after err ended the
+// handoff that this cutover's mode change stop began. A superseded cutover
+// exits instead, so err can't fail the move.
+func (r *StorageMigrationReconciler) endHandoff(ctx context.Context, key types.NamespacedName, stop int64, err error) error {
+	superseded, back := r.returnLeaseWrites(ctx, key, stop, err)
+	if back == nil && superseded {
+		return r.superseded(stop)
+	}
+	return errors.Join(err, back)
+}
+
+// syncLeases waits until the source's servers take no Lease write, writes to
+// the destination what changed in their Leases since cut, and lets the
+// destination take Lease writes.
+func (r *StorageMigrationReconciler) syncLeases(ctx context.Context, m *infrav1alpha1.StorageMigration, h *leaseHandoff) (time.Duration, error) {
+	cut := h.cut
 	if wait, err := r.waitForServers(ctx, m, deploymentKey(m, m.Spec.Source), 0, leaseWritesStopped); err != nil || wait > 0 {
 		return wait, err
 	}
 	// The source's revision is final but for other writers to its storage,
 	// and the move can still abort, which it can't once the destination
 	// issues revisions from the floor.
-	if _, err := r.checkFloor(ctx, m); err != nil {
+	if _, err := r.checkFloor(ctx, m, cut); err != nil {
 		return 0, err
 	}
-	if err := r.Stores.SyncLeasesToDestination(ctx); err != nil {
+	latest, err := r.get(ctx, client.ObjectKeyFromObject(m))
+	if err != nil {
 		return 0, err
 	}
-	return 0, r.updateStatus(ctx, client.ObjectKeyFromObject(m), func(m *infrav1alpha1.StorageMigration) {
+	if latest.Status.ModeChange != h.stop || latest.Status.SourceMode != infrav1alpha1.StorageModeReadOnly {
+		return 0, r.superseded(h.stop)
+	}
+	if err := r.Stores.SyncLeaseChanges(ctx, cut); err != nil {
+		return 0, err
+	}
+	// Another cutover may have given the source its Lease writes back, or
+	// started a handoff of its own, since this one stopped them.
+	ours := false
+	if err := r.updateStatus(ctx, client.ObjectKeyFromObject(m), func(m *infrav1alpha1.StorageMigration) {
+		ours = m.Status.ModeChange == h.stop && m.Status.SourceMode == infrav1alpha1.StorageModeReadOnly
+		if !ours {
+			return
+		}
 		m.Status.DestinationMode = infrav1alpha1.StorageModeReadOnlyExceptLeases
 		meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
 			Type: infrav1alpha1.ConditionLeasesMoved, Status: metav1.ConditionTrue, Reason: "Synced",
 			Message: "The destination holds the source's Leases and takes Lease writes", ObservedGeneration: m.Generation,
 		})
-	})
+	}); err != nil {
+		return 0, err
+	}
+	if !ours {
+		return 0, r.superseded(h.stop)
+	}
+	return 0, nil
+}
+
+// superseded ends this cutover once another changed the modes since mode
+// change seen, during a handoff only one cutover may run: only the cutover
+// writes the modes, so this one no longer leads.
+func (r *StorageMigrationReconciler) superseded(seen int64) error {
+	r.handoff = nil
+	err := fmt.Errorf("another cutover changed the storage modes since mode change %d, so %w", seen, errNoLongerLeads)
+	if r.Stop != nil {
+		r.Stop(err)
+	}
+	return reconcile.TerminalError(err)
 }
 
 // selectServers sets every listed Service's selector to d's labels.
@@ -1265,6 +1497,25 @@ func (r *StorageMigrationReconciler) serversLeft(ctx context.Context, d *appsv1.
 	return n, nil
 }
 
+// killServers deletes d's pods with a second's grace, so one that can't act on
+// SIGTERM, such as a frozen one, exits without waiting out its grace period.
+// No Service selects them while it's called.
+func (r *StorageMigrationReconciler) killServers(ctx context.Context, d *appsv1.Deployment) error {
+	pods := &corev1.PodList{}
+	if err := r.Reader.List(ctx, pods, client.InNamespace(d.Namespace), client.MatchingLabels(d.Spec.Selector.MatchLabels)); err != nil {
+		return err
+	}
+	for _, pod := range pods.Items {
+		if terminated(&pod) {
+			continue
+		}
+		if err := r.Client.Delete(ctx, &pod, client.GracePeriodSeconds(1)); client.IgnoreNotFound(err) != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // deployments returns the source's and the destination's Deployments, which
 // must each select their servers by labels alone, and neither the other's.
 func (r *StorageMigrationReconciler) deployments(ctx context.Context, m *infrav1alpha1.StorageMigration) (source, destination *appsv1.Deployment, err error) {
@@ -1338,7 +1589,7 @@ func (r *StorageMigrationReconciler) check(ctx context.Context, m *infrav1alpha1
 	if err := r.checkSwitched(ctx, m, true); err != nil {
 		return err
 	}
-	rev, err := r.checkFloor(ctx, m)
+	rev, err := r.checkFloor(ctx, m, LeaseCut{})
 	if err != nil {
 		return err
 	}
@@ -1348,8 +1599,8 @@ func (r *StorageMigrationReconciler) check(ctx context.Context, m *infrav1alpha1
 
 // checkFloor returns the source's revision, and fails once it reaches the
 // floor, where a client could hold a revision the destination also issues.
-func (r *StorageMigrationReconciler) checkFloor(ctx context.Context, m *infrav1alpha1.StorageMigration) (int64, error) {
-	rev, err := r.Stores.SourceRevision(ctx)
+func (r *StorageMigrationReconciler) checkFloor(ctx context.Context, m *infrav1alpha1.StorageMigration, cut LeaseCut) (int64, error) {
+	rev, err := r.Stores.SourceRevision(ctx, cut)
 	if err != nil {
 		return 0, err
 	}
@@ -1359,18 +1610,19 @@ func (r *StorageMigrationReconciler) checkFloor(ctx context.Context, m *infrav1a
 	return rev, nil
 }
 
-// maxSilentReads is how many reads of the destination's servers in a row an
-// abort lets fail before it stops them, since a read can fail once and the
-// stop leaves Leases without renewals for the servers' whole grace.
-const maxSilentReads = 3
+// destinationStopWait is how long an abort after the Lease handoff waits for
+// the destination's servers to say they stopped Lease writes before it stops
+// the servers instead: a third of the usual Lease duration, since leaders
+// can't renew meanwhile, while stopping the servers takes their whole grace.
+const destinationStopWait = defaultLeaseDuration / 3
 
 // checkHeadroom fails unless the source's revision is at least half the
 // revision buffer below the floor. Preflight sized the buffer at twice how far
 // the revision moves over the whole move, so a move that kept to its
 // timeouts and the measured rate has that much left for the source's servers
 // to serve until they stop.
-func (r *StorageMigrationReconciler) checkHeadroom(ctx context.Context, m *infrav1alpha1.StorageMigration) error {
-	rev, err := r.checkFloor(ctx, m)
+func (r *StorageMigrationReconciler) checkHeadroom(ctx context.Context, m *infrav1alpha1.StorageMigration, cut LeaseCut) error {
+	rev, err := r.checkFloor(ctx, m, cut)
 	if err != nil {
 		return err
 	}
@@ -1431,14 +1683,27 @@ var errReplaced = errors.New("another StorageMigration took its name")
 
 // updateStatus applies change to the latest status.
 func (r *StorageMigrationReconciler) updateStatus(ctx context.Context, key types.NamespacedName, change func(*infrav1alpha1.StorageMigration)) error {
-	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	_, err := r.updateStatusTo(ctx, key, change)
+	return err
+}
+
+// updateStatusTo is updateStatus, returning the status it wrote.
+func (r *StorageMigrationReconciler) updateStatusTo(ctx context.Context, key types.NamespacedName, change func(*infrav1alpha1.StorageMigration)) (*infrav1alpha1.StorageMigration, error) {
+	var written *infrav1alpha1.StorageMigration
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		m, err := r.get(ctx, key)
 		if err != nil {
 			return err
 		}
+		source, destination := m.Status.SourceMode, m.Status.DestinationMode
 		change(m)
+		if m.Status.SourceMode != source || m.Status.DestinationMode != destination {
+			m.Status.ModeChange++
+		}
+		written = m
 		return r.Client.Status().Update(ctx, m)
 	})
+	return written, err
 }
 
 func (r *StorageMigrationReconciler) setCondition(ctx context.Context, key types.NamespacedName, condition string,

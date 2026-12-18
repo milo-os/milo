@@ -181,7 +181,7 @@ rules:
   verbs: [get, patch]
 - apiGroups: [""]
   resources: [pods]
-  verbs: [list]
+  verbs: [list, delete]
 - apiGroups: [coordination.k8s.io]
   resources: [leases]
   verbs: [get, create, update]

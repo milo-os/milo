@@ -83,6 +83,7 @@ func reconcile(guard *Guard, t infrav1alpha1.StorageType, m *infrav1alpha1.Stora
 			klog.ErrorS(nil, "Keeping the storage read-only", "reason", wrong)
 		}
 		guard.SetMode(infrav1alpha1.StorageModeReadOnly)
+		guard.applyModeChange(m.Status.ModeChange)
 		return
 	}
 	guard.wrongStorage.Store(nil)
@@ -96,4 +97,5 @@ func reconcile(guard *Guard, t infrav1alpha1.StorageType, m *infrav1alpha1.Stora
 		klog.InfoS("Changing the storage mode", "storageMigration", klog.KObj(m), "mode", mode)
 	}
 	guard.SetMode(mode)
+	guard.applyModeChange(m.Status.ModeChange)
 }
