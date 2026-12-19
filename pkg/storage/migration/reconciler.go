@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -194,13 +195,23 @@ type StorageMigrationReconciler struct {
 // done: its own status writes don't, since only spec changes trigger it.
 var next = reconcile.Result{RequeueAfter: time.Millisecond}
 
+// maxRetryBackoff caps how long the reconciler waits to retry after an error.
+// A move may hold writes meanwhile, so it retries soon after a passing error
+// clears, instead of backing off for minutes as controllers do by default.
+const maxRetryBackoff = 5 * time.Second
+
+// retryLimiter backs off retries after errors, up to maxRetryBackoff.
+func retryLimiter() workqueue.TypedRateLimiter[reconcile.Request] {
+	return workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](5*time.Millisecond, maxRetryBackoff)
+}
+
 // SetupWithManager runs the reconciler for the StorageMigrations mgr caches.
 func (r *StorageMigrationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		// The reconciler's own status writes would otherwise requeue it at once,
 		// and the server poll would never wait. It requeues itself instead.
 		For(&infrav1alpha1.StorageMigration{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
-		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 1, RateLimiter: retryLimiter()}).
 		Complete(r)
 }
 

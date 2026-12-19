@@ -1417,3 +1417,14 @@ func TestReconcileStopsOnOutsideChanges(t *testing.T) {
 		})
 	}
 }
+
+// Retries after errors back off no further than maxRetryBackoff, however many
+// fail in a row.
+func TestRetryBackoffIsCapped(t *testing.T) {
+	limiter := retryLimiter()
+	var wait time.Duration
+	for range 30 {
+		wait = limiter.When(request)
+	}
+	require.Equal(t, maxRetryBackoff, wait)
+}
