@@ -1438,7 +1438,11 @@ func (r *StorageMigrationReconciler) drain(ctx context.Context, m *infrav1alpha1
 		klog.V(2).InfoS("Waiting for the source's servers to stop listening", "servers", listening)
 		return r.ServerPoll, err
 	}
-	return 0, nil
+	// No client learns the source's revision after its last server stops,
+	// so the floor is checked now, and later writes to a shared etcd can't
+	// fail the move.
+	_, err = r.checkFloor(ctx, m, LeaseCut{})
+	return 0, err
 }
 
 // servicesWithoutEndpoints returns the listed Services whose EndpointSlices
@@ -1582,14 +1586,13 @@ func resumeFlux(m *infrav1alpha1.StorageMigration, when string) string {
 	return fmt.Sprintf("; resume Flux Kustomizations %s %s", strings.Join(m.Status.SuspendedKustomizations, ", "), when)
 }
 
-// check confirms the source's revision is still below the floor, so no client
-// holds a revision the destination could also issue, and that both storages
-// still hold the same objects, so nothing wrote to either since the copy.
+// check confirms both storages still hold the same objects, so nothing wrote
+// to either since the copy.
 func (r *StorageMigrationReconciler) check(ctx context.Context, m *infrav1alpha1.StorageMigration) error {
 	if err := r.checkSwitched(ctx, m, true); err != nil {
 		return err
 	}
-	rev, err := r.checkFloor(ctx, m, LeaseCut{})
+	rev, err := r.Stores.SourceRevision(ctx, LeaseCut{})
 	if err != nil {
 		return err
 	}

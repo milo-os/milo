@@ -870,6 +870,15 @@ func TestReconcileMoves(t *testing.T) {
 			f.lose = loseEachKindOnce()
 			require.NoError(t, f.move(once(at(infrav1alpha1.PhaseReadOnly), func() { f.stores.step = 1 })))
 		}},
+		"with the source's revision past the floor once its servers stopped, as other writes to etcd push it": {run: func(t *testing.T, f *fixture) {
+			f.update(func(m *infrav1alpha1.StorageMigration) {
+				m.Spec.Gates = []infrav1alpha1.StorageMigrationPhase{infrav1alpha1.PhaseCheck}
+			})
+			require.NoError(t, f.move())
+			f.stores.rev = 5000
+			f.update(func(m *infrav1alpha1.StorageMigration) { m.Spec.Gates = nil })
+			require.NoError(t, f.move())
+		}},
 		"through gates": {run: func(t *testing.T, f *fixture) {
 			f.update(func(m *infrav1alpha1.StorageMigration) { m.Spec.Gates = gates })
 			for _, gate := range gates {
@@ -1321,8 +1330,8 @@ func TestReconcileStopsOnOutsideChanges(t *testing.T) {
 			want: "something scaled the destination Deployment milo-destination down to 0 servers"},
 		"a Service pointed back before Finish": {at: infrav1alpha1.PhaseFinish, change: func(f *fixture) { f.point(service, shared) },
 			want: "something pointed Service milo at"},
-		"admission forbidding Drain's scale": {at: infrav1alpha1.PhaseDrain, change: func(f *fixture) { f.patchErr = forbidden("deployments") }, want: "forbidden"},
-		"the floor reached by Check":         {at: infrav1alpha1.PhaseCheck, change: func(f *fixture) { f.stores.rev = 1500 }, want: "reached the floor 1500"},
+		"admission forbidding Drain's scale":        {at: infrav1alpha1.PhaseDrain, change: func(f *fixture) { f.patchErr = forbidden("deployments") }, want: "forbidden"},
+		"the floor reached while the source drains": {at: infrav1alpha1.PhaseDrain, change: func(f *fixture) { f.stores.rev = 1500 }, want: "reached the floor 1500"},
 		"a write to a storage since the copy": {at: infrav1alpha1.PhaseCheck, change: func(f *fixture) {
 			f.stores.diffs = []Difference{{Project: "p", Key: "/a", Source: 7}}
 		}, want: `project "p" key "/a"`, then: func(t *testing.T, f *fixture) {
