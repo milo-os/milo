@@ -52,7 +52,7 @@ Requests that store nothing, such as TokenReview and SubjectAccessReview, pass i
 
 A server follows a mode only when it is started with `--storage-migration=<namespace>/<name>`. Without that flag, which is the normal case, a server is always read-write and never consults the hosting cluster.
 
-A server with the flag picks its side by comparing its storage engine with the resource's source and destination, reads its mode from the resource's status, and isn't ready until it has read it once. It keeps its last mode if the resource becomes unreadable. It exports its mode and its writes in flight as metrics, which the cutover reads from every pod. A server that starts read-only skips start-up work that writes, such as the CRD bootstrap, so it still becomes ready.
+A server with the flag picks its side by comparing its storage engine with the resource's source and destination, reads its mode from the resource's status, and isn't ready until it has read it once. It keeps its last mode if the resource becomes unreadable. It exports its mode, its writes in flight and the count of mode changes it has followed as metrics, which the cutover reads from every pod. The cutover takes a server's answer only once it reports the latest change, so a slow server can't answer for a mode since undone. A server that starts read-only skips start-up work that writes, such as the CRD bootstrap, so it still becomes ready.
 
 While read-only, an etcd-backed server asks etcd for watch progress every few seconds, so its watch caches and their bookmarks advance past the freeze even for resources nobody writes. A server that refuses a Lease write because Leases moved to the other side closes the connection, so the leader reconnects through the Service to a server that takes it.
 
@@ -132,6 +132,8 @@ spec:
 status:
   sourceMode: ReadOnlyExceptLeases
   destinationMode: ReadOnly
+  modeChange: 2                         # servers report the change they follow
+  leaseHandoffDeadline: null            # set while Switch hands Leases over
   revision: 2045664853                  # the freeze revision
   revisionFloor: 2046664853
   sourceReplicas: 3
@@ -150,7 +152,7 @@ status:
       message: Copied in 13s and compared 82972 objects in 4s
 ```
 
-The resource is namespaced, and its references point at objects in its own namespace. Each phase reports a condition of its own, with the reason and what it found. `LeasesMoved` records that Leases moved, `Aborted` that an abort ran or was refused, and `Ready` that the move is done. Gates hold a phase until they are removed, directly or through Git.
+The resource is namespaced, and its references point at objects in its own namespace. Each phase reports a condition of its own, with the reason and what it found. `LeasesMoved` records that Leases moved, `ServicesMoved` that Switch is about to point a Service at the destination, `Aborted` that an abort ran or was refused, and `Ready` that the move is done. Gates hold a phase until they are removed, directly or through Git.
 
 | Phase | What the cutover does | Writes |
 |---|---|---|
@@ -175,13 +177,31 @@ Preflight checks, while writes still work:
 - the buffer, against etcd's measured revision rate
 - both storages' health
 
-Switch moves Leases one side at a time: it stops Lease writes on the source, copies the source's Leases above the floor, then starts Lease writes on the destination.
-
 Each phase is idempotent, and the status holds its progress, so a Job that restarts continues where it stopped. Copy and Start abort the move on their own past their timeouts, so a stuck phase doesn't hold writes. From Switch on, the cutover stops for an operator if something outside the move scales the destination down, points a Service back or scales the source up again.
 
-`spec.abort` undoes a move until Switch points a Service at the destination: the source goes back to read-write, the destination's servers stop, and its copy is removed. After that, clients may hold CockroachDB's revisions, so the abort is refused, and going back is a move the other way.
+`spec.abort` undoes a move until Switch records `ServicesMoved`, just before it points the first Service at the destination: the source goes back to read-write, the destination's servers stop, and its copy is removed. After that, clients may hold CockroachDB's revisions even if a Service is pointed back, so the abort is refused, and going back is a move the other way. An abort, once started, always finishes.
 
 A gate on a phase inside the write pause holds writes while it waits, so production gates only Preflight and Finish. Rehearsals gate anywhere.
+
+### The Lease handoff
+
+Leader election keeps working only if Lease writes have somewhere to go for nearly the whole move. Switch hands them over in four steps:
+
+1. It copies the Leases to the destination while their holders still renew them on the source.
+2. It stops the source's Lease writes, and waits until every source server reports it stopped.
+3. It writes to the destination only the Leases that changed since the first copy, and lets the destination take Lease writes. `LeasesMoved` records this.
+4. It waits until every ready destination server reports it takes Lease writes, records `ServicesMoved` and points the Services at them.
+
+Leaders can't renew between steps 2 and 4, since their clients still reach only the source. Step 2 records a deadline in the status: a third of the shortest duration of a held Lease, capped at 5 seconds, so leaders with leader election's default timings keep their Leases through the gap. The handoff copies only what changed after the first copy, and reads on CockroachDB only the projects the copy recorded, so it stays short as stores grow.
+
+The deadline bounds how long Switch waits for servers, not the commit:
+
+- Before step 3 ends, a handoff past the deadline gives the source its Lease writes back, and Switch fails.
+- After step 3, Switch commits as soon as the destination's servers answer, even past the deadline, since aborting would copy every Lease back and hold writes longer. It fails only when it would wait past the deadline for a destination server that isn't ready or doesn't answer.
+
+A cutover that restarts during the handoff, or finds etcd compacted the changes it needed, gives the source its Lease writes back and starts over. It does this before reaching either storage, so a destination that is down can't keep the source frozen. Each retry waits until every source server takes Lease writes again, plus leader election's retry period, so leaders renew between two attempts. Every step that changes Lease writes or Leases requires the mode change its handoff started from, so a cutover that lost its leadership can't act for a handoff a newer one started.
+
+An abort after `LeasesMoved` stops the destination's Lease writes, copies every Lease back and only then gives the source its writes back. A destination server that doesn't report it stopped within 5 seconds, because it is frozen or unreachable, is scaled away and its pod deleted with a second's grace, so it can't hold the abort for its whole shutdown. The copy back has no deadline, since the source can't take Lease writes before it holds the destination's Leases, so with many Leases some leaders can miss a renewal.
 
 ### What clients see
 
@@ -190,6 +210,7 @@ A gate on a phase inside the write pause holds writes while it waits, so product
 - **Leader election keeps working.** Leases stay writable throughout, on the source until Switch and on the destination after it.
 - **Watches resume** on the new servers. Only a watch older than the freeze, and revision-pinned reads from the old servers, get `410` and list again.
 - **Lease reads can lag** for a client still connected to an old server between Switch and Drain, by up to the time the old servers take to stop listening.
+- **A few writes fail without an answer** when the old servers stop, as in any rollout: a server shutting down closes connections mid-request, and some admission steps call the server itself and get a `500` once its listener closes. A retry settles them.
 - **A burst of writes** follows AllowWrites as controllers catch up.
 
 ### Going back
@@ -200,6 +221,8 @@ Going back is a `StorageMigration` from CockroachDB to etcd, through the same ph
 - **Copy mirrors** CockroachDB's objects into Milo's prefixes, writing every live object and deleting keys CockroachDB doesn't have, then compacts etcd at the floor and writes a marker. Compacting at the floor ends every watch from before, and leaves the other API servers' history after it.
 - **Compare and Check** match by value, and confirm no Milo key in etcd changed after the mirror.
 - **Finish** empties CockroachDB, so the next move can import into it.
+
+Two conditions sit partly outside Preflight. Milo has to forward Events rather than store them, since stored Events expire, and Preflight refuses an expiring object only while writes still work. And etcd needs room for the raise plus Milo's objects, with their earlier values kept until compaction. Preflight checks the raise and the largest object, but not the whole mirror, so the runbook checks it against etcd's quota before the window.
 
 The other API servers on etcd stay up throughout. Every Milo client lists again once, because no revision from CockroachDB is valid on etcd, and the etcd-backed servers' watch caches start cold.
 
@@ -221,6 +244,15 @@ The cutover comes with a runbook, used in every rehearsal. It names the dashboar
 4. **After writes are allowed,** watch relists, lease recovery and errors, and remove the Finish gate once they settle.
 5. **Afterwards,** make the destination the declared state in Git, remove `--storage-migration` from both Deployments, resume the Kustomizations Preflight suspended, and delete the resource.
 
+The cutover guards against failures of the storages, the servers and its own Job, but not against changes made around it while a move runs. The operator keeps to these:
+
+- Only the cutover writes the status, and the operator changes the spec only to remove a gate, retry a failed phase or abort.
+- Nobody deletes or replaces the resource while its Job runs. The Job exits and leaves both storages as they are.
+- Storage addresses don't change. A server reads which storage it reaches once, at start-up, and the cutover checks every server against the storages it recorded.
+- Admission lets the cutover patch the Services and scale the Deployments. Preflight checks its permissions, not admission webhooks.
+- Gates are set before their phase starts, and the timeouts stay as Preflight sized the buffer on.
+- Nothing else writes to the destination during a move.
+
 The operator can stop the move before any phase it hasn't started by adding a gate with that phase's name, or undo it with `spec.abort` before Switch. At any point they can work on the stores directly, with the `milo cutover` subcommands (`import`, `compare`, `raise-revision`, `reset-cockroachdb`), `etcdctl` and `cockroach sql`.
 
 ## Rehearsal
@@ -234,13 +266,22 @@ Rehearsals answer one question: does the move run correctly in an environment th
 A rehearsal passes when:
 
 - no read goes unanswered for longer than a normal retry
-- no acknowledged write is lost, late or answered with a `5xx`
+- no acknowledged write is lost or late, and writes that fail without an answer only do so when a server stops
 - no watch goes back in revision or misses a write
+- stale Lease reads happen only between the Lease handoff and Drain
 - Lease renewals stay within their renew deadline
 - the write pause meets its target
 - controllers recover within a set time
 
-Each series goes back at least once, and runs failure injection: the cutover killed mid-phase, a source or destination server killed in the pause, a CockroachDB node killed during Copy, and each timeout. Before staging, moves in both directions run cleanly in consecutive rehearsals. On staging, a first run gated at ReadOnly checks Preflight against the real environment and aborts.
+Each series goes back at least once, and runs failure injection:
+
+- the cutover killed mid-phase, and killed during the Lease handoff
+- two cutovers overlapping during a handoff
+- a source or destination server killed in the pause, and a CockroachDB node killed during Copy
+- a source server slow to follow a mode change across a handoff retry
+- etcd compacted past the Lease copy before the final sync
+- a destination server cut off from the hosting cluster, or with its metrics unanswered, after Leases moved
+- each timeout Before staging, moves in both directions run cleanly in consecutive rehearsals. On staging, a first run gated at ReadOnly checks Preflight against the real environment and aborts.
 
 ## Alternatives
 
@@ -269,6 +310,8 @@ Each series goes back at least once, and runs failure injection: the cutover kil
 | Copy fails or the compare names a key | Writes stay held | The move waits for an operator, or aborts on its own at `copyTimeout` |
 | Destination servers don't become ready | Writes stay held | The move aborts on its own at `startTimeout` |
 | The cutover Job dies mid-move | The move pauses | The Job restarts and resumes from the status |
+| The Lease handoff runs past its deadline | Leaders miss a renewal | The source gets its Lease writes back, Switch fails and the move aborts |
+| A destination server stops answering after Leases moved | Leaders miss a renewal | The move aborts, and the abort deletes that server's pod before copying Leases back |
 | Something undoes the move, such as a GitOps reconcile | Depends on what changed | The move stops for an operator, who restores the move's state |
 | A source server doesn't drain | Writes stay held, reads work | Delete the pod after its grace period |
 | etcd's revision reaches the floor | Writes stay held, reads work | The move stops before AllowWrites. Abort before Switch, or go back after |
@@ -292,6 +335,7 @@ Each series goes back at least once, and runs failure injection: the cutover kil
 - Resource versions are kept, and CockroachDB starts at the floor, so preconditions keep working and no client misses an event.
 - Watches resume across the switch, because one list per open watch at the switch is the largest load the move adds.
 - Lease writes stay open, so leader election survives the move.
+- The Lease handoff is timed by the Leases' own durations, with no operator setting, so it fits whatever leader-election timings clients use.
 - Read-only mode is enforced in storage, so nothing that writes needs an exception.
 - The copy happens inside the window, because Milo's data copies in well under the watch hold.
 - A Job driving a `StorageMigration` resource, with gates an operator removes, was chosen over CI or a terminal, because every step is recorded and resumable and rehearsals run the same code.
