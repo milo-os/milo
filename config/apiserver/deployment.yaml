@@ -29,6 +29,7 @@ spec:
           - --authentication-config=$(AUTHENTICATION_CONFIG)
           - --authentication-token-webhook-config-file=$(AUTHENTICATION_WEBHOOK_CONFIG_FILE)
           - --authentication-token-webhook-version=$(AUTHENTICATION_TOKEN_WEBHOOK_VERSION)
+          - --authentication-token-webhook-cache-ttl=$(AUTHENTICATION_TOKEN_WEBHOOK_CACHE_TTL)
           - --authorization-webhook-config-file=$(AUTHORIZATION_WEBHOOK_CONFIG_FILE)
           - --authorization-webhook-version=$(AUTHORIZATION_WEBHOOK_VERSION)
           - --bind-address=$(BIND_ADDRESS)
@@ -129,6 +130,10 @@ spec:
             value: "/etc/kubernetes/config/authentication-config.yaml"
           - name: AUTHENTICATION_TOKEN_WEBHOOK_VERSION
             value: "v1"
+          # How long the apiserver keeps a token webhook answer, allowed or
+          # refused, before asking the webhook again.
+          - name: AUTHENTICATION_TOKEN_WEBHOOK_CACHE_TTL
+            value: "2m"
           - name: AUTHORIZATION_WEBHOOK_CONFIG_FILE
             value: "/etc/kubernetes/config/authorization-config.yaml"
           - name: AUTHORIZATION_WEBHOOK_VERSION
