@@ -51,12 +51,11 @@ const (
 )
 
 // clusterHelmRelease deploys the CockroachDB the test environments use. Its
-// chart version is the one place the version is pinned.
+// image is the one place the version is pinned.
 const clusterHelmRelease = "../../../config/dependencies/cockroachdb/cluster-helmrelease.yaml"
 
 // testImage is the CockroachDB image the test environments deploy, unless
-// MILO_COCKROACH_TEST_IMAGE names another. A cockroachdb-chart release has the
-// version of the CockroachDB it deploys.
+// MILO_COCKROACH_TEST_IMAGE names another.
 func testImage() (string, error) {
 	if img := os.Getenv(testImageEnv); img != "" {
 		return img, nil
@@ -67,21 +66,25 @@ func testImage() (string, error) {
 	}
 	var hr struct {
 		Spec struct {
-			Chart struct {
-				Spec struct {
-					Chart   string `json:"chart"`
-					Version string `json:"version"`
-				} `json:"spec"`
-			} `json:"chart"`
+			Values struct {
+				CockroachDB struct {
+					CRDBCluster struct {
+						Image struct {
+							Name string `json:"name"`
+						} `json:"image"`
+					} `json:"crdbCluster"`
+				} `json:"cockroachdb"`
+			} `json:"values"`
 		} `json:"spec"`
 	}
 	if err := yaml.Unmarshal(data, &hr); err != nil {
 		return "", fmt.Errorf("read %s: %w", clusterHelmRelease, err)
 	}
-	if hr.Spec.Chart.Spec.Chart != "cockroachdb-chart" || hr.Spec.Chart.Spec.Version == "" {
-		return "", fmt.Errorf("%s does not pin a cockroachdb-chart version", clusterHelmRelease)
+	img := hr.Spec.Values.CockroachDB.CRDBCluster.Image.Name
+	if img == "" {
+		return "", fmt.Errorf("%s does not pin a CockroachDB image", clusterHelmRelease)
 	}
-	return "cockroachdb/cockroach:v" + hr.Spec.Chart.Spec.Version, nil
+	return img, nil
 }
 
 var (
