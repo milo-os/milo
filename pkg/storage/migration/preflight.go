@@ -158,8 +158,9 @@ const revisionBufferFactor = 2
 // checkRevisionBuffer measures how fast the source's revision moves, from
 // every writer to the source, and fails unless the revision buffer covers
 // revisionBufferFactor times as far as it can move before the move's last
-// source server stops: the Copy and Start timeouts, the hold before Switch,
-// the source pods' grace to stop, and a minute for the rest. Clients can
+// source server stops: the Copy timeout, the Start timeout for each of
+// ReadOnly, Start and Switch, the hold before Switch, the source pods' grace
+// to stop, and a minute for the rest. Clients can
 // learn revisions from the source until then, and Switch is the last point a
 // move whose floor they reach can abort. Time at a gate isn't counted; a gate
 // before Drain holds the source's servers up for as long as it stays. It says
@@ -189,7 +190,7 @@ func (r *StorageMigrationReconciler) checkRevisionBuffer(ctx context.Context, m 
 		return "", nil
 	}
 	grace := time.Duration(ptr.Deref(source.Spec.Template.Spec.TerminationGracePeriodSeconds, corev1.DefaultTerminationGracePeriodSeconds)) * time.Second
-	longest := copyTimeout + startTimeout + r.SourceWatchHold + grace + time.Minute
+	longest := copyTimeout + 3*startTimeout + r.SourceWatchHold + grace + time.Minute
 	perSecond := float64(last-first) / r.RevisionSample.Seconds()
 	moves := int64(math.Ceil(perSecond * longest.Seconds()))
 	if m.Spec.RevisionBuffer < revisionBufferFactor*moves {

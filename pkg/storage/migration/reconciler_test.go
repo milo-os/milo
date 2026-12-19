@@ -1000,6 +1000,15 @@ func TestReconcileAborts(t *testing.T) {
 			}, reason: "StartTimedOut", message: "The destination's servers weren't ready within 1m0s"},
 		"when the destination's metrics never answer": {setup: func(f *fixture) { f.servers.silent = destinationServers },
 			reason: "StartTimedOut", message: "The destination's servers weren't ready within 1m0s"},
+		"when a source server's metrics stop answering at ReadOnly": {when: is(string(infrav1alpha1.PhaseReadOnly), metav1.ConditionUnknown),
+			act: func(f *fixture) { f.servers.silent = sourceServers }, hooks: func(f *fixture) []hook {
+				return []hook{once(is(infrav1alpha1.ConditionAborted, metav1.ConditionUnknown), func() {
+					require.Equal(f.t, infrav1alpha1.StorageModeReadWrite, f.get().Status.SourceMode, "the abort gives writes back before it waits on the servers")
+					f.servers.silent = ""
+				})}
+			}, reason: "ReadOnlyTimedOut", message: "The source's servers didn't stop writes within 1m0s"},
+		"when destination servers stop before the Lease handoff": {when: at(infrav1alpha1.PhaseSwitch), act: func(f *fixture) { f.loseDestination(2) },
+			reason: "SwitchTimedOut", message: "The destination's servers weren't ready for the Lease handoff within 1m0s after the watch hold"},
 	} {
 		flow(t, name, func(t *testing.T) {
 			f := newFixture(t)
@@ -1186,8 +1195,9 @@ func TestReconcilePreflight(t *testing.T) {
 		}
 	}
 	started := func(change func(*ServerState)) func(*fixture) { return func(f *fixture) { f.startServer = change } }
-	// The source's revision moves 10 a second for the 1m Copy and Start
-	// timeouts, the 10s hold, the pods' 30s grace and a minute.
+	// The source's revision moves 10 a second for the 1m Copy timeout, the
+	// 1m Start timeout for each of ReadOnly, Start and Switch, the 10s hold,
+	// the pods' 30s grace and a minute.
 	sampled := func(buffer int64) func(*fixture) {
 		return func(f *fixture) {
 			f.update(func(m *infrav1alpha1.StorageMigration) { m.Spec.RevisionBuffer = buffer })
@@ -1256,7 +1266,7 @@ func TestReconcilePreflight(t *testing.T) {
 		"storages the cutover may not change": {setup: func(f *fixture) { f.stores.confirmErr = needsOperator("CockroachDB's objects came from elsewhere") },
 			want: "CockroachDB's objects came from elsewhere", condition: infrav1alpha1.ConditionReady},
 		"stores that refuse":          {setup: func(f *fixture) { f.stores.preflightErr = needsOperator("CockroachDB isn't empty") }, want: "CockroachDB isn't empty"},
-		"a revision buffer too small": {setup: sampled(4399), want: "revisionBuffer is 4399; recreate the move with revisionBuffer at least 4400"},
+		"a revision buffer too small": {setup: sampled(6799), want: "revisionBuffer is 6799; recreate the move with revisionBuffer at least 6800"},
 		"no Copy timeout": {setup: func(f *fixture) {
 			f.update(func(m *infrav1alpha1.StorageMigration) { m.Spec.CopyTimeout.Duration = 0 })
 		},
@@ -1275,7 +1285,7 @@ func TestReconcilePreflight(t *testing.T) {
 			k := kustomization("milo-apiserver", true)
 			f.edit(k, func() { k.Object["spec"] = map[string]any{"suspend": true} })
 		}, warns: "3 objects", noSuspension: true},
-		"a revision buffer that covers the source's writes": {setup: sampled(4400), warns: "the source's revision moves 10.0 a second, 2200 in the 3m40s a move can take"},
+		"a revision buffer that covers the source's writes": {setup: sampled(6800), warns: "the source's revision moves 10.0 a second, 3400 in the 5m40s a move can take"},
 	} {
 		flow(t, name, func(t *testing.T) {
 			f := newFixture(t)
