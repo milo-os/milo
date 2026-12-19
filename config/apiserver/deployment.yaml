@@ -38,6 +38,8 @@ spec:
           - --etcd-certfile=$(ETCD_CERTFILE)
           - --etcd-keyfile=$(ETCD_KEYFILE)
           - --etcd-prefix=$(ETCD_PREFIX)
+          # Deployments can patch the etcd flags above by index, so new flags go below them.
+          - --authentication-token-webhook-cache-ttl=$(AUTHENTICATION_TOKEN_WEBHOOK_CACHE_TTL)
           - --tls-cert-file=$(TLS_CERT_FILE)
           - --tls-private-key-file=$(TLS_PRIVATE_KEY_FILE)
           - --service-account-key-file=$(SERVICE_ACCOUNT_KEY_FILE)
@@ -129,6 +131,10 @@ spec:
             value: "/etc/kubernetes/config/authentication-config.yaml"
           - name: AUTHENTICATION_TOKEN_WEBHOOK_VERSION
             value: "v1"
+          # How long the apiserver keeps a token webhook answer, allowed or
+          # refused, before asking the webhook again.
+          - name: AUTHENTICATION_TOKEN_WEBHOOK_CACHE_TTL
+            value: "2m"
           - name: AUTHORIZATION_WEBHOOK_CONFIG_FILE
             value: "/etc/kubernetes/config/authorization-config.yaml"
           - name: AUTHORIZATION_WEBHOOK_VERSION
