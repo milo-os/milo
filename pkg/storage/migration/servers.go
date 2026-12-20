@@ -16,6 +16,7 @@ import (
 	"github.com/prometheus/common/model"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -119,6 +120,48 @@ func (s PodServers) Listening(ctx context.Context, deployment types.NamespacedNa
 	return listening, nil
 }
 
+func (s PodServers) Serving(ctx context.Context, deployment types.NamespacedName) ([]Serving, error) {
+	pods, err := s.pods(ctx, deployment)
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var serving []Serving
+	for _, pod := range pods {
+		if pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" {
+			continue
+		}
+		families, err := s.metrics(ctx, "https://"+net.JoinHostPort(pod.Status.PodIP, strconv.Itoa(s.Port))+"/metrics")
+		if err != nil {
+			serving = append(serving, Serving{Name: pod.Name, Ready: podReady(&pod), Err: err})
+			continue
+		}
+		server := parseServing(pod.Name, families)
+		server.Ready = podReady(&pod)
+		serving = append(serving, server)
+	}
+	return serving, nil
+}
+
+// parseServing reads from a server's metrics whether it takes writes. A server
+// that follows no StorageMigration, or doesn't say, takes them.
+func parseServing(name string, families map[string]*dto.MetricFamily) Serving {
+	serving := Serving{Name: name, Writes: true}
+	if f := families[infoMetric]; f != nil && len(f.GetMetric()) == 1 {
+		for _, l := range f.GetMetric()[0].GetLabel() {
+			if l.GetName() == "migration" {
+				serving.Migration = l.GetValue()
+			}
+		}
+	}
+	if f := families[readOnlyMetric]; serving.Migration != "" && f != nil && len(f.GetMetric()) == 1 {
+		serving.Writes = f.GetMetric()[0].GetGauge().GetValue() == 0
+	}
+	return serving
+}
+
 // pods returns the pods deployment selects.
 func (s PodServers) pods(ctx context.Context, deployment types.NamespacedName) ([]corev1.Pod, error) {
 	d := &appsv1.Deployment{}
@@ -160,24 +203,33 @@ func stoppedListening(ctx context.Context, dial Dialer, pod *corev1.Pod, port in
 }
 
 func (s PodServers) state(ctx context.Context, url string) (ServerState, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	families, err := s.metrics(ctx, url)
 	if err != nil {
 		return ServerState{}, err
 	}
+	return parseState(families)
+}
+
+// metrics reads and parses the metrics at url.
+func (s PodServers) metrics(ctx context.Context, url string) (map[string]*dto.MetricFamily, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
 	resp, err := s.Client.Do(req)
 	if err != nil {
-		return ServerState{}, fmt.Errorf("read the metrics of %s: %w", url, err)
+		return nil, fmt.Errorf("read the metrics of %s: %w", url, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return ServerState{}, fmt.Errorf("read the metrics of %s: %s", url, resp.Status)
+		return nil, fmt.Errorf("read the metrics of %s: %s", url, resp.Status)
 	}
 	parser := expfmt.NewTextParser(model.UTF8Validation)
 	families, err := parser.TextToMetricFamilies(resp.Body)
 	if err != nil {
-		return ServerState{}, fmt.Errorf("parse the metrics of %s: %w", url, err)
+		return nil, fmt.Errorf("parse the metrics of %s: %w", url, err)
 	}
-	return parseState(families)
+	return families, nil
 }
 
 // parseState reads a server's state from its metrics.

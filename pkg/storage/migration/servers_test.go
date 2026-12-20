@@ -102,6 +102,27 @@ func TestParseState(t *testing.T) {
 	}
 }
 
+func TestParseServing(t *testing.T) {
+	family := func(name string, value float64, labels ...*dto.LabelPair) *dto.MetricFamily {
+		return &dto.MetricFamily{Name: &name, Metric: []*dto.Metric{{Gauge: &dto.Gauge{Value: &value}, Label: labels}}}
+	}
+	label := func(name, value string) *dto.LabelPair { return &dto.LabelPair{Name: &name, Value: &value} }
+	info := func(migration string) *dto.MetricFamily { return family(infoMetric, 1, label("migration", migration)) }
+	for name, tc := range map[string]struct {
+		families map[string]*dto.MetricFamily
+		want     Serving
+	}{
+		"read-only, following a move": {families: map[string]*dto.MetricFamily{infoMetric: info("milo/m"), readOnlyMetric: family(readOnlyMetric, 1)},
+			want: Serving{Name: "s", Migration: "milo/m"}},
+		"read-write, following a move": {families: map[string]*dto.MetricFamily{infoMetric: info("milo/m"), readOnlyMetric: family(readOnlyMetric, 0)},
+			want: Serving{Name: "s", Migration: "milo/m", Writes: true}},
+		"following no move":         {families: map[string]*dto.MetricFamily{infoMetric: info("")}, want: Serving{Name: "s", Writes: true}},
+		"from before storage moves": {families: map[string]*dto.MetricFamily{}, want: Serving{Name: "s", Writes: true}},
+	} {
+		t.Run(name, func(t *testing.T) { require.Equal(t, tc.want, parseServing("s", tc.families)) })
+	}
+}
+
 // ReadyStates skips servers that aren't ready, whose metrics may not answer,
 // and States still reads them.
 func TestReadyStatesSkipsServersNotReady(t *testing.T) {

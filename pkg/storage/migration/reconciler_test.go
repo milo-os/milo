@@ -171,6 +171,9 @@ type fakeServers struct {
 	// held are the servers that don't follow their modes, each for as many
 	// steps as it maps to, or for good at -1.
 	held map[string]int
+	// starting are the servers that aren't ready and don't answer, as one
+	// does while it waits for a mode to start with.
+	starting map[string]bool
 }
 
 func (s *fakeServers) States(_ context.Context, d types.NamespacedName) ([]ServerState, error) {
@@ -182,6 +185,18 @@ func (s *fakeServers) States(_ context.Context, d types.NamespacedName) ([]Serve
 
 func (s *fakeServers) ReadyStates(ctx context.Context, d types.NamespacedName) ([]ServerState, error) {
 	return s.States(ctx, d)
+}
+
+func (s *fakeServers) Serving(_ context.Context, d types.NamespacedName) ([]Serving, error) {
+	var serving []Serving
+	for _, state := range s.states[d.Name] {
+		server := Serving{Name: state.Name, Migration: state.Migration, Writes: state.Migration == "" || !state.ReadOnly, Ready: !s.starting[state.Name]}
+		if d.Name == s.silent || s.starting[state.Name] {
+			server = Serving{Name: state.Name, Ready: server.Ready, Err: errors.New("read the metrics: context deadline exceeded")}
+		}
+		serving = append(serving, server)
+	}
+	return serving, nil
 }
 
 func (s *fakeServers) Listening(_ context.Context, d types.NamespacedName) ([]string, error) {
@@ -637,7 +652,7 @@ func (f *fixture) checkStatusWrite(stored, written *infrav1alpha1.StorageMigrati
 	case !allows(was.SourceMode) && allows(now.SourceMode) &&
 		!(answered(destinationServers, leaseWritesStopped) || !allows(was.DestinationMode) && all(f.servers.states[destinationServers], leaseWritesStopped)):
 		f.violate("the source got Lease writes while a destination server may take them")
-	case was.SourceMode != infrav1alpha1.StorageModeReadOnly && now.SourceMode == infrav1alpha1.StorageModeReadOnly &&
+	case was.SourceMode != "" && was.SourceMode != infrav1alpha1.StorageModeReadOnly && now.SourceMode == infrav1alpha1.StorageModeReadOnly &&
 		time.Since(cond(stored, string(infrav1alpha1.PhaseReadOnly)).LastTransitionTime.Time) < watchHold:
 		f.violate("Switch stopped the source's Lease writes before its watches' hold")
 	}
@@ -878,6 +893,12 @@ func TestReconcileMoves(t *testing.T) {
 			f.stores.rev = 5000
 			f.update(func(m *infrav1alpha1.StorageMigration) { m.Spec.Gates = nil })
 			require.NoError(t, f.move())
+		}},
+		"with a source server waiting for a mode": {run: func(t *testing.T, f *fixture) {
+			f.servers.starting = map[string]bool{"milo-source-2": true}
+			// The server starts once the StorageMigration gives it a mode.
+			require.NoError(t, f.move(once(func(m *infrav1alpha1.StorageMigration) bool { return m.Status.SourceMode != "" },
+				func() { f.servers.starting = nil })))
 		}},
 		"through gates": {run: func(t *testing.T, f *fixture) {
 			f.update(func(m *infrav1alpha1.StorageMigration) { m.Spec.Gates = gates })
@@ -1427,4 +1448,75 @@ func TestRetryBackoffIsCapped(t *testing.T) {
 		wait = limiter.When(request)
 	}
 	require.Equal(t, maxRetryBackoff, wait)
+}
+
+func TestReconcileRefusesAMoveThatFinished(t *testing.T) {
+	// recreate replaces the StorageMigration with one of the same spec and no
+	// status, and a cutover that runs it.
+	recreate := func(f *fixture) {
+		m := f.get()
+		require.NoError(f.t, f.client.Delete(f.t.Context(), m))
+		require.NoError(f.t, f.client.Create(f.t.Context(), &infrav1alpha1.StorageMigration{
+			ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: "second"}, Spec: m.Spec}))
+		f.restart().UID = "second"
+	}
+	live := [2]infrav1alpha1.StorageMode{infrav1alpha1.StorageModeReadOnly, infrav1alpha1.StorageModeReadWrite}
+	for name, tc := range map[string]struct {
+		setup func(f *fixture)
+		want  string
+		// modes are the source's and destination's modes the refusal leaves.
+		modes [2]infrav1alpha1.StorageMode
+	}{
+		"recreated after it finished": {setup: func(f *fixture) {
+			require.NoError(f.t, f.move())
+			f.requireMoved()
+			recreate(f)
+		}, want: "destination server milo-destination-0 already takes writes", modes: live},
+		"recreated after it finished and its source came back": {setup: func(f *fixture) {
+			require.NoError(f.t, f.move())
+			recreate(f)
+			f.servers.states[sourceServers] = f.newServers(sourceServers, 3)
+		}, want: "destination server milo-destination-0 already takes writes", modes: live},
+		"with destination servers that follow no move": {setup: func(f *fixture) {
+			f.servers.states[destinationServers] = f.newServers(destinationServers, 1)
+			f.servers.states[destinationServers][0].Migration = ""
+		}, want: "destination server milo-destination-0 already takes writes", modes: live},
+		"with no server on either side": {setup: func(f *fixture) {
+			f.scale(sourceServers, 0)
+			delete(f.servers.states, sourceServers)
+		}, want: "the source Deployment milo-source has no ready servers"},
+		"recreated after it finished, with a destination server waiting for a mode": {setup: func(f *fixture) {
+			require.NoError(f.t, f.move())
+			recreate(f)
+			f.servers.starting = map[string]bool{"milo-destination-0": true}
+		}, want: "destination server milo-destination-1 already takes writes", modes: live},
+	} {
+		flow(t, name, func(t *testing.T) {
+			f := newFixture(t)
+			tc.setup(f)
+			writes := func() []bool {
+				var w []bool
+				for _, s := range f.servers.states[destinationServers] {
+					w = append(w, s.Migration == "" || !s.ReadOnly)
+				}
+				return w
+			}
+			before := writes()
+			_ = f.move()
+			m := f.get()
+			ready := cond(m, infrav1alpha1.ConditionReady)
+			require.NotNil(t, ready)
+			require.Equal(t, metav1.ConditionFalse, ready.Status)
+			require.Equal(t, reasonAlreadyMoved, ready.Reason)
+			require.Contains(t, ready.Message, tc.want)
+			require.Equal(t, tc.modes, [2]infrav1alpha1.StorageMode{m.Status.SourceMode, m.Status.DestinationMode},
+				"servers that start read the modes the servers run")
+			require.Equal(t, before, writes(), "the destination's servers take writes as before")
+
+			f.restart().UID = m.UID
+			_ = f.move()
+			after := f.get()
+			require.Equal(t, m.Status, after.Status, "a restarted cutover leaves the refused move alone")
+		})
+	}
 }
