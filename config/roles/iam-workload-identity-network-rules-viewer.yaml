@@ -1,0 +1,14 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: iam-workload-identity-network-rules-viewer
+  annotations:
+    kubernetes.io/display-name: IAM Workload Identity Network Rules Viewer
+    kubernetes.io/description: "Allows viewing workload identity network rules and their acceptance status."
+spec:
+  launchStage: Beta
+  includedPermissions:
+    - iam.miloapis.com/workloadidentitynetworkrules.get
+    - iam.miloapis.com/workloadidentitynetworkrules/status.get
+    - iam.miloapis.com/workloadidentitynetworkrules.list
+    - iam.miloapis.com/workloadidentitynetworkrules.watch
