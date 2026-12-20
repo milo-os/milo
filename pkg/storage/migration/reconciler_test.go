@@ -1554,6 +1554,33 @@ func TestReconcileGoesBackWhenDrainPassesTheFloor(t *testing.T) {
 	}
 }
 
+// Switch times out only after the watch hold it always contains plus
+// StartTimeout, and not at all once Leases moved, when an abort could be
+// refused with writes held and the handoff's deadline bounds it instead.
+func TestTimedOutSwitch(t *testing.T) {
+	r := &StorageMigrationReconciler{SourceWatchHold: watchHold}
+	for name, tc := range map[string]struct {
+		running     time.Duration
+		leasesMoved bool
+		want        infrav1alpha1.StorageMigrationPhase
+	}{
+		"within the watch hold and StartTimeout": {running: 65 * time.Second},
+		"past them":                              {running: 71 * time.Second, want: infrav1alpha1.PhaseSwitch},
+		"past them once Leases moved":            {running: 5 * time.Minute, leasesMoved: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &infrav1alpha1.StorageMigration{}
+			m.Spec.StartTimeout.Duration = time.Minute
+			meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{Type: string(infrav1alpha1.PhaseSwitch), Status: metav1.ConditionUnknown, Reason: "Running"})
+			cond(m, string(infrav1alpha1.PhaseSwitch)).LastTransitionTime = metav1.NewTime(time.Now().Add(-tc.running))
+			if tc.leasesMoved {
+				meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{Type: infrav1alpha1.ConditionLeasesMoved, Status: metav1.ConditionTrue, Reason: "Synced"})
+			}
+			require.Equal(t, tc.want, r.timedOut(m))
+		})
+	}
+}
+
 // Retries after errors back off no further than maxRetryBackoff, however many
 // fail in a row.
 func TestRetryBackoffIsCapped(t *testing.T) {
