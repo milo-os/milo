@@ -9,6 +9,19 @@
       "/^config/.+\\.ya?ml$/"
     ]
   },
+  "customManagers": [
+    {
+      "description": "The CockroachDB image the test environments and the storage tests run",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^config/dependencies/cockroachdb/cluster-helmrelease\\.yaml$/"
+      ],
+      "matchStrings": [
+        "name: (?<depName>cockroachdb/cockroach):(?<currentValue>v[^\\s]+)"
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
   "packageRules": [
     {
       "description": "The testcontainers core and its modules release together",
@@ -40,13 +53,15 @@
       "groupSlug": "testcontainers-patch"
     },
     {
-      "description": "The CockroachDB operator and the cluster it runs move together. The cluster chart's version is also the CockroachDB version the storage tests run",
+      "description": "The CockroachDB operator, the cluster chart and the CockroachDB image move together",
       "matchManagers": [
+        "custom.regex",
         "flux"
       ],
       "matchPackageNames": [
         "cockroachdb-operator-chart",
-        "cockroachdb-chart"
+        "cockroachdb-chart",
+        "cockroachdb/cockroach"
       ],
       "matchUpdateTypes": [
         "minor",
@@ -56,13 +71,15 @@
       "groupSlug": "cockroachdb"
     },
     {
-      "description": "Patch releases of the CockroachDB operator and cluster charts move together in their own pull request, so they can open without approval",
+      "description": "Patch releases of the CockroachDB operator, cluster chart and image move together in their own pull request, so they can open without approval",
       "matchManagers": [
+        "custom.regex",
         "flux"
       ],
       "matchPackageNames": [
         "cockroachdb-operator-chart",
-        "cockroachdb-chart"
+        "cockroachdb-chart",
+        "cockroachdb/cockroach"
       ],
       "matchUpdateTypes": [
         "patch"
