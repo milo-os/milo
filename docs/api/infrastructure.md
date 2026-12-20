@@ -311,7 +311,11 @@ destination's stop, and the destination's copy is removed. From then
 on, going back is a StorageMigration the other way. A move aborts on
 its own, too, when ReadOnly, Copy, Start or Switch fails before a
 Service points at the destination, since writes stay held until it
-ends.<br/>
+ends. Past Switch, it goes back to the source on its own only when
+Drain finds the source's revision at the floor, with reason
+FloorPassed: the source's revision is raised past every one the
+destination gave out, and the destination's servers stop listening
+before the source takes writes.<br/>
         </td>
         <td>false</td>
       </tr><tr>

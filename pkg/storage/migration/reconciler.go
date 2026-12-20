@@ -104,6 +104,9 @@ type Stores interface {
 	// SourceRevision returns the source's current revision. Given a cut from
 	// PresyncLeases, it may read only the projects the cut holds.
 	SourceRevision(ctx context.Context, cut LeaseCut) (int64, error)
+	// PassDestination raises the source's revision past every one the
+	// destination gave out, once the destination takes no write.
+	PassDestination(ctx context.Context) error
 	// ImportedFloor returns the floor an import set in the destination, and
 	// whether one did.
 	ImportedFloor(ctx context.Context) (int64, bool, error)
@@ -290,7 +293,7 @@ func (r *StorageMigrationReconciler) Reconcile(ctx context.Context, req reconcil
 	}
 	// An abort gives the source its writes back before it reaches either
 	// storage, so a destination that is down doesn't keep the source frozen.
-	if m.Spec.Abort || r.timedOut(m) != "" || aborting(m) {
+	if m.Spec.Abort || r.timedOut(m) != "" || aborting(m) || goingBack(m) {
 		return r.abort(ctx, m)
 	}
 	if failedWhileHeld(m) != "" {
@@ -344,6 +347,11 @@ func (r *StorageMigrationReconciler) Reconcile(ctx context.Context, req reconcil
 
 	out, err := r.run(ctx, m, phase)
 	switch {
+	case errors.Is(err, errFloorPassed):
+		// The next reconcile goes back to the source, as nothing else would
+		// give writes back.
+		klog.ErrorS(err, "Going back to the source", "storageMigration", req.NamespacedName)
+		return next, r.setCondition(ctx, req.NamespacedName, string(phase), metav1.ConditionFalse, reasonFloorPassed, err.Error())
 	case (errors.Is(err, errNeedsOperator) || apierrors.IsForbidden(err)) && holdsWrites(phase):
 		// The next reconcile aborts, as nothing else would trigger it.
 		_, ferr := r.fail(ctx, req.NamespacedName, string(phase), err)
@@ -415,7 +423,8 @@ func (r *StorageMigrationReconciler) fail(ctx context.Context, key types.Namespa
 // abort undoes a move that hasn't reached Switch: the source's servers go
 // back to read-write, the destination's stop, and the destination's copy is
 // removed. Once Switch is done, clients have seen the destination's
-// revisions, and going back is a move the other way.
+// revisions, and going back is a move the other way, unless the source's
+// revision passed the floor in Drain, as goingBack says.
 func (r *StorageMigrationReconciler) abort(ctx context.Context, m *infrav1alpha1.StorageMigration) (reconcile.Result, error) {
 	key := client.ObjectKeyFromObject(m)
 	aborted := meta.FindStatusCondition(m.Status.Conditions, infrav1alpha1.ConditionAborted)
@@ -429,7 +438,7 @@ func (r *StorageMigrationReconciler) abort(ctx context.Context, m *infrav1alpha1
 		return reconcile.Result{}, nil
 	case aborted != nil && aborted.Status == metav1.ConditionFalse && aborted.ObservedGeneration == m.Generation:
 		return reconcile.Result{}, nil
-	case meta.IsStatusConditionTrue(m.Status.Conditions, string(infrav1alpha1.PhaseSwitch)) || (moved && (aborted == nil || aborted.Reason == reasonTooLate)):
+	case !goingBack(m) && (meta.IsStatusConditionTrue(m.Status.Conditions, string(infrav1alpha1.PhaseSwitch)) || (moved && (aborted == nil || aborted.Reason == reasonTooLate))):
 		err := needsOperator("Switch pointed Services at the destination, so clients have seen its revisions; remove spec.abort to finish the move, " +
 			"then go back with a StorageMigration the other way")
 		klog.ErrorS(err, "Refusing to abort the storage migration", "storageMigration", key)
@@ -450,7 +459,9 @@ func (r *StorageMigrationReconciler) abort(ctx context.Context, m *infrav1alpha1
 		return reconcile.Result{RequeueAfter: wait}, err
 	}
 	reason, message := "Done", "The source's servers are read-write, and the destination's copy is removed"+resumeFlux(m, "now")
-	if !m.Spec.Abort {
+	if goingBack(m) {
+		reason, message = reasonFloorPassed, "The source's revision reached the floor while its servers stopped, so the move went back to the source. "+message
+	} else if !m.Spec.Abort {
 		switch r.timedOut(m) {
 		case infrav1alpha1.PhaseCopy:
 			reason, message = "CopyTimedOut", fmt.Sprintf("The copy didn't finish within %s. %s", m.Spec.CopyTimeout.Duration, message)
@@ -616,6 +627,18 @@ func (r *StorageMigrationReconciler) undo(ctx context.Context, m *infrav1alpha1.
 	if err != nil {
 		return 0, err
 	}
+	// Going back runs Switch and Drain the other way: the source's servers
+	// start, Lease writes move back to them, then the Services, and the
+	// destination's servers stop listening before the source takes writes.
+	back := goingBack(m)
+	if back {
+		// The source's servers start before the destination stops Lease
+		// writes, so leaders can't renew only while Lease writes move back. No
+		// Service selects them, so no client reads them until then.
+		if wait, err := r.startSource(ctx, m, source); err != nil || wait > 0 {
+			return wait, err
+		}
+	}
 	// Switch may have moved Lease writes and some Services to the destination.
 	// The destination stops taking Lease writes before the source takes them
 	// again.
@@ -624,15 +647,17 @@ func (r *StorageMigrationReconciler) undo(ctx context.Context, m *infrav1alpha1.
 	}); err != nil {
 		return 0, err
 	}
-	if err := r.selectServers(ctx, m, source, "Pointing the Service back at the source servers"); err != nil {
-		return 0, err
+	if !back {
+		if err := r.selectServers(ctx, m, source, "Pointing the Service back at the source servers"); err != nil {
+			return 0, err
+		}
 	}
 	// Before Leases moved, the destination's servers never took a write, so
 	// the abort doesn't wait on them, which a server that never starts could
 	// hold up for good.
 	// Once the source takes writes again, its Leases are newer than the
 	// destination's, so the sync back runs only before.
-	if leasesMoved && m.Status.SourceMode != infrav1alpha1.StorageModeReadWrite {
+	if leasesMoved && m.Status.SourceMode != infrav1alpha1.StorageModeReadWrite && (!back || m.Status.SourceMode == infrav1alpha1.StorageModeReadOnly) {
 		wait, err := r.waitForServers(ctx, m, deploymentKey(m, m.Spec.Destination), 0, leaseWritesStopped)
 		if err != nil || wait > 0 {
 			if r.destinationStopping.IsZero() {
@@ -661,8 +686,25 @@ func (r *StorageMigrationReconciler) undo(ctx context.Context, m *infrav1alpha1.
 		if err := r.checkStorages(ctx, m); err != nil {
 			return 0, err
 		}
+		if back {
+			// Clients that read the destination hold its revisions, so the
+			// source's go past them before any client reads the source again.
+			if err := r.Stores.PassDestination(ctx); err != nil {
+				return 0, err
+			}
+		}
 		if err := r.Stores.SyncLeasesToSource(ctx); err != nil {
 			return 0, err
+		}
+		if back {
+			return r.ServerPoll, r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
+				m.Status.SourceMode = infrav1alpha1.StorageModeReadOnlyExceptLeases
+			})
+		}
+	}
+	if back && m.Status.SourceMode == infrav1alpha1.StorageModeReadOnlyExceptLeases {
+		if wait, err := r.drainDestination(ctx, m, source, destination); err != nil || wait > 0 {
+			return wait, err
 		}
 	}
 	if err := r.updateStatus(ctx, key, func(m *infrav1alpha1.StorageMigration) {
@@ -1564,9 +1606,75 @@ func (r *StorageMigrationReconciler) drain(ctx context.Context, m *infrav1alpha1
 	}
 	// No client learns the source's revision after its last server stops,
 	// so the floor is checked now, and later writes to a shared etcd can't
-	// fail the move.
-	_, err = r.checkFloor(ctx, m, LeaseCut{})
-	return 0, err
+	// fail the move. The servers' open watches can still carry newer
+	// revisions until they exit, but Switch left half the revision buffer,
+	// about 12 minutes of the source's writes at the rate Preflight measured.
+	if _, err := r.checkFloor(ctx, m, LeaseCut{}); errors.Is(err, errNeedsOperator) {
+		return 0, fmt.Errorf("%w: %w", errFloorPassed, err)
+	} else if err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
+// errFloorPassed marks a Drain whose source reached the floor while its
+// servers stopped, which retrying can't undo, as the revision only grows.
+var errFloorPassed = errors.New("the move goes back to the source")
+
+// reasonFloorPassed is the reason of a Drain, and then of the abort, whose
+// source reached the floor.
+const reasonFloorPassed = "FloorPassed"
+
+// goingBack reports whether Drain found the source past the floor. Before
+// AllowWrites, the destination gave out only the floor and its Lease writes'
+// revisions, which the source's revision can be raised past, so going back
+// can't show a client revisions going back, and the move goes back to the
+// source rather than hold writes for good.
+func goingBack(m *infrav1alpha1.StorageMigration) bool {
+	c := meta.FindStatusCondition(m.Status.Conditions, string(infrav1alpha1.PhaseDrain))
+	return c != nil && c.Status == metav1.ConditionFalse && c.Reason == reasonFloorPassed &&
+		meta.FindStatusCondition(m.Status.Conditions, string(infrav1alpha1.PhaseAllowWrites)) == nil
+}
+
+// startSource scales the source back to the servers it had, and waits until
+// they're ready.
+func (r *StorageMigrationReconciler) startSource(ctx context.Context, m *infrav1alpha1.StorageMigration, source *appsv1.Deployment) (time.Duration, error) {
+	replicas := m.Status.SourceReplicas
+	if err := r.scale(ctx, source, replicas); err != nil {
+		return 0, err
+	}
+	if st := source.Status; st.ObservedGeneration < source.Generation || st.ReadyReplicas < replicas {
+		klog.InfoS("Waiting for the source servers to be ready", "deployment", source.Name, "ready", st.ReadyReplicas, "want", replicas)
+		return r.ServerPoll, nil
+	}
+	return 0, nil
+}
+
+// drainDestination moves the Services back to the source once each of its
+// servers takes Lease writes, and stops the destination's servers once the
+// Services route to the source. Until none listens, a client on one could
+// read writes the source takes as missing, so the source takes them only
+// after.
+func (r *StorageMigrationReconciler) drainDestination(ctx context.Context, m *infrav1alpha1.StorageMigration, source, destination *appsv1.Deployment) (time.Duration, error) {
+	if wait, err := r.waitForServers(ctx, m, deploymentKey(m, m.Spec.Source), int(m.Status.SourceReplicas), leaseWrites); err != nil || wait > 0 {
+		return wait, err
+	}
+	if err := r.selectServers(ctx, m, source, "Pointing the Service back at the source servers"); err != nil {
+		return 0, err
+	}
+	if missing, err := r.servicesWithoutEndpoints(ctx, m, source); err != nil || len(missing) > 0 {
+		klog.V(2).InfoS("Waiting for the Services to route to the source's servers", "services", missing)
+		return r.ServerPoll, err
+	}
+	if err := r.scale(ctx, destination, 0); err != nil {
+		return 0, err
+	}
+	listening, err := r.Servers.Listening(ctx, deploymentKey(m, m.Spec.Destination))
+	if err != nil || len(listening) > 0 {
+		klog.V(2).InfoS("Waiting for the destination's servers to stop listening", "servers", listening)
+		return r.ServerPoll, err
+	}
+	return 0, nil
 }
 
 // servicesWithoutEndpoints returns the listed Services whose EndpointSlices

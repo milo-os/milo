@@ -42,6 +42,16 @@ func (s EtcdToCockroachDB) SourceRevision(ctx context.Context, _ LeaseCut) (int6
 	return EtcdRevision(ctx, s.Etcd)
 }
 
+func (s EtcdToCockroachDB) PassDestination(ctx context.Context) error {
+	highest, err := cockroach.HighestRevision(ctx, s.db(), nil)
+	if err != nil {
+		return err
+	}
+	// The gap is the Lease writes the destination took, so the raise never
+	// reaches a compaction, which would end every watch on etcd.
+	return RaiseEtcdRevision(ctx, s.Etcd, highest+1, RaiseOptions{Workers: 8})
+}
+
 func (s EtcdToCockroachDB) ImportedFloor(ctx context.Context) (int64, bool, error) {
 	return cockroach.ImportedRevisionFloor(ctx, s.db())
 }
@@ -220,6 +230,10 @@ func (s CockroachDBToEtcd) db() cockroach.Database { return cockroach.Database{D
 
 func (s CockroachDBToEtcd) SourceRevision(ctx context.Context, cut LeaseCut) (int64, error) {
 	return cockroach.HighestRevision(ctx, s.db(), cut.projects)
+}
+
+func (s CockroachDBToEtcd) PassDestination(context.Context) error {
+	return errors.New("a move from CockroachDB never goes back to it, since a read-only CockroachDB's revision never reaches the floor")
 }
 
 func (s CockroachDBToEtcd) ImportedFloor(ctx context.Context) (int64, bool, error) {
