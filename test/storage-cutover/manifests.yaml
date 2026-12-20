@@ -169,7 +169,7 @@ metadata: {name: cutover, namespace: milo}
 rules:
 - apiGroups: [infrastructure.miloapis.com]
   resources: [storagemigrations]
-  verbs: [get, list, watch]
+  verbs: [get, list, watch, patch]
 - apiGroups: [infrastructure.miloapis.com]
   resources: [storagemigrations/status]
   verbs: [update]

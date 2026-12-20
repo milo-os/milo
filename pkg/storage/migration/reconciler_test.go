@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -682,6 +683,8 @@ func (f *fixture) checkPatch(obj client.Object) {
 		}
 	case *unstructured.Unstructured:
 		ok = next == infrav1alpha1.PhasePreflight
+	case *infrav1alpha1.StorageMigration:
+		ok = slices.Contains(o.Finalizers, infrav1alpha1.FollowedByServersFinalizer) && reflect.DeepEqual(o.Spec, m.Spec)
 	}
 	if !ok {
 		f.violate("%T %s patched at %s", obj, obj.GetName(), next)
@@ -757,6 +760,15 @@ func (f *fixture) update(change func(*infrav1alpha1.StorageMigration)) {
 	m.Generation++
 	require.NoError(f.t, f.client.Update(f.t.Context(), m))
 	f.triggered = true
+}
+
+// remove deletes the StorageMigration, taking its finalizer off first, as
+// the runbook's swap for a move back does.
+func (f *fixture) remove() {
+	m := f.get()
+	controllerutil.RemoveFinalizer(m, infrav1alpha1.FollowedByServersFinalizer)
+	require.NoError(f.t, f.client.Update(f.t.Context(), m))
+	require.NoError(f.t, f.client.Delete(f.t.Context(), m))
 }
 
 func (f *fixture) abort() { f.update(func(m *infrav1alpha1.StorageMigration) { m.Spec.Abort = true }) }
@@ -1407,7 +1419,7 @@ func TestReconcileStopsOnOutsideChanges(t *testing.T) {
 			}},
 		"a replaced StorageMigration": {at: infrav1alpha1.PhaseStart, change: func(f *fixture) {
 			m := f.get()
-			require.NoError(f.t, f.client.Delete(f.t.Context(), m))
+			f.remove()
 			replacement := &infrav1alpha1.StorageMigration{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: "second"}, Spec: m.Spec}
 			replacement.Spec.Abort = true
 			require.NoError(f.t, f.client.Create(f.t.Context(), replacement))
@@ -1417,7 +1429,7 @@ func TestReconcileStopsOnOutsideChanges(t *testing.T) {
 			require.Empty(t, f.get().Status.Conditions)
 			require.Zero(t, f.stores.resets)
 
-			require.NoError(t, f.client.Delete(t.Context(), f.get()))
+			f.remove()
 			_, err := f.restart().Reconcile(t.Context(), request)
 			require.NoError(t, err)
 			require.ErrorContains(t, f.stopped[1], "not found")
@@ -1455,7 +1467,7 @@ func TestReconcileRefusesAMoveThatFinished(t *testing.T) {
 	// status, and a cutover that runs it.
 	recreate := func(f *fixture) {
 		m := f.get()
-		require.NoError(f.t, f.client.Delete(f.t.Context(), m))
+		f.remove()
 		require.NoError(f.t, f.client.Create(f.t.Context(), &infrav1alpha1.StorageMigration{
 			ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: "second"}, Spec: m.Spec}))
 		f.restart().UID = "second"
@@ -1475,6 +1487,7 @@ func TestReconcileRefusesAMoveThatFinished(t *testing.T) {
 		"recreated after it finished and its source came back": {setup: func(f *fixture) {
 			require.NoError(f.t, f.move())
 			recreate(f)
+			f.scale(sourceServers, 3)
 			f.servers.states[sourceServers] = f.newServers(sourceServers, 3)
 		}, want: "destination server milo-destination-0 already takes writes", modes: live},
 		"with destination servers that follow no move": {setup: func(f *fixture) {
@@ -1517,6 +1530,59 @@ func TestReconcileRefusesAMoveThatFinished(t *testing.T) {
 			_ = f.move()
 			after := f.get()
 			require.Equal(t, m.Status, after.Status, "a restarted cutover leaves the refused move alone")
+		})
+	}
+}
+
+func TestStorageMigrationStaysWhileServersFollowIt(t *testing.T) {
+	flow(t, "deleted after the move", func(t *testing.T) {
+		f := newFixture(t)
+		require.NoError(t, f.move())
+		f.requireMoved()
+		require.Contains(t, f.get().Finalizers, infrav1alpha1.FollowedByServersFinalizer)
+
+		require.NoError(t, f.client.Delete(t.Context(), f.get()))
+		require.NotNil(t, f.get().DeletionTimestamp, "the finalizer keeps a deleted StorageMigration")
+		_, err := f.restart().Reconcile(t.Context(), request)
+		require.NoError(t, err)
+		require.Len(t, f.stopped, 1)
+		require.ErrorContains(t, f.stopped[0], "is being deleted")
+	})
+}
+
+func TestRetire(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setup func(f *fixture)
+		// want is the error, or "" when the StorageMigration is deleted.
+		want string
+	}{
+		"while destination servers follow the move": {want: "StorageMigration ns/m stays, since servers milo-destination-0, milo-destination-1, milo-destination-2 still follow it"},
+		"once its servers follow none": {setup: func(f *fixture) {
+			for i := range f.servers.states[destinationServers] {
+				f.servers.states[destinationServers][i].Migration = ""
+			}
+		}},
+		"while a server's metrics don't answer": {setup: func(f *fixture) { f.servers.silent = destinationServers },
+			want: "couldn't read server milo-destination-0 of Deployment milo-destination, so StorageMigration ns/m stays"},
+	} {
+		flow(t, name, func(t *testing.T) {
+			f := newFixture(t)
+			require.NoError(t, f.move())
+			f.requireMoved()
+			if tc.setup != nil {
+				tc.setup(f)
+			}
+			_, err := Retire(t.Context(), f.client, f.servers, key)
+			if tc.want != "" {
+				require.ErrorContains(t, err, tc.want)
+				require.Contains(t, f.get().Finalizers, infrav1alpha1.FollowedByServersFinalizer, "the StorageMigration stays")
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, apierrors.IsNotFound(f.client.Get(t.Context(), key, &infrav1alpha1.StorageMigration{})))
+			done, err := Retire(t.Context(), f.client, f.servers, key)
+			require.NoError(t, err)
+			require.Contains(t, done, "already gone")
 		})
 	}
 }

@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -244,6 +245,19 @@ func (r *StorageMigrationReconciler) Reconcile(ctx context.Context, req reconcil
 	}
 	if err != nil {
 		return reconcile.Result{}, err
+	}
+	if m.DeletionTimestamp != nil {
+		if r.Stop != nil {
+			r.Stop(fmt.Errorf("StorageMigration %s is being deleted", req.NamespacedName))
+		}
+		return reconcile.Result{}, nil
+	}
+	if !controllerutil.ContainsFinalizer(m, infrav1alpha1.FollowedByServersFinalizer) {
+		// Servers can't start without the StorageMigration they follow, so it
+		// stays until retire finds none does.
+		patch := client.MergeFromWithOptions(m.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		controllerutil.AddFinalizer(m, infrav1alpha1.FollowedByServersFinalizer)
+		return next, r.Client.Patch(ctx, m, patch)
 	}
 	if c := meta.FindStatusCondition(m.Status.Conditions, infrav1alpha1.ConditionReady); c != nil && c.Reason == reasonAlreadyMoved {
 		klog.InfoS("Leaving alone a storage migration whose move already happened", "storageMigration", req.NamespacedName, "reason", c.Message)

@@ -86,11 +86,13 @@ label_crd_like_flux() {
 
 # storage_migration SOURCE DESTINATION BUFFER GATES replaces the
 # StorageMigration, under the name the servers follow. Each storage type's
-# servers are the Deployment milo-<type>.
+# servers are the Deployment milo-<type>. The servers keep running through the
+# swap, so the finalizer that keeps the StorageMigration comes off first.
 storage_migration() {
   local from to
   from=milo-$(echo "$1" | tr '[:upper:]' '[:lower:]')
   to=milo-$(echo "$2" | tr '[:upper:]' '[:lower:]')
+  k patch storagemigration m --type=json -p '[{"op": "remove", "path": "/metadata/finalizers"}]' >/dev/null 2>&1 || true
   k delete storagemigration m --ignore-not-found >/dev/null
   k apply -f - >/dev/null <<EOF
 apiVersion: infrastructure.miloapis.com/v1alpha1

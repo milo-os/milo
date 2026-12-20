@@ -184,7 +184,11 @@ with respect to the current state of the instance.<br/>
 
 
 StorageMigration is a move of the API server's objects between storages.
-API servers started with one follow the mode its status gives their side.
+API servers started with one follow the mode its status gives their side,
+and can't start without it. The cutover adds the finalizer
+infrastructure.miloapis.com/followed-by-servers to keep it while they do,
+and `milo cutover retire` removes the finalizer and deletes the
+StorageMigration once none does.
 
 <table>
     <thead>
