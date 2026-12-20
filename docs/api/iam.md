@@ -36,6 +36,8 @@ Resource Types:
 
 - [WorkloadIdentityIssuer](#workloadidentityissuer)
 
+- [WorkloadIdentityNetworkRule](#workloadidentitynetworkrule)
+
 
 
 
@@ -3818,6 +3820,429 @@ exactly these string values.<br/>
 
 ### WorkloadIdentityIssuer.status.conditions[index]
 <sup><sup>[↩ Parent](#workloadidentityissuerstatus)</sup></sup>
+
+
+
+Condition contains details for one aspect of the current state of this API Resource.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b>lastTransitionTime</b></td>
+        <td>string</td>
+        <td>
+          lastTransitionTime is the last time the condition transitioned from one status to another.
+This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.<br/>
+          <br/>
+            <i>Format</i>: date-time<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>message</b></td>
+        <td>string</td>
+        <td>
+          message is a human readable message indicating details about the transition.
+This may be an empty string.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>reason</b></td>
+        <td>string</td>
+        <td>
+          reason contains a programmatic identifier indicating the reason for the condition's last transition.
+Producers of specific condition types may define expected values and meanings for this field,
+and whether the values are considered a guaranteed API.
+The value should be a CamelCase string.
+This field may not be empty.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>status</b></td>
+        <td>enum</td>
+        <td>
+          status of the condition, one of True, False, Unknown.<br/>
+          <br/>
+            <i>Enum</i>: True, False, Unknown<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>type</b></td>
+        <td>string</td>
+        <td>
+          type of condition in CamelCase or in foo.example.com/CamelCase.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>observedGeneration</b></td>
+        <td>integer</td>
+        <td>
+          observedGeneration represents the .metadata.generation that the condition was set based upon.
+For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+with respect to the current state of the instance.<br/>
+          <br/>
+            <i>Format</i>: int64<br/>
+            <i>Minimum</i>: 0<br/>
+        </td>
+        <td>false</td>
+      </tr></tbody>
+</table>
+
+## WorkloadIdentityNetworkRule
+<sup><sup>[↩ Parent](#iammiloapiscomv1alpha1 )</sup></sup>
+
+
+
+
+
+
+WorkloadIdentityNetworkRule lets tokens from one of the project's registered issuers, whose claims match its
+conditions, join one of the project's networks. Registering an issuer admits no one: a network admits a workload
+only through a rule that names it. A controller checks each rule and publishes the result in status; consumers
+use only Ready rules, together with the state of the issuer and network they name.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+      <td><b>apiVersion</b></td>
+      <td>string</td>
+      <td>iam.miloapis.com/v1alpha1</td>
+      <td>true</td>
+      </tr>
+      <tr>
+      <td><b>kind</b></td>
+      <td>string</td>
+      <td>WorkloadIdentityNetworkRule</td>
+      <td>true</td>
+      </tr>
+      <tr>
+      <td><b><a href="https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.27/#objectmeta-v1-meta">metadata</a></b></td>
+      <td>object</td>
+      <td>Refer to the Kubernetes API documentation for the fields of the `metadata` field.</td>
+      <td>true</td>
+      </tr><tr>
+        <td><b><a href="#workloadidentitynetworkrulespec">spec</a></b></td>
+        <td>object</td>
+        <td>
+          WorkloadIdentityNetworkRuleSpec says which tokens may join which network.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b><a href="#workloadidentitynetworkrulestatus">status</a></b></td>
+        <td>object</td>
+        <td>
+          WorkloadIdentityNetworkRuleStatus is what consumers read.<br/>
+        </td>
+        <td>false</td>
+      </tr></tbody>
+</table>
+
+
+### WorkloadIdentityNetworkRule.spec
+<sup><sup>[↩ Parent](#workloadidentitynetworkrule)</sup></sup>
+
+
+
+WorkloadIdentityNetworkRuleSpec says which tokens may join which network.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b><a href="#workloadidentitynetworkrulespecissuerref">issuerRef</a></b></td>
+        <td>object</td>
+        <td>
+          IssuerRef names a WorkloadIdentityIssuer in the same project. Only that issuer's tokens can match. It
+cannot change, so a rule's trust never moves to another issuer: to trust another, write another rule.<br/>
+          <br/>
+            <i>Validations</i>:<li>self == oldSelf: issuerRef cannot be changed</li>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b><a href="#workloadidentitynetworkrulespecnetworkref">networkRef</a></b></td>
+        <td>object</td>
+        <td>
+          NetworkRef names the network in the same project that matching tokens may join. It cannot change: to name
+another network, write another rule.<br/>
+          <br/>
+            <i>Validations</i>:<li>self == oldSelf: networkRef cannot be changed</li>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b><a href="#workloadidentitynetworkrulespecsubject">subject</a></b></td>
+        <td>object</td>
+        <td>
+          Subject holds the conditions a token's claims must meet. They may change; how soon a change reaches
+sessions already admitted depends on delivery to the network's gateways.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>disabled</b></td>
+        <td>boolean</td>
+        <td>
+          Disabled stops consumers from using this rule.<br/>
+        </td>
+        <td>false</td>
+      </tr></tbody>
+</table>
+
+
+### WorkloadIdentityNetworkRule.spec.issuerRef
+<sup><sup>[↩ Parent](#workloadidentitynetworkrulespec)</sup></sup>
+
+
+
+IssuerRef names a WorkloadIdentityIssuer in the same project. Only that issuer's tokens can match. It
+cannot change, so a rule's trust never moves to another issuer: to trust another, write another rule.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b>name</b></td>
+        <td>string</td>
+        <td>
+          Name is the object's name.<br/>
+        </td>
+        <td>true</td>
+      </tr></tbody>
+</table>
+
+
+### WorkloadIdentityNetworkRule.spec.networkRef
+<sup><sup>[↩ Parent](#workloadidentitynetworkrulespec)</sup></sup>
+
+
+
+NetworkRef names the network in the same project that matching tokens may join. It cannot change: to name
+another network, write another rule.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b>name</b></td>
+        <td>string</td>
+        <td>
+          Name is the network's name.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>namespace</b></td>
+        <td>string</td>
+        <td>
+          Namespace is the network's namespace in the project.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>apiGroup</b></td>
+        <td>enum</td>
+        <td>
+          APIGroup is the network kind's API group.<br/>
+          <br/>
+            <i>Enum</i>: networking.datumapis.com<br/>
+            <i>Default</i>: networking.datumapis.com<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>kind</b></td>
+        <td>enum</td>
+        <td>
+          Kind is the network's kind.<br/>
+          <br/>
+            <i>Enum</i>: Network<br/>
+            <i>Default</i>: Network<br/>
+        </td>
+        <td>false</td>
+      </tr></tbody>
+</table>
+
+
+### WorkloadIdentityNetworkRule.spec.subject
+<sup><sup>[↩ Parent](#workloadidentitynetworkrulespec)</sup></sup>
+
+
+
+Subject holds the conditions a token's claims must meet. They may change; how soon a change reaches
+sessions already admitted depends on delivery to the network's gateways.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b><a href="#workloadidentitynetworkrulespecsubjectclaimsindex">claims</a></b></td>
+        <td>[]object</td>
+        <td>
+          Claims are the conditions, all of which must match. Conditions narrow which of the issuer's tokens
+match; they don't by themselves confine a rule to one customer, since a condition can match every token
+its issuer signs. For an issuer the catalog lists as signing for many customers, the controller requires
+an In condition on the customer's own immutable ID.<br/>
+        </td>
+        <td>true</td>
+      </tr></tbody>
+</table>
+
+
+### WorkloadIdentityNetworkRule.spec.subject.claims[index]
+<sup><sup>[↩ Parent](#workloadidentitynetworkrulespecsubject)</sup></sup>
+
+
+
+ClaimCondition is one condition on a token's claim.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b>operator</b></td>
+        <td>enum</td>
+        <td>
+          Operator is In, for a string claim equal to one of the values, or an array claim with such a string
+element; or Exists, for a claim present and not null. A missing claim never matches, and values are
+compared as written: a number or a boolean never matches In.<br/>
+          <br/>
+            <i>Enum</i>: In, Exists<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>path</b></td>
+        <td>string</td>
+        <td>
+          Path names the claim by JSON Pointer (RFC 6901), such as /repository_id, or /kubernetes.io/namespace
+for a nested claim. In a name, "~1" stands for "/" and "~0" for "~". The claims iss, aud, exp, nbf,
+iat and jti, and anything inside them, are checked by the issuer reference and token verification,
+and cannot be named here.<br/>
+          <br/>
+            <i>Validations</i>:<li>!self.matches('^/(iss|aud|exp|nbf|iat|jti)(/|$)'): iss, aud, exp, nbf, iat and jti are checked by other fields and cannot be named here</li>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>values</b></td>
+        <td>[]string</td>
+        <td>
+          Values are the strings In compares with, each up to 256 characters. In needs 1 to 32; Exists takes none.<br/>
+        </td>
+        <td>false</td>
+      </tr></tbody>
+</table>
+
+
+### WorkloadIdentityNetworkRule.status
+<sup><sup>[↩ Parent](#workloadidentitynetworkrule)</sup></sup>
+
+
+
+WorkloadIdentityNetworkRuleStatus is what consumers read.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b><a href="#workloadidentitynetworkrulestatusconditionsindex">conditions</a></b></td>
+        <td>[]object</td>
+        <td>
+          Conditions: Ready and Disabled.<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>issuer</b></td>
+        <td>string</td>
+        <td>
+          Issuer is the exact iss value of the issuer the rule names, copied from its status.<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>issuerObservedGeneration</b></td>
+        <td>integer</td>
+        <td>
+          IssuerObservedGeneration is the issuer's status.observedGeneration when the rule was last accepted: the
+version of the issuer's verified settings the rule was judged with. A consumer uses the rule only with an
+issuer status at this generation or later, so a rule is never combined with issuer settings older than those
+it was accepted with. Kept as it is while the rule isn't Ready.<br/>
+          <br/>
+            <i>Format</i>: int64<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>issuerUID</b></td>
+        <td>string</td>
+        <td>
+          IssuerUID is the uid of the issuer the rule names, recorded the first time the controller judges the enabled
+rule with that issuer present and not being deleted, accepted or not, and never changed. An issuer recreated
+under the same name has another uid, and the rule no longer applies to it.<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>networkUID</b></td>
+        <td>string</td>
+        <td>
+          NetworkUID is the uid of the network the rule names, recorded and kept as IssuerUID is.<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>observedGeneration</b></td>
+        <td>integer</td>
+        <td>
+          ObservedGeneration is the spec generation this status describes.<br/>
+          <br/>
+            <i>Format</i>: int64<br/>
+        </td>
+        <td>false</td>
+      </tr></tbody>
+</table>
+
+
+### WorkloadIdentityNetworkRule.status.conditions[index]
+<sup><sup>[↩ Parent](#workloadidentitynetworkrulestatus)</sup></sup>
 
 
 

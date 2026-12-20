@@ -49,6 +49,8 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&PlatformAccessRejectionList{},
 		&WorkloadIdentityIssuer{},
 		&WorkloadIdentityIssuerList{},
+		&WorkloadIdentityNetworkRule{},
+		&WorkloadIdentityNetworkRuleList{},
 	)
 	metav1.AddToGroupVersion(scheme, SchemeGroupVersion)
 	return nil
