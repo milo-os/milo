@@ -58,13 +58,27 @@ spec:
             properties:
               abort:
                 description: |-
-                  Abort undoes a move that hasn't reached Switch: the source's servers go
-                  back to read-write, the destination's stop, and the destination's copy is
-                  removed. Once Switch is done, going back is a StorageMigration the other
-                  way.
+                  Abort undoes a move whose Switch hasn't pointed a Service at the
+                  destination: the source's servers go back to read-write, the
+                  destination's stop, and the destination's copy is removed. From then
+                  on, going back is a StorageMigration the other way. A move aborts on
+                  its own, too, when ReadOnly, Copy, Start or Switch fails before a
+                  Service points at the destination, since writes stay held until it
+                  ends.
                 type: boolean
+              copyTimeout:
+                default: 5m
+                description: |-
+                  CopyTimeout is how long Copy may run before the move aborts on its own,
+                  so a copy that keeps failing or never finishes doesn't hold writes. A
+                  copy still under way when it runs out is canceled. A Copy that fails
+                  aborts the move at once. Preflight refuses 0 or less, since the revision
+                  buffer has to cover the longest Copy.
+                type: string
               destination:
-                description: Destination is the storage the move ends on.
+                description: |-
+                  Destination is the storage the move ends on. It can't change, as Source
+                  can't.
                 properties:
                   deploymentRef:
                     description: DeploymentRef is the Deployment of the API servers
@@ -86,6 +100,9 @@ spec:
                 - deploymentRef
                 - type
                 type: object
+                x-kubernetes-validations:
+                - message: destination is immutable
+                  rule: self == oldSelf
               etcdBackup:
                 description: |-
                   EtcdBackup is the etcd backup Preflight requires a recent copy of. An
@@ -132,7 +149,10 @@ spec:
                 description: |-
                   RevisionBuffer is how far above the source's revision at the freeze the
                   destination's revisions start. It has to exceed how far the source's
-                  revision can move until no server on the source is left.
+                  revision can move until no server on the source is left, which Lease
+                  writes keep moving until Switch. Preflight measures how fast the
+                  source's revision moves, and refuses a buffer under twice as far as it
+                  can move before the move's last source server stops.
                 format: int64
                 minimum: 1
                 type: integer
@@ -159,8 +179,13 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+                x-kubernetes-validations:
+                - message: serviceRefs is immutable
+                  rule: self == oldSelf
               source:
-                description: Source is the storage the move starts from.
+                description: |-
+                  Source is the storage the move starts from. The cutover and the servers
+                  pick their side from it, so it can't change.
                 properties:
                   deploymentRef:
                     description: DeploymentRef is the Deployment of the API servers
@@ -182,13 +207,17 @@ spec:
                 - deploymentRef
                 - type
                 type: object
+                x-kubernetes-validations:
+                - message: source is immutable
+                  rule: self == oldSelf
               startTimeout:
                 default: 5m
                 description: |-
                   StartTimeout is how long Start waits for the destination's servers to
                   be ready before the move aborts on its own, so servers that never start
-                  don't hold writes. A Start that fails waits for an operator instead, and
-                  0 waits without a limit.
+                  don't hold writes. A Start that fails aborts the move at once.
+                  Preflight refuses 0 or less, since the revision buffer has to cover the
+                  longest Start.
                 type: string
             required:
             - destination
@@ -268,8 +297,27 @@ spec:
                   follow.
                 enum:
                 - ReadWrite
+                - ReadOnlyExceptLeases
                 - ReadOnly
                 type: string
+              destinationStorage:
+                type: string
+              leaseHandoffDeadline:
+                description: |-
+                  LeaseHandoffDeadline is when the Lease handoff under way stops waiting
+                  for the destination's servers. Switch sets it as it stops the source's
+                  Lease writes, from the Leases' durations. Until the Services move, a
+                  Switch that would wait past it fails, and the move aborts.
+                format: date-time
+                type: string
+              modeChange:
+                description: |-
+                  ModeChange counts the changes to SourceMode and DestinationMode. Each
+                  API server reports the count from the status whose mode it took, so
+                  the cutover takes a server's answer only once it answers the last
+                  change.
+                format: int64
+                type: integer
               revision:
                 description: |-
                   Revision is the source's revision once its servers were read-only with
@@ -294,6 +342,16 @@ spec:
                       description: Deployment is the Deployment the server belongs
                         to.
                       type: string
+                    leaseWrites:
+                      description: LeaseWrites is whether the server's storage accepts
+                        writes to Leases.
+                      type: boolean
+                    leaseWritesInFlight:
+                      description: |-
+                        LeaseWritesInFlight is how many writes to Leases the server had under
+                        way.
+                      format: int64
+                      type: integer
                     name:
                       description: Name is the server's pod.
                       type: string
@@ -305,12 +363,15 @@ spec:
                       description: Version is the server's version.
                       type: string
                     writesInFlight:
-                      description: WritesInFlight is how many writes the server had
-                        under way.
+                      description: |-
+                        WritesInFlight is how many writes the server had under way, other than
+                        to Leases.
                       format: int64
                       type: integer
                   required:
                   - deployment
+                  - leaseWrites
+                  - leaseWritesInFlight
                   - name
                   - readOnly
                   - writesInFlight
@@ -325,6 +386,7 @@ spec:
                   server started with this StorageMigration waits for it before serving.
                 enum:
                 - ReadWrite
+                - ReadOnlyExceptLeases
                 - ReadOnly
                 type: string
               sourceReplicas:
@@ -333,6 +395,24 @@ spec:
                   started, which is how many the destination starts.
                 format: int32
                 type: integer
+              sourceStorage:
+                description: |-
+                  SourceStorage and DestinationStorage name the storages the cutover
+                  reaches, by an etcd cluster's ID or a CockroachDB cluster's ID and
+                  database, as the move first saw them. Every server on a side has to
+                  report the same, and a cutover that reaches others stops.
+                type: string
+              suspendedKustomizations:
+                description: |-
+                  SuspendedKustomizations are the Flux Kustomizations, as
+                  <namespace>/<name>, that Preflight suspended because they apply the
+                  Deployments or the Services. The move never resumes them: once it is
+                  done, the cluster differs from what they apply until Git catches up,
+                  and after an abort an operator resumes them.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: set
             type: object
         required:
         - spec

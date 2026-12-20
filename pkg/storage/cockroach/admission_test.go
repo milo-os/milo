@@ -95,7 +95,7 @@ func TestTransactionsShareTheServersSlots(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		next := newGate()
 		a := newAdmission("server", 1, time.Minute)
-		g := newGroupCommitter(admittedBatches{a, next})
+		g := newGroupCommitter(admittedBatches{a, next}, &writesUnderWay{})
 		defer g.stop()
 		first := commitAsync(t.Context(), g, "first", "a")
 		<-next.started
