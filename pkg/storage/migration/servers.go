@@ -276,6 +276,8 @@ func parseState(families map[string]*dto.MetricFamily) (ServerState, error) {
 			state.ShutdownDelay = duration(l.GetName(), v)
 		case "watch_termination_grace":
 			state.WatchTerminationGrace = duration(l.GetName(), v)
+		case "encryption_config":
+			state.EncryptionConfig = v
 		}
 	}
 	for _, l := range metric(identityMetric).GetLabel() {

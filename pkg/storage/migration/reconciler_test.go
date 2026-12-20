@@ -399,7 +399,7 @@ func (f *fixture) newServers(deployment string, n int) []ServerState {
 		states[i] = ServerState{
 			Name: fmt.Sprintf("%s-%d", deployment, i), ReadOnly: true, WritesStopped: true, LeaseWritesStopped: true,
 			Version: "v1", EtcdPrefix: "/datum-core", Storage: f.engines[deployment], StorageID: storageID(f.engines[deployment]),
-			Migration: key.String(), ShutdownDelay: 10 * time.Second, WatchTerminationGrace: 15 * time.Second,
+			Migration: key.String(), ShutdownDelay: 10 * time.Second, WatchTerminationGrace: 15 * time.Second, EncryptionConfig: "sha256:aa",
 		}
 	}
 	return states
@@ -1250,8 +1250,11 @@ func TestReconcilePreflight(t *testing.T) {
 		"another etcd prefix":    {setup: func(f *fixture) { f.source(1).EtcdPrefix = "/registry" }, want: `etcd prefix "/registry"`},
 		"no storage reported":    {setup: func(f *fixture) { f.source(1).Storage = "" }, want: "doesn't report the storage it serves from"},
 		"mixed versions":         {setup: func(f *fixture) { f.source(1).Version = "v2" }, want: "runs version v2, and the source's v1"},
-		"swapped Deployments":    {setup: func(f *fixture) { f.source(1).Storage = "cockroachdb" }, want: "serves from cockroachdb, and this move's source is Etcd"},
-		"a long watch grace":     {setup: func(f *fixture) { f.source(1).WatchTerminationGrace = time.Minute }, want: "keeps its watches open for 1m0s"},
+		"mixed encryption configs": {setup: func(f *fixture) { f.source(1).EncryptionConfig = "sha256:bb" },
+			want: "server milo-source-1 has encryption config sha256:bb, and source server milo-source-0 has sha256:aa, so one can't read what the other encrypts"},
+		"no encryption config reported": {setup: func(f *fixture) { f.source(1).EncryptionConfig = "" }, want: "doesn't report its encryption config"},
+		"swapped Deployments":           {setup: func(f *fixture) { f.source(1).Storage = "cockroachdb" }, want: "serves from cockroachdb, and this move's source is Etcd"},
+		"a long watch grace":            {setup: func(f *fixture) { f.source(1).WatchTerminationGrace = time.Minute }, want: "keeps its watches open for 1m0s"},
 		"a short pod grace": {setup: func(f *fixture) {
 			f.editDeployment(sourceServers, func(d *appsv1.Deployment) { d.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To[int64](20) })
 		}, want: "gives its pods 20s to stop"},
@@ -1307,7 +1310,11 @@ func TestReconcilePreflight(t *testing.T) {
 		"no revision sample": {setup: func(f *fixture) { f.r.RevisionSample = -1 }, want: "the cutover's revision sample is -1ns, and has to be positive"},
 		"a destination on another database": {setup: started(func(s *ServerState) { s.StorageID = "cockroachdb:2" }),
 			want: "reaches cockroachdb:2, and this move's destination is cockroachdb:1", condition: start},
-		"a destination below the floor":               {setup: started(func(s *ServerState) { s.RevisionFloor = 1 }), want: "started at revision floor 1, and the copy set 1500", condition: start},
+		"a destination below the floor": {setup: started(func(s *ServerState) { s.RevisionFloor = 1 }), want: "started at revision floor 1, and the copy set 1500", condition: start},
+		"a destination with another encryption config": {setup: started(func(s *ServerState) { s.EncryptionConfig = "sha256:bb" }),
+			want: "has encryption config sha256:bb, and source server milo-source-0 has sha256:aa", condition: start},
+		"a destination without encryption": {setup: started(func(s *ServerState) { s.EncryptionConfig = "none" }),
+			want: "has encryption config none, and source server milo-source-0 has sha256:aa", condition: start},
 		"a source server closing every watch at once": {setup: func(f *fixture) { f.source(1).WatchTerminationGrace = 0 }, warns: "server milo-source-1 closes every watch at once"},
 		"a destination slow to report ready": {setup: container(func(c *corev1.Container) { c.ReadinessProbe = &corev1.Probe{InitialDelaySeconds: 10} }),
 			warns: "report ready up to 20s after they are"},

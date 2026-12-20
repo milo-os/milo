@@ -64,6 +64,9 @@ type ServerState struct {
 	// down, and WatchTerminationGrace how long it then gives its watches to
 	// close.
 	ShutdownDelay, WatchTerminationGrace time.Duration
+	// EncryptionConfig is the hash of the server's encryption config, or
+	// "none".
+	EncryptionConfig string
 	// StorageID is the storage the server reaches, as EtcdIdentity or
 	// cockroach.DatabaseIdentity name it, and RevisionFloor the floor a
 	// CockroachDB-backed server read when it started.
@@ -840,8 +843,10 @@ func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1al
 
 // checkServers fails unless every server follows this move, keeps shared
 // resources under the etcd prefix this move reads, runs the same version as
-// the first source server, and serves the storage the move names for its
-// side.
+// the first source server, loaded the same encryption config, and serves the
+// storage the move names for its side. Servers with the same encryption config
+// read every object the other side's encrypted, so the move needn't decrypt
+// any.
 func (r *StorageMigrationReconciler) checkServers(m *infrav1alpha1.StorageMigration, sources, destinations []ServerState) error {
 	sides := []struct {
 		name    string
@@ -870,6 +875,13 @@ func (r *StorageMigrationReconciler) checkServers(m *infrav1alpha1.StorageMigrat
 			}
 			if s.Version != sources[0].Version {
 				return needsOperator("server %s runs version %s, and the source's %s", s.Name, s.Version, sources[0].Version)
+			}
+			switch {
+			case s.EncryptionConfig == "":
+				return needsOperator("server %s doesn't report its encryption config; it runs a version older than the move needs", s.Name)
+			case s.EncryptionConfig != sources[0].EncryptionConfig:
+				return needsOperator("server %s has encryption config %s, and source server %s has %s, so one can't read what the other encrypts. Give both Deployments the same --encryption-provider-config file",
+					s.Name, s.EncryptionConfig, sources[0].Name, sources[0].EncryptionConfig)
 			}
 			switch {
 			case s.Storage == "":

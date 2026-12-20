@@ -74,7 +74,8 @@ func TestParseState(t *testing.T) {
 	label := func(name, value string) *dto.LabelPair { return &dto.LabelPair{Name: &name, Value: &value} }
 	families := map[string]*dto.MetricFamily{
 		infoMetric: family(infoMetric, 1, label("version", "v1"), label("etcd_prefix", "/datum-core"), label("storage", "etcd"),
-			label("migration", "milo/m"), label("shutdown_delay", "10s"), label("watch_termination_grace", "15s")),
+			label("migration", "milo/m"), label("shutdown_delay", "10s"), label("watch_termination_grace", "15s"),
+			label("encryption_config", "sha256:aa")),
 		identityMetric: family(identityMetric, 1, label("id", "etcd:00000000000000aa")),
 	}
 	for name, value := range map[string]float64{
@@ -91,7 +92,7 @@ func TestParseState(t *testing.T) {
 		ReadOnly: true, WritesInFlight: 2, LeaseWrites: true, LeaseWritesInFlight: 1,
 		Version: "v1", EtcdPrefix: "/datum-core", Storage: "etcd",
 		Migration: "milo/m", ShutdownDelay: 10 * time.Second, WatchTerminationGrace: 15 * time.Second,
-		StorageID: "etcd:00000000000000aa", ModeChange: 3,
+		EncryptionConfig: "sha256:aa", StorageID: "etcd:00000000000000aa", ModeChange: 3,
 	}, state)
 
 	for _, name := range []string{leaseWritesStoppedMetric, identityMetric, modeChangeMetric} {
