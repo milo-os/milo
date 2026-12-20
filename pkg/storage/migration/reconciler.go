@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -194,13 +195,23 @@ type StorageMigrationReconciler struct {
 // done: its own status writes don't, since only spec changes trigger it.
 var next = reconcile.Result{RequeueAfter: time.Millisecond}
 
+// maxRetryBackoff caps how long the reconciler waits to retry after an error.
+// A move may hold writes meanwhile, so it retries soon after a passing error
+// clears, instead of backing off for minutes as controllers do by default.
+const maxRetryBackoff = 5 * time.Second
+
+// retryLimiter backs off retries after errors, up to maxRetryBackoff.
+func retryLimiter() workqueue.TypedRateLimiter[reconcile.Request] {
+	return workqueue.NewTypedItemExponentialFailureRateLimiter[reconcile.Request](5*time.Millisecond, maxRetryBackoff)
+}
+
 // SetupWithManager runs the reconciler for the StorageMigrations mgr caches.
 func (r *StorageMigrationReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		// The reconciler's own status writes would otherwise requeue it at once,
 		// and the server poll would never wait. It requeues itself instead.
 		For(&infrav1alpha1.StorageMigration{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
-		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 1, RateLimiter: retryLimiter()}).
 		Complete(r)
 }
 
@@ -236,7 +247,7 @@ func (r *StorageMigrationReconciler) Reconcile(ctx context.Context, req reconcil
 	}
 	// An abort gives the source its writes back before it reaches either
 	// storage, so a destination that is down doesn't keep the source frozen.
-	if m.Spec.Abort || timedOut(m) != "" || aborting(m) {
+	if m.Spec.Abort || r.timedOut(m) != "" || aborting(m) {
 		return r.abort(ctx, m)
 	}
 	if failedWhileHeld(m) != "" {
@@ -356,11 +367,15 @@ func (r *StorageMigrationReconciler) abort(ctx context.Context, m *infrav1alpha1
 	}
 	reason, message := "Done", "The source's servers are read-write, and the destination's copy is removed"+resumeFlux(m, "now")
 	if !m.Spec.Abort {
-		switch timedOut(m) {
+		switch r.timedOut(m) {
 		case infrav1alpha1.PhaseCopy:
 			reason, message = "CopyTimedOut", fmt.Sprintf("The copy didn't finish within %s. %s", m.Spec.CopyTimeout.Duration, message)
+		case infrav1alpha1.PhaseReadOnly:
+			reason, message = "ReadOnlyTimedOut", fmt.Sprintf("The source's servers didn't stop writes within %s. %s", m.Spec.StartTimeout.Duration, message)
 		case infrav1alpha1.PhaseStart:
 			reason, message = "StartTimedOut", fmt.Sprintf("The destination's servers weren't ready within %s. %s", m.Spec.StartTimeout.Duration, message)
+		case infrav1alpha1.PhaseSwitch:
+			reason, message = "SwitchTimedOut", fmt.Sprintf("The destination's servers weren't ready for the Lease handoff within %s after the watch hold. %s", m.Spec.StartTimeout.Duration, message)
 		case "":
 			if p := failedWhileHeld(m); p != "" {
 				c := meta.FindStatusCondition(m.Status.Conditions, string(p))
@@ -440,15 +455,25 @@ func aborting(m *infrav1alpha1.StorageMigration) bool {
 	return c != nil && c.Reason != reasonTooLate
 }
 
-// timedOut returns the phase, Copy or Start, that has run longer than the spec
-// allows, or "" if neither has.
-func timedOut(m *infrav1alpha1.StorageMigration) infrav1alpha1.StorageMigrationPhase {
+// timedOut returns the phase holding writes before Leases move that has run
+// longer than the spec allows, or "" if none has. ReadOnly and Switch wait on
+// servers as Start does, so StartTimeout bounds them too, and Switch's begins
+// after the watch hold it always contains. Once Leases moved, the Lease
+// handoff's deadline bounds Switch instead.
+func (r *StorageMigrationReconciler) timedOut(m *infrav1alpha1.StorageMigration) infrav1alpha1.StorageMigrationPhase {
+	start := m.Spec.StartTimeout.Duration
+	switchTimeout := r.SourceWatchHold + start
+	if meta.IsStatusConditionTrue(m.Status.Conditions, infrav1alpha1.ConditionLeasesMoved) {
+		switchTimeout = 0
+	}
 	for _, p := range []struct {
 		phase   infrav1alpha1.StorageMigrationPhase
 		timeout time.Duration
 	}{
+		{infrav1alpha1.PhaseReadOnly, start},
 		{infrav1alpha1.PhaseCopy, m.Spec.CopyTimeout.Duration},
-		{infrav1alpha1.PhaseStart, m.Spec.StartTimeout.Duration},
+		{infrav1alpha1.PhaseStart, start},
+		{infrav1alpha1.PhaseSwitch, switchTimeout},
 	} {
 		if deadline, ok := phaseDeadline(m, p.phase, p.timeout); ok && !time.Now().Before(deadline) {
 			return p.phase
@@ -1012,6 +1037,12 @@ func (r *StorageMigrationReconciler) start(ctx context.Context, m *infrav1alpha1
 // Drain, and a leader still on them can't renew.
 func (r *StorageMigrationReconciler) switchServers(ctx context.Context, m *infrav1alpha1.StorageMigration) (time.Duration, error) {
 	key := client.ObjectKeyFromObject(m)
+	if c := meta.FindStatusCondition(m.Status.Conditions, string(infrav1alpha1.PhaseSwitch)); c == nil || c.Status != metav1.ConditionUnknown {
+		if err := r.setCondition(ctx, key, string(infrav1alpha1.PhaseSwitch), metav1.ConditionUnknown,
+			"Waiting", "Waiting to hand Lease writes and the Services to the destination's servers"); err != nil {
+			return 0, err
+		}
+	}
 	_, destination, err := r.deployments(ctx, m)
 	if err != nil {
 		return 0, err
@@ -1438,7 +1469,11 @@ func (r *StorageMigrationReconciler) drain(ctx context.Context, m *infrav1alpha1
 		klog.V(2).InfoS("Waiting for the source's servers to stop listening", "servers", listening)
 		return r.ServerPoll, err
 	}
-	return 0, nil
+	// No client learns the source's revision after its last server stops,
+	// so the floor is checked now, and later writes to a shared etcd can't
+	// fail the move.
+	_, err = r.checkFloor(ctx, m, LeaseCut{})
+	return 0, err
 }
 
 // servicesWithoutEndpoints returns the listed Services whose EndpointSlices
@@ -1582,14 +1617,13 @@ func resumeFlux(m *infrav1alpha1.StorageMigration, when string) string {
 	return fmt.Sprintf("; resume Flux Kustomizations %s %s", strings.Join(m.Status.SuspendedKustomizations, ", "), when)
 }
 
-// check confirms the source's revision is still below the floor, so no client
-// holds a revision the destination could also issue, and that both storages
-// still hold the same objects, so nothing wrote to either since the copy.
+// check confirms both storages still hold the same objects, so nothing wrote
+// to either since the copy.
 func (r *StorageMigrationReconciler) check(ctx context.Context, m *infrav1alpha1.StorageMigration) error {
 	if err := r.checkSwitched(ctx, m, true); err != nil {
 		return err
 	}
-	rev, err := r.checkFloor(ctx, m, LeaseCut{})
+	rev, err := r.Stores.SourceRevision(ctx, LeaseCut{})
 	if err != nil {
 		return err
 	}

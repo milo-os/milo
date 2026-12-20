@@ -74,9 +74,12 @@ type StorageMigrationSpec struct {
 
 	// StartTimeout is how long Start waits for the destination's servers to
 	// be ready before the move aborts on its own, so servers that never start
-	// don't hold writes. A Start that fails aborts the move at once.
-	// Preflight refuses 0 or less, since the revision buffer has to cover the
-	// longest Start.
+	// don't hold writes. It bounds the other waits on servers while writes are
+	// held the same way: ReadOnly's for the source's servers to stop writes,
+	// and Switch's, after its watch hold, for the destination's servers until
+	// Leases move. A Start that fails aborts the move at once. Preflight
+	// refuses 0 or less, since the revision buffer has to cover the longest
+	// of each.
 	// +kubebuilder:default="5m"
 	// +optional
 	StartTimeout metav1.Duration `json:"startTimeout,omitempty"`
