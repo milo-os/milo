@@ -1609,76 +1609,156 @@ func TestRetryBackoffIsCapped(t *testing.T) {
 	require.Equal(t, maxRetryBackoff, wait)
 }
 
-func TestReconcileRefusesAMoveThatFinished(t *testing.T) {
-	// recreate replaces the StorageMigration with one of the same spec and no
-	// status, and a cutover that runs it.
-	recreate := func(f *fixture) {
-		m := f.get()
-		f.remove()
-		require.NoError(f.t, f.client.Create(f.t.Context(), &infrav1alpha1.StorageMigration{
-			ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: "second"}, Spec: m.Spec}))
-		f.restart().UID = "second"
+// takingWrites lists, per side, which servers take writes.
+func (f *fixture) takingWrites() map[string][]bool {
+	w := map[string][]bool{}
+	for _, d := range []string{sourceServers, destinationServers} {
+		for _, s := range f.servers.states[d] {
+			w[d] = append(w[d], s.Migration == "" || !s.ReadOnly)
+		}
 	}
+	return w
+}
+
+// recreate replaces the StorageMigration with one of the same spec and no
+// status, and a cutover that runs it.
+func (f *fixture) recreate() {
+	m := f.get()
+	f.remove()
+	require.NoError(f.t, f.client.Create(f.t.Context(), &infrav1alpha1.StorageMigration{
+		ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: "second"}, Spec: m.Spec}))
+	f.restart().UID = "second"
+}
+
+// strayDestination adds a ready destination server that follows no move, to
+// a source whose servers take writes.
+func (f *fixture) strayDestination() {
+	for i := range f.servers.states[sourceServers] {
+		f.source(i).ReadOnly = false
+	}
+	f.servers.states[destinationServers] = f.newServers(destinationServers, 1)
+	f.servers.states[destinationServers][0].Migration = ""
+}
+
+func TestReconcileRefusesAMoveThatFinished(t *testing.T) {
 	live := [2]infrav1alpha1.StorageMode{infrav1alpha1.StorageModeReadOnly, infrav1alpha1.StorageModeReadWrite}
 	for name, tc := range map[string]struct {
-		setup func(f *fixture)
-		want  string
+		setup  func(f *fixture)
+		reason string
+		want   string
 		// modes are the source's and destination's modes the refusal leaves.
 		modes [2]infrav1alpha1.StorageMode
 	}{
 		"recreated after it finished": {setup: func(f *fixture) {
 			require.NoError(f.t, f.move())
 			f.requireMoved()
-			recreate(f)
-		}, want: "destination server milo-destination-0 already takes writes", modes: live},
-		"recreated after it finished and its source came back": {setup: func(f *fixture) {
+			f.recreate()
+		}, reason: reasonAlreadyMoved, want: "destination server milo-destination-0 already takes writes", modes: live},
+		"recreated after it finished and its source came back waiting for a mode": {setup: func(f *fixture) {
 			require.NoError(f.t, f.move())
-			recreate(f)
+			f.recreate()
 			f.scale(sourceServers, 3)
 			f.servers.states[sourceServers] = f.newServers(sourceServers, 3)
-		}, want: "destination server milo-destination-0 already takes writes", modes: live},
-		"with destination servers that follow no move": {setup: func(f *fixture) {
-			f.servers.states[destinationServers] = f.newServers(destinationServers, 1)
-			f.servers.states[destinationServers][0].Migration = ""
-		}, want: "destination server milo-destination-0 already takes writes", modes: live},
+			f.servers.starting = map[string]bool{"milo-source-0": true, "milo-source-1": true, "milo-source-2": true}
+		}, reason: reasonAlreadyMoved, want: "destination server milo-destination-0 already takes writes", modes: live},
+		"recreated after it finished, with a destination server waiting for a mode": {setup: func(f *fixture) {
+			require.NoError(f.t, f.move())
+			f.recreate()
+			f.servers.starting = map[string]bool{"milo-destination-0": true}
+		}, reason: reasonAlreadyMoved, want: "destination server milo-destination-1 already takes writes", modes: live},
+		"recreated after it finished, with the response to its modes lost": {setup: func(f *fixture) {
+			require.NoError(f.t, f.move())
+			f.recreate()
+			f.lose = loseEachKindOnce()
+		}, reason: reasonAlreadyMoved, want: "destination server milo-destination-0 already takes writes", modes: live},
+		"recreated after it finished, with every destination server waiting for a mode": {setup: func(f *fixture) {
+			require.NoError(f.t, f.move())
+			f.recreate()
+			f.scale(sourceServers, 3)
+			f.servers.states[sourceServers] = f.newServers(sourceServers, 3)
+			f.servers.starting = map[string]bool{"milo-destination-0": true, "milo-destination-1": true, "milo-destination-2": true}
+		}, reason: reasonRefused, want: "the Services point at the destination's servers"},
+		"with a destination server that follows no move": {setup: (*fixture).strayDestination,
+			reason: reasonRefused, want: "destination server milo-destination-0 takes writes but doesn't follow this move"},
+		"with a destination server that follows no move while the source waits for a mode": {setup: func(f *fixture) {
+			f.strayDestination()
+			f.servers.starting = map[string]bool{"milo-source-0": true, "milo-source-1": true, "milo-source-2": true}
+		}, reason: reasonRefused, want: "destination server milo-destination-0 takes writes but doesn't follow this move"},
+		"with both sides taking writes": {setup: func(f *fixture) {
+			f.strayDestination()
+			f.servers.states[destinationServers][0].Migration = key.String()
+			f.servers.states[destinationServers][0].ReadOnly = false
+		}, reason: reasonRefused, want: "destination server milo-destination-0 and source server milo-source-0 both take writes"},
 		"with no server on either side": {setup: func(f *fixture) {
 			f.scale(sourceServers, 0)
 			delete(f.servers.states, sourceServers)
-		}, want: "the source Deployment milo-source has no ready servers"},
-		"recreated after it finished, with a destination server waiting for a mode": {setup: func(f *fixture) {
-			require.NoError(f.t, f.move())
-			recreate(f)
-			f.servers.starting = map[string]bool{"milo-destination-0": true}
-		}, want: "destination server milo-destination-1 already takes writes", modes: live},
+		}, reason: reasonRefused, want: "no server of the source Deployment milo-source is ready"},
 	} {
 		flow(t, name, func(t *testing.T) {
 			f := newFixture(t)
 			tc.setup(f)
-			writes := func() []bool {
-				var w []bool
-				for _, s := range f.servers.states[destinationServers] {
-					w = append(w, s.Migration == "" || !s.ReadOnly)
-				}
-				return w
-			}
-			before := writes()
+			before := f.takingWrites()
 			_ = f.move()
 			m := f.get()
 			ready := cond(m, infrav1alpha1.ConditionReady)
 			require.NotNil(t, ready)
 			require.Equal(t, metav1.ConditionFalse, ready.Status)
-			require.Equal(t, reasonAlreadyMoved, ready.Reason)
+			require.Equal(t, tc.reason, ready.Reason)
 			require.Contains(t, ready.Message, tc.want)
 			require.Equal(t, tc.modes, [2]infrav1alpha1.StorageMode{m.Status.SourceMode, m.Status.DestinationMode},
 				"servers that start read the modes the servers run")
-			require.Equal(t, before, writes(), "the destination's servers take writes as before")
+			require.Equal(t, before, f.takingWrites(), "each server takes writes as before")
 
 			f.restart().UID = m.UID
 			_ = f.move()
-			after := f.get()
-			require.Equal(t, m.Status, after.Status, "a restarted cutover leaves the refused move alone")
+			require.Equal(t, before, f.takingWrites(), "a restarted cutover leaves each server's writes alone")
+			if tc.reason == reasonAlreadyMoved {
+				require.Equal(t, m.Status, f.get().Status, "a restarted cutover leaves the finished move alone")
+			}
 		})
 	}
+}
+
+// A refused move that the operator fixes as its message says starts when the
+// cutover runs again.
+func TestReconcileStartsARefusedMoveOnceFixed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setup, fix func(f *fixture)
+	}{
+		"with a destination server that follows no move": {setup: (*fixture).strayDestination, fix: func(f *fixture) {
+			delete(f.servers.states, destinationServers)
+		}},
+		"with the source scaled to 0": {setup: func(f *fixture) {
+			f.scale(sourceServers, 0)
+			delete(f.servers.states, sourceServers)
+		}, fix: func(f *fixture) {
+			f.scale(sourceServers, 3)
+			f.servers.states[sourceServers] = f.newServers(sourceServers, 3)
+		}},
+	} {
+		flow(t, name, func(t *testing.T) {
+			f := newFixture(t)
+			tc.setup(f)
+			_ = f.move()
+			require.Equal(t, reasonRefused, cond(f.get(), infrav1alpha1.ConditionReady).Reason)
+			tc.fix(f)
+			f.restart().UID = f.get().UID
+			require.NoError(t, f.move())
+			f.requireMoved()
+		})
+	}
+}
+
+// Source servers that wait for their first mode get it, so the move starts.
+func TestReconcileGivesWaitingSourceServersTheirFirstMode(t *testing.T) {
+	flow(t, "source servers waiting for a mode", func(t *testing.T) {
+		f := newFixture(t)
+		f.servers.starting = map[string]bool{"milo-source-0": true, "milo-source-1": true, "milo-source-2": true}
+		require.NoError(t, f.move(once(func(m *infrav1alpha1.StorageMigration) bool { return m.Status.SourceMode != "" }, func() {
+			f.servers.starting = nil
+		})))
+		f.requireMoved()
+	})
 }
 
 func TestStorageMigrationStaysWhileServersFollowIt(t *testing.T) {

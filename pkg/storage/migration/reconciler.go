@@ -273,13 +273,17 @@ func (r *StorageMigrationReconciler) Reconcile(ctx context.Context, req reconcil
 		// Servers on each side wait for a mode before they serve. Until the
 		// ReadOnly phase, the source stays read-write and the destination
 		// read-only.
-		if err := r.checkNotMoved(ctx, m); err != nil {
+		if moved, err := r.checkNotMoved(ctx, m); err != nil {
 			if !errors.Is(err, errNeedsOperator) {
 				return reconcile.Result{}, err
 			}
+			reason := reasonRefused
+			if moved {
+				reason = reasonAlreadyMoved
+			}
 			klog.ErrorS(err, "The storage migration needs an operator", "storageMigration", req.NamespacedName)
 			return reconcile.Result{}, errors.Join(reconcile.TerminalError(err),
-				r.setCondition(ctx, req.NamespacedName, infrav1alpha1.ConditionReady, metav1.ConditionFalse, reasonAlreadyMoved, err.Error()))
+				r.setCondition(ctx, req.NamespacedName, infrav1alpha1.ConditionReady, metav1.ConditionFalse, reason, err.Error()))
 		}
 		klog.InfoS("Setting the starting storage modes", "storageMigration", req.NamespacedName)
 		return next, r.updateStatus(ctx, req.NamespacedName, func(m *infrav1alpha1.StorageMigration) {
@@ -371,44 +375,104 @@ func (r *StorageMigrationReconciler) Reconcile(ctx context.Context, req reconcil
 }
 
 // reasonAlreadyMoved marks a StorageMigration created after its move had
-// finished, which the cutover leaves alone.
-const reasonAlreadyMoved = "AlreadyMoved"
+// finished, which the cutover leaves alone, and reasonRefused one the cutover
+// refused to start, which it checks again when it runs again.
+const (
+	reasonAlreadyMoved = "AlreadyMoved"
+	reasonRefused      = "Refused"
+)
 
-// checkNotMoved fails unless the source's servers run and none of the
-// destination's takes writes, as before any move. Setting the starting modes
+// checkNotMoved fails unless the servers run as before any move: no ready
+// destination server takes writes, the Services don't point at the
+// destination, and the source has ready servers, or has replicas waiting for
+// their first mode while the destination has none. Setting the starting modes
 // on a recreated move that had finished would make its live storage read-only
 // and let its retired one take writes. Servers keep the mode they have while a
-// StorageMigration gives none but can't start without one, so when the
-// destination is live it records the modes the servers run.
-func (r *StorageMigrationReconciler) checkNotMoved(ctx context.Context, m *infrav1alpha1.StorageMigration) error {
+// StorageMigration gives none but can't start without one, so when only
+// destination servers that follow this move take writes, it records the modes
+// the servers run, with the AlreadyMoved condition in the same write, and
+// reports moved. It changes nothing otherwise.
+func (r *StorageMigrationReconciler) checkNotMoved(ctx context.Context, m *infrav1alpha1.StorageMigration) (moved bool, err error) {
 	// Only ready servers take requests, and one that isn't ready may wait for
 	// the modes this sets before it can start.
-	destination, err := r.Servers.Serving(ctx, deploymentKey(m, m.Spec.Destination))
-	if err != nil {
-		return err
+	ready := func(deployment types.NamespacedName) ([]Serving, error) {
+		servers, err := r.Servers.Serving(ctx, deployment)
+		if err != nil {
+			return nil, err
+		}
+		var ready []Serving
+		for _, s := range servers {
+			if !s.Ready {
+				continue
+			}
+			if s.Err != nil {
+				return nil, fmt.Errorf("server %s: %w", s.Name, s.Err)
+			}
+			ready = append(ready, s)
+		}
+		return ready, nil
 	}
-	for _, s := range destination {
-		if s.Ready && s.Err != nil {
-			return fmt.Errorf("destination server %s: %w", s.Name, s.Err)
+	destination, err := ready(deploymentKey(m, m.Spec.Destination))
+	if err != nil {
+		return false, err
+	}
+	source, err := ready(deploymentKey(m, m.Spec.Source))
+	if err != nil {
+		return false, err
+	}
+	// A server that follows this move is ready only once it had a mode from
+	// it, so only such a server shows the move happened.
+	follows := func(s Serving) bool { return s.Migration == client.ObjectKeyFromObject(m).String() }
+	writing := func(servers []Serving, match func(Serving) bool) string {
+		for _, s := range servers {
+			if s.Writes && match(s) {
+				return s.Name
+			}
 		}
-		if !s.Ready || !s.Writes {
-			continue
-		}
-		if err := r.updateStatus(ctx, client.ObjectKeyFromObject(m), func(m *infrav1alpha1.StorageMigration) {
+		return ""
+	}
+	stray := writing(destination, func(s Serving) bool { return !follows(s) })
+	destinationWriting, sourceWriting := writing(destination, follows), writing(source, func(Serving) bool { return true })
+	switch {
+	case stray != "":
+		return false, needsOperator("destination server %s takes writes but doesn't follow this move, so the move can't tell whether it happened; the modes stay unset. "+
+			"Scale down the destination's servers that don't follow it, then run the cutover again", stray)
+	case destinationWriting != "" && sourceWriting != "":
+		return false, needsOperator("destination server %s and source server %s both take writes, so the move can't tell which storage is live; the modes stay unset. "+
+			"Scale down the side that shouldn't serve, then run the cutover again", destinationWriting, sourceWriting)
+	case destinationWriting != "":
+		err := needsOperator("destination server %s already takes writes and no source server does, so this move already happened; the servers keep their modes, the destination read-write and the source read-only. "+
+			"To go back, create a StorageMigration the other way", destinationWriting)
+		if werr := r.updateStatus(ctx, client.ObjectKeyFromObject(m), func(m *infrav1alpha1.StorageMigration) {
 			m.Status.SourceMode, m.Status.DestinationMode = infrav1alpha1.StorageModeReadOnly, infrav1alpha1.StorageModeReadWrite
-		}); err != nil {
-			return err
+			meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{
+				Type: infrav1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: reasonAlreadyMoved, Message: err.Error(), ObservedGeneration: m.Generation,
+			})
+		}); werr != nil {
+			return false, werr
 		}
-		return needsOperator("destination server %s already takes writes, so this move already happened; the servers keep their modes, the destination read-write and the source read-only. To go back, create a StorageMigration the other way", s.Name)
+		return true, err
 	}
-	source, err := r.Servers.Serving(ctx, deploymentKey(m, m.Spec.Source))
+	if moved, err := r.servicesMoved(ctx, m); err != nil {
+		return false, err
+	} else if moved {
+		return false, needsOperator("the Services point at the destination's servers, so clients may have seen its revisions and a move may already have happened; the modes stay unset. " +
+			"If a move to it finished, go back with a StorageMigration the other way")
+	}
+	if len(source) > 0 {
+		return false, nil
+	}
+	sourceDeployment, destinationDeployment, err := r.deployments(ctx, m)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if !slices.ContainsFunc(source, func(s Serving) bool { return s.Ready && s.Err == nil }) {
-		return needsOperator("the source Deployment %s has no ready servers, so there is nothing to move from. Scale it up, or, if a move from it already finished, go back with a StorageMigration the other way", m.Spec.Source.DeploymentRef.Name)
+	if ptr.Deref(sourceDeployment.Spec.Replicas, 1) > 0 && ptr.Deref(destinationDeployment.Spec.Replicas, 1) == 0 {
+		// The source's servers wait for their first mode, and the destination
+		// has no server to be live.
+		return false, nil
 	}
-	return nil
+	return false, needsOperator("no server of the source Deployment %s is ready and none of the destination's takes writes, so there is nothing to move from. "+
+		"If no move from it finished, scale it up and run the cutover again; if one did, go back with a StorageMigration the other way", sourceDeployment.Name)
 }
 
 // fail marks condition failed for an operator, and stops retrying.
