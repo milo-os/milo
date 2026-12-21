@@ -10,6 +10,6 @@ func NewCommand() *cobra.Command {
 		Use:   "cutover",
 		Short: "Move the API server's objects between etcd and CockroachDB",
 	}
-	cmd.AddCommand(newRunCommand(), newRaiseRevisionCommand(), newImportCommand(), newCompareCommand(), newResetCockroachDBCommand())
+	cmd.AddCommand(newRunCommand(), newRaiseRevisionCommand(), newImportCommand(), newCompareCommand(), newResetCockroachDBCommand(), newRetireCommand())
 	return cmd
 }

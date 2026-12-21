@@ -336,6 +336,10 @@ func checkProjectStorageIdleTimeout(d time.Duration) error {
 // run runs the API server, keeping its resources where storageConfig says.
 func run(ctx context.Context, opts options.CompletedOptions, storageConfig storageOptions) error {
 	klog.Infof("Version: %+v", version.Get())
+	encryptionConfig, err := storagemode.EncryptionConfigHash(opts.Etcd.EncryptionProviderConfigFilepath, opts.Etcd.EncryptionProviderConfigAutomaticReload)
+	if err != nil {
+		return err
+	}
 	storagemode.SetServerInfo(storagemode.ServerInfo{
 		Version:               version.Get().GitVersion,
 		EtcdPrefix:            opts.Etcd.StorageConfig.Prefix,
@@ -343,6 +347,7 @@ func run(ctx context.Context, opts options.CompletedOptions, storageConfig stora
 		Migration:             storageConfig.migration,
 		ShutdownDelay:         opts.GenericServerRunOptions.ShutdownDelayDuration,
 		WatchTerminationGrace: opts.GenericServerRunOptions.ShutdownWatchTerminationGracePeriod,
+		EncryptionConfig:      encryptionConfig,
 	})
 
 	klog.InfoS("Golang settings", "GOGC", os.Getenv("GOGC"), "GOMAXPROCS", os.Getenv("GOMAXPROCS"), "GOTRACEBACK", os.Getenv("GOTRACEBACK"))

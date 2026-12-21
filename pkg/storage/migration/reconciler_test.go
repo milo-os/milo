@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -33,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"go.miloapis.com/milo/internal/apiserver/storage/storagemode"
 	infrav1alpha1 "go.miloapis.com/milo/pkg/apis/infrastructure/v1alpha1"
 	"go.miloapis.com/milo/pkg/storage/cockroach"
 )
@@ -63,8 +65,12 @@ var (
 // fakeStores is a source at revision rev, which moves by step at each read,
 // and a destination that holds what was imported.
 type fakeStores struct {
-	ids                                                StorageIDs
-	rev, step, floor                                   int64
+	ids              StorageIDs
+	rev, step, floor int64
+	// destinationRev is the destination's highest revision above the floor.
+	destinationRev int64
+	// passes counts PassDestination's raises.
+	passes                                             int
 	imports, resets, finishes                          int
 	diffs                                              []Difference
 	changes                                            []string
@@ -102,6 +108,13 @@ func (s *fakeStores) Reset(context.Context, StorageIDs) error {
 func (s *fakeStores) SourceChanges(context.Context) ([]string, error) {
 	time.Sleep(s.changesTake)
 	return s.changes, nil
+}
+
+func (s *fakeStores) PassDestination(context.Context) error {
+	s.called("pass destination")
+	s.passes++
+	s.rev = max(s.rev, max(s.destinationRev, s.floor)+1)
+	return nil
 }
 
 func (s *fakeStores) SourceRevision(context.Context, LeaseCut) (int64, error) {
@@ -171,23 +184,53 @@ type fakeServers struct {
 	// held are the servers that don't follow their modes, each for as many
 	// steps as it maps to, or for good at -1.
 	held map[string]int
+	// starting are the servers that aren't ready and don't answer, as one
+	// does while it waits for a mode to start with.
+	starting map[string]bool
+	// stopping are the scaled-down destination's servers, which still listen
+	// for as many steps as stoppingSteps, as through their shutdown delay.
+	stopping      []string
+	stoppingSteps int
+	// lingering is a source server from before that is shutting down and
+	// refuses connections, for as many steps as lingeringSteps. It isn't
+	// ready, so the Services don't route to it.
+	lingering      string
+	lingeringSteps int
 }
 
-func (s *fakeServers) States(_ context.Context, d types.NamespacedName) ([]ServerState, error) {
+func (s *fakeServers) States(ctx context.Context, d types.NamespacedName) ([]ServerState, error) {
+	if d.Name == sourceServers && s.lingering != "" {
+		return nil, fmt.Errorf("pod %s: read the metrics: connection refused", s.lingering)
+	}
+	return s.ReadyStates(ctx, d)
+}
+
+func (s *fakeServers) ReadyStates(_ context.Context, d types.NamespacedName) ([]ServerState, error) {
 	if d.Name == s.silent && len(s.states[d.Name]) > 0 {
 		return nil, errors.New("read the metrics: context deadline exceeded")
 	}
 	return slices.Clone(s.states[d.Name]), nil
 }
 
-func (s *fakeServers) ReadyStates(ctx context.Context, d types.NamespacedName) ([]ServerState, error) {
-	return s.States(ctx, d)
+func (s *fakeServers) Serving(_ context.Context, d types.NamespacedName) ([]Serving, error) {
+	var serving []Serving
+	for _, state := range s.states[d.Name] {
+		server := Serving{Name: state.Name, Migration: state.Migration, Writes: state.Migration == "" || !state.ReadOnly, Ready: !s.starting[state.Name]}
+		if d.Name == s.silent || s.starting[state.Name] {
+			server = Serving{Name: state.Name, Ready: server.Ready, Err: errors.New("read the metrics: context deadline exceeded")}
+		}
+		serving = append(serving, server)
+	}
+	return serving, nil
 }
 
 func (s *fakeServers) Listening(_ context.Context, d types.NamespacedName) ([]string, error) {
 	var names []string
 	for _, state := range s.states[d.Name] {
 		names = append(names, state.Name)
+	}
+	if d.Name == destinationServers {
+		names = append(names, s.stopping...)
 	}
 	return names, nil
 }
@@ -383,7 +426,7 @@ func (f *fixture) newServers(deployment string, n int) []ServerState {
 		states[i] = ServerState{
 			Name: fmt.Sprintf("%s-%d", deployment, i), ReadOnly: true, WritesStopped: true, LeaseWritesStopped: true,
 			Version: "v1", EtcdPrefix: "/datum-core", Storage: f.engines[deployment], StorageID: storageID(f.engines[deployment]),
-			Migration: key.String(), ShutdownDelay: 10 * time.Second, WatchTerminationGrace: 15 * time.Second,
+			Migration: key.String(), ShutdownDelay: 10 * time.Second, WatchTerminationGrace: 15 * time.Second, EncryptionConfig: "sha256:aa",
 		}
 	}
 	return states
@@ -499,17 +542,40 @@ func (f *fixture) play() {
 			f.servers.held[name]--
 		}
 	}
+	if f.servers.stoppingSteps--; f.servers.stoppingSteps <= 0 {
+		f.servers.stopping = nil
+	}
+	if f.servers.lingeringSteps--; f.servers.lingeringSteps <= 0 {
+		f.servers.lingering = ""
+	}
 	if f.replicas(sourceServers) == 0 {
 		if _, listening := f.servers.states[sourceServers]; listening {
 			delete(f.servers.states, sourceServers)
 			f.sourceExiting = time.Now()
+			s := f.deployment(sourceServers)
+			s.Status = appsv1.DeploymentStatus{ObservedGeneration: s.Generation}
+			require.NoError(f.t, f.client.Status().Update(f.t.Context(), s))
 		} else if time.Since(f.sourceExiting) >= 15*time.Second {
 			f.stopPods(sourceServers)
+		}
+	} else if s := f.deployment(sourceServers); len(f.servers.states[sourceServers]) == 0 && s.Status.ReadyReplicas == 0 {
+		// A source scaled back up, as a move going back does it, starts again.
+		n := ptr.Deref(s.Spec.Replicas, 1)
+		s.Status = appsv1.DeploymentStatus{ObservedGeneration: s.Generation, Replicas: n, UpdatedReplicas: n, ReadyReplicas: n}
+		require.NoError(f.t, f.client.Status().Update(f.t.Context(), s))
+		f.servers.states[sourceServers] = f.newServers(sourceServers, int(n))
+		for _, pod := range pods(sourceServers, n) {
+			pod.Name += "-again"
+			require.NoError(f.t, f.client.Create(f.t.Context(), pod))
 		}
 	}
 	d := f.deployment(destinationServers)
 	switch n := ptr.Deref(d.Spec.Replicas, 1); {
 	case n == 0 && d.Status.ReadyReplicas > 0:
+		for _, s := range f.servers.states[destinationServers] {
+			f.servers.stopping = append(f.servers.stopping, s.Name)
+		}
+		f.servers.stoppingSteps = 3
 		delete(f.servers.states, destinationServers)
 		f.stopPods(destinationServers)
 		d.Status = appsv1.DeploymentStatus{ObservedGeneration: d.Generation}
@@ -637,7 +703,10 @@ func (f *fixture) checkStatusWrite(stored, written *infrav1alpha1.StorageMigrati
 	case !allows(was.SourceMode) && allows(now.SourceMode) &&
 		!(answered(destinationServers, leaseWritesStopped) || !allows(was.DestinationMode) && all(f.servers.states[destinationServers], leaseWritesStopped)):
 		f.violate("the source got Lease writes while a destination server may take them")
-	case was.SourceMode != infrav1alpha1.StorageModeReadOnly && now.SourceMode == infrav1alpha1.StorageModeReadOnly &&
+	case goingBack(stored) && was.SourceMode != infrav1alpha1.StorageModeReadWrite && now.SourceMode == infrav1alpha1.StorageModeReadWrite &&
+		(len(f.servers.states[destinationServers]) > 0 || len(f.servers.stopping) > 0):
+		f.violate("going back, the source took writes while a destination server still listened")
+	case was.SourceMode != "" && was.SourceMode != infrav1alpha1.StorageModeReadOnly && now.SourceMode == infrav1alpha1.StorageModeReadOnly &&
 		time.Since(cond(stored, string(infrav1alpha1.PhaseReadOnly)).LastTransitionTime.Time) < watchHold:
 		f.violate("Switch stopped the source's Lease writes before its watches' hold")
 	}
@@ -647,6 +716,9 @@ func (f *fixture) checkStatusWrite(stored, written *infrav1alpha1.StorageMigrati
 // Services and starts the destination, Switch points the Services at it once
 // Leases moved, Drain stops the source once the Services route to the
 // destination, an abort after Start undoes those, and Preflight suspends Flux.
+// Going back starts the source again, points the Services at it only once
+// each of its servers takes Lease writes, and stops the destination once the
+// Services route to the source.
 func (f *fixture) checkPatch(obj client.Object) {
 	m := f.get()
 	next, _ := nextPhase(m)
@@ -656,17 +728,21 @@ func (f *fixture) checkPatch(obj client.Object) {
 	switch o := obj.(type) {
 	case *appsv1.Deployment:
 		n := ptr.Deref(o.Spec.Replicas, 1)
-		ok = o.Name == destinationServers && (n > 0 && starting || n == 0 && undoing) ||
-			o.Name == sourceServers && n == 0 && next == infrav1alpha1.PhaseDrain && f.routed()
+		ok = o.Name == destinationServers && (n > 0 && starting || n == 0 && undoing && (!goingBack(m) || f.routedTo(sourceServers))) ||
+			o.Name == sourceServers && n == 0 && next == infrav1alpha1.PhaseDrain && f.routed() ||
+			o.Name == sourceServers && n == m.Status.SourceReplicas && undoing && goingBack(m)
 	case *corev1.Service:
 		switch {
 		case maps.Equal(o.Spec.Selector, serverLabels[sourceServers]):
-			ok = starting || undoing
+			ok = starting || undoing && (!goingBack(m) || len(f.servers.states[sourceServers]) > 0 &&
+				all(f.servers.states[sourceServers], func(s ServerState) bool { return s.ModeChange >= m.Status.ModeChange && s.LeaseWrites }))
 		case maps.Equal(o.Spec.Selector, serverLabels[destinationServers]):
 			ok = isTrue(m, infrav1alpha1.ConditionLeasesMoved) && isTrue(m, infrav1alpha1.ConditionServicesMoved)
 		}
 	case *unstructured.Unstructured:
 		ok = next == infrav1alpha1.PhasePreflight
+	case *infrav1alpha1.StorageMigration:
+		ok = slices.Contains(o.Finalizers, infrav1alpha1.FollowedByServersFinalizer) && reflect.DeepEqual(o.Spec, m.Spec)
 	}
 	if !ok {
 		f.violate("%T %s patched at %s", obj, obj.GetName(), next)
@@ -686,6 +762,10 @@ func (f *fixture) checkCall(call string) {
 		f.violate("the Leases were synced before every source server stopped Lease writes")
 	case call == "sync back" && !all(f.servers.states[destinationServers], leaseWritesStopped):
 		f.violate("the Leases were synced back before every destination server stopped Lease writes")
+	case call == "pass destination" && !all(f.servers.states[destinationServers], leaseWritesStopped):
+		f.violate("the source's revision was raised before every destination server stopped Lease writes")
+	case call == "sync back" && goingBack(m) && f.stores.rev <= max(f.stores.destinationRev, f.stores.floor):
+		f.violate("going back, the Leases were synced back before the source passed the destination's revision")
 	case call == "finish" && f.sourcePodsLeft() > 0:
 		f.violate("Finish ran with source servers left")
 	}
@@ -693,11 +773,15 @@ func (f *fixture) checkCall(call string) {
 
 // routed reports whether every Service's EndpointSlice lists a destination
 // server.
-func (f *fixture) routed() bool {
+func (f *fixture) routed() bool { return f.routedTo(destinationServers) }
+
+// routedTo reports whether every Service's EndpointSlice lists a server of
+// deployment.
+func (f *fixture) routedTo(deployment string) bool {
 	for _, name := range []string{service, passthrough} {
 		slice := &discoveryv1.EndpointSlice{}
 		if f.client.Get(f.t.Context(), types.NamespacedName{Namespace: key.Namespace, Name: name}, slice) != nil ||
-			!slices.ContainsFunc(slice.Endpoints, func(e discoveryv1.Endpoint) bool { return strings.HasPrefix(e.TargetRef.Name, destinationServers) }) {
+			!slices.ContainsFunc(slice.Endpoints, func(e discoveryv1.Endpoint) bool { return strings.HasPrefix(e.TargetRef.Name, deployment+"-") }) {
 			return false
 		}
 	}
@@ -742,6 +826,15 @@ func (f *fixture) update(change func(*infrav1alpha1.StorageMigration)) {
 	m.Generation++
 	require.NoError(f.t, f.client.Update(f.t.Context(), m))
 	f.triggered = true
+}
+
+// remove deletes the StorageMigration, taking its finalizer off first, as
+// the runbook's swap for a move back does.
+func (f *fixture) remove() {
+	m := f.get()
+	controllerutil.RemoveFinalizer(m, infrav1alpha1.FollowedByServersFinalizer)
+	require.NoError(f.t, f.client.Update(f.t.Context(), m))
+	require.NoError(f.t, f.client.Delete(f.t.Context(), m))
 }
 
 func (f *fixture) abort() { f.update(func(m *infrav1alpha1.StorageMigration) { m.Spec.Abort = true }) }
@@ -879,6 +972,12 @@ func TestReconcileMoves(t *testing.T) {
 			f.update(func(m *infrav1alpha1.StorageMigration) { m.Spec.Gates = nil })
 			require.NoError(t, f.move())
 		}},
+		"with a source server waiting for a mode": {run: func(t *testing.T, f *fixture) {
+			f.servers.starting = map[string]bool{"milo-source-2": true}
+			// The server starts once the StorageMigration gives it a mode.
+			require.NoError(t, f.move(once(func(m *infrav1alpha1.StorageMigration) bool { return m.Status.SourceMode != "" },
+				func() { f.servers.starting = nil })))
+		}},
 		"through gates": {run: func(t *testing.T, f *fixture) {
 			f.update(func(m *infrav1alpha1.StorageMigration) { m.Spec.Gates = gates })
 			for _, gate := range gates {
@@ -955,7 +1054,11 @@ func TestReconcileAborts(t *testing.T) {
 		"before Switch":                      {when: at(infrav1alpha1.PhaseSwitch)},
 		"during the Lease handoff":           {when: is(leasesMoved, metav1.ConditionUnknown)},
 		"once Leases moved":                  {when: is(leasesMoved, metav1.ConditionTrue)},
-		"while Switch commits":               {when: is(leasesMoved, metav1.ConditionTrue), act: func(f *fixture) { f.beforeStatusWrite = f.abort }},
+		"once Leases moved, with a Service pointed at the destination during the abort": {when: is(leasesMoved, metav1.ConditionTrue),
+			hooks: func(f *fixture) []hook {
+				return []hook{once(is(infrav1alpha1.ConditionAborted, metav1.ConditionUnknown), func() { f.point(passthrough, serverLabels[destinationServers]) })}
+			}},
+		"while Switch commits": {when: is(leasesMoved, metav1.ConditionTrue), act: func(f *fixture) { f.beforeStatusWrite = f.abort }},
 		"with a destination server that keeps taking Lease writes": {when: is(leasesMoved, metav1.ConditionTrue), act: func(f *fixture) {
 			for _, s := range f.servers.states[destinationServers] {
 				f.servers.held[s.Name] = -1
@@ -1217,8 +1320,16 @@ func TestReconcilePreflight(t *testing.T) {
 		"another etcd prefix":    {setup: func(f *fixture) { f.source(1).EtcdPrefix = "/registry" }, want: `etcd prefix "/registry"`},
 		"no storage reported":    {setup: func(f *fixture) { f.source(1).Storage = "" }, want: "doesn't report the storage it serves from"},
 		"mixed versions":         {setup: func(f *fixture) { f.source(1).Version = "v2" }, want: "runs version v2, and the source's v1"},
-		"swapped Deployments":    {setup: func(f *fixture) { f.source(1).Storage = "cockroachdb" }, want: "serves from cockroachdb, and this move's source is Etcd"},
-		"a long watch grace":     {setup: func(f *fixture) { f.source(1).WatchTerminationGrace = time.Minute }, want: "keeps its watches open for 1m0s"},
+		"mixed encryption configs": {setup: func(f *fixture) { f.source(1).EncryptionConfig = "sha256:bb" },
+			want: "server milo-source-1 has encryption config sha256:bb, and source server milo-source-0 has sha256:aa, so one can't read what the other encrypts"},
+		"no encryption config reported": {setup: func(f *fixture) { f.source(1).EncryptionConfig = "" }, want: "doesn't report its encryption config"},
+		"encryption configs reloaded automatically": {setup: func(f *fixture) {
+			for i := range f.servers.states[sourceServers] {
+				f.source(i).EncryptionConfig = storagemode.EncryptionConfigReloads
+			}
+		}, want: "server milo-source-0 reloads its encryption config automatically"},
+		"swapped Deployments": {setup: func(f *fixture) { f.source(1).Storage = "cockroachdb" }, want: "serves from cockroachdb, and this move's source is Etcd"},
+		"a long watch grace":  {setup: func(f *fixture) { f.source(1).WatchTerminationGrace = time.Minute }, want: "keeps its watches open for 1m0s"},
 		"a short pod grace": {setup: func(f *fixture) {
 			f.editDeployment(sourceServers, func(d *appsv1.Deployment) { d.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To[int64](20) })
 		}, want: "gives its pods 20s to stop"},
@@ -1274,7 +1385,13 @@ func TestReconcilePreflight(t *testing.T) {
 		"no revision sample": {setup: func(f *fixture) { f.r.RevisionSample = -1 }, want: "the cutover's revision sample is -1ns, and has to be positive"},
 		"a destination on another database": {setup: started(func(s *ServerState) { s.StorageID = "cockroachdb:2" }),
 			want: "reaches cockroachdb:2, and this move's destination is cockroachdb:1", condition: start},
-		"a destination below the floor":               {setup: started(func(s *ServerState) { s.RevisionFloor = 1 }), want: "started at revision floor 1, and the copy set 1500", condition: start},
+		"a destination below the floor": {setup: started(func(s *ServerState) { s.RevisionFloor = 1 }), want: "started at revision floor 1, and the copy set 1500", condition: start},
+		"a destination with another encryption config": {setup: started(func(s *ServerState) { s.EncryptionConfig = "sha256:bb" }),
+			want: "has encryption config sha256:bb, and source server milo-source-0 has sha256:aa", condition: start},
+		"a destination without encryption": {setup: started(func(s *ServerState) { s.EncryptionConfig = "none" }),
+			want: "has encryption config none, and source server milo-source-0 has sha256:aa", condition: start},
+		"a destination that reloads its encryption config": {setup: started(func(s *ServerState) { s.EncryptionConfig = storagemode.EncryptionConfigReloads }),
+			want: "reloads its encryption config automatically", condition: start},
 		"a source server closing every watch at once": {setup: func(f *fixture) { f.source(1).WatchTerminationGrace = 0 }, warns: "server milo-source-1 closes every watch at once"},
 		"a destination slow to report ready": {setup: container(func(c *corev1.Container) { c.ReadinessProbe = &corev1.Probe{InitialDelaySeconds: 10} }),
 			warns: "report ready up to 20s after they are"},
@@ -1340,8 +1457,7 @@ func TestReconcileStopsOnOutsideChanges(t *testing.T) {
 			want: "something scaled the destination Deployment milo-destination down to 0 servers"},
 		"a Service pointed back before Finish": {at: infrav1alpha1.PhaseFinish, change: func(f *fixture) { f.point(service, shared) },
 			want: "something pointed Service milo at"},
-		"admission forbidding Drain's scale":        {at: infrav1alpha1.PhaseDrain, change: func(f *fixture) { f.patchErr = forbidden("deployments") }, want: "forbidden"},
-		"the floor reached while the source drains": {at: infrav1alpha1.PhaseDrain, change: func(f *fixture) { f.stores.rev = 1500 }, want: "reached the floor 1500"},
+		"admission forbidding Drain's scale": {at: infrav1alpha1.PhaseDrain, change: func(f *fixture) { f.patchErr = forbidden("deployments") }, want: "forbidden"},
 		"a write to a storage since the copy": {at: infrav1alpha1.PhaseCheck, change: func(f *fixture) {
 			f.stores.diffs = []Difference{{Project: "p", Key: "/a", Source: 7}}
 		}, want: `project "p" key "/a"`, then: func(t *testing.T, f *fixture) {
@@ -1386,7 +1502,7 @@ func TestReconcileStopsOnOutsideChanges(t *testing.T) {
 			}},
 		"a replaced StorageMigration": {at: infrav1alpha1.PhaseStart, change: func(f *fixture) {
 			m := f.get()
-			require.NoError(f.t, f.client.Delete(f.t.Context(), m))
+			f.remove()
 			replacement := &infrav1alpha1.StorageMigration{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: "second"}, Spec: m.Spec}
 			replacement.Spec.Abort = true
 			require.NoError(f.t, f.client.Create(f.t.Context(), replacement))
@@ -1396,7 +1512,7 @@ func TestReconcileStopsOnOutsideChanges(t *testing.T) {
 			require.Empty(t, f.get().Status.Conditions)
 			require.Zero(t, f.stores.resets)
 
-			require.NoError(t, f.client.Delete(t.Context(), f.get()))
+			f.remove()
 			_, err := f.restart().Reconcile(t.Context(), request)
 			require.NoError(t, err)
 			require.ErrorContains(t, f.stopped[1], "not found")
@@ -1418,6 +1534,78 @@ func TestReconcileStopsOnOutsideChanges(t *testing.T) {
 	}
 }
 
+// A Drain whose source reaches the floor while its servers stop goes back to
+// the source rather than hold writes for good, running Switch and Drain the
+// other way, with the source's revision raised past every one the destination
+// gave out. checkCall, checkPatch and checkStatusWrite hold it to their order.
+func TestReconcileGoesBackWhenDrainPassesTheFloor(t *testing.T) {
+	for name, tc := range map[string]struct {
+		// destinationRev is the destination's highest revision, from Lease
+		// writes, when Drain fails.
+		destinationRev int64
+		// want is the source's revision once the move went back.
+		want int64
+	}{
+		"with the source past the destination": {want: 1501},
+		"with the destination ahead":           {destinationRev: 1600, want: 1601},
+	} {
+		flow(t, name, func(t *testing.T) {
+			f := newFixture(t)
+			restarted := func(m *infrav1alpha1.StorageMigration) bool {
+				return goingBack(m) && len(f.servers.states[sourceServers]) > 0
+			}
+			movedWhileLingering := false
+			require.NoError(t, f.move(once(at(infrav1alpha1.PhaseDrain), func() {
+				f.stores.rev, f.stores.destinationRev = 1501, tc.destinationRev
+			}), once(restarted, func() {
+				// One restarted source server is slow to follow its modes, and
+				// one from before Drain is still shutting down.
+				f.servers.held[f.source(0).Name] = 4
+				f.servers.lingering, f.servers.lingeringSteps = sourceServers+"-old", 40
+			}), once(func(m *infrav1alpha1.StorageMigration) bool { return goingBack(m) && f.routedTo(sourceServers) }, func() {
+				movedWhileLingering = f.servers.lingering != ""
+			})))
+			m := f.get()
+			drain := cond(m, string(infrav1alpha1.PhaseDrain))
+			require.Equal(t, [2]string{string(metav1.ConditionFalse), reasonFloorPassed}, [2]string{string(drain.Status), drain.Reason})
+			require.Contains(t, drain.Message, "reached the floor 1500")
+			f.requireAborted(reasonFloorPassed, "reached the floor while its servers stopped, so the move went back to the source")
+			require.Equal(t, int32(3), f.replicas(sourceServers))
+			require.Nil(t, cond(m, string(infrav1alpha1.PhaseAllowWrites)))
+			require.Equal(t, tc.want, f.stores.rev)
+			require.Positive(t, f.stores.passes)
+			require.True(t, movedWhileLingering, "the Services waited for a source server that isn't ready")
+		})
+	}
+}
+
+// Switch times out only after the watch hold it always contains plus
+// StartTimeout, and not at all once Leases moved, when an abort could be
+// refused with writes held and the handoff's deadline bounds it instead.
+func TestTimedOutSwitch(t *testing.T) {
+	r := &StorageMigrationReconciler{SourceWatchHold: watchHold}
+	for name, tc := range map[string]struct {
+		running     time.Duration
+		leasesMoved bool
+		want        infrav1alpha1.StorageMigrationPhase
+	}{
+		"within the watch hold and StartTimeout": {running: 65 * time.Second},
+		"past them":                              {running: 71 * time.Second, want: infrav1alpha1.PhaseSwitch},
+		"past them once Leases moved":            {running: 5 * time.Minute, leasesMoved: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &infrav1alpha1.StorageMigration{}
+			m.Spec.StartTimeout.Duration = time.Minute
+			meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{Type: string(infrav1alpha1.PhaseSwitch), Status: metav1.ConditionUnknown, Reason: "Running"})
+			cond(m, string(infrav1alpha1.PhaseSwitch)).LastTransitionTime = metav1.NewTime(time.Now().Add(-tc.running))
+			if tc.leasesMoved {
+				meta.SetStatusCondition(&m.Status.Conditions, metav1.Condition{Type: infrav1alpha1.ConditionLeasesMoved, Status: metav1.ConditionTrue, Reason: "Synced"})
+			}
+			require.Equal(t, tc.want, r.timedOut(m))
+		})
+	}
+}
+
 // Retries after errors back off no further than maxRetryBackoff, however many
 // fail in a row.
 func TestRetryBackoffIsCapped(t *testing.T) {
@@ -1427,4 +1615,225 @@ func TestRetryBackoffIsCapped(t *testing.T) {
 		wait = limiter.When(request)
 	}
 	require.Equal(t, maxRetryBackoff, wait)
+}
+
+// takingWrites lists, per side, which servers take writes.
+func (f *fixture) takingWrites() map[string][]bool {
+	w := map[string][]bool{}
+	for _, d := range []string{sourceServers, destinationServers} {
+		for _, s := range f.servers.states[d] {
+			w[d] = append(w[d], s.Migration == "" || !s.ReadOnly)
+		}
+	}
+	return w
+}
+
+// recreate replaces the StorageMigration with one of the same spec and no
+// status, and a cutover that runs it.
+func (f *fixture) recreate() {
+	m := f.get()
+	f.remove()
+	require.NoError(f.t, f.client.Create(f.t.Context(), &infrav1alpha1.StorageMigration{
+		ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: "second"}, Spec: m.Spec}))
+	f.restart().UID = "second"
+}
+
+// strayDestination adds a ready destination server that follows no move, to
+// a source whose servers take writes.
+func (f *fixture) strayDestination() {
+	for i := range f.servers.states[sourceServers] {
+		f.source(i).ReadOnly = false
+	}
+	f.servers.states[destinationServers] = f.newServers(destinationServers, 1)
+	f.servers.states[destinationServers][0].Migration = ""
+}
+
+func TestReconcileRefusesAMoveThatFinished(t *testing.T) {
+	live := [2]infrav1alpha1.StorageMode{infrav1alpha1.StorageModeReadOnly, infrav1alpha1.StorageModeReadWrite}
+	for name, tc := range map[string]struct {
+		setup  func(f *fixture)
+		reason string
+		want   string
+		// modes are the source's and destination's modes the refusal leaves.
+		modes [2]infrav1alpha1.StorageMode
+	}{
+		"recreated after it finished": {setup: func(f *fixture) {
+			require.NoError(f.t, f.move())
+			f.requireMoved()
+			f.recreate()
+		}, reason: reasonAlreadyMoved, want: "destination server milo-destination-0 already takes writes", modes: live},
+		"recreated after it finished and its source came back waiting for a mode": {setup: func(f *fixture) {
+			require.NoError(f.t, f.move())
+			f.recreate()
+			f.scale(sourceServers, 3)
+			f.servers.states[sourceServers] = f.newServers(sourceServers, 3)
+			f.servers.starting = map[string]bool{"milo-source-0": true, "milo-source-1": true, "milo-source-2": true}
+		}, reason: reasonAlreadyMoved, want: "destination server milo-destination-0 already takes writes", modes: live},
+		"recreated after it finished, with a destination server waiting for a mode": {setup: func(f *fixture) {
+			require.NoError(f.t, f.move())
+			f.recreate()
+			f.servers.starting = map[string]bool{"milo-destination-0": true}
+		}, reason: reasonAlreadyMoved, want: "destination server milo-destination-1 already takes writes", modes: live},
+		"recreated after it finished, with the response to its modes lost": {setup: func(f *fixture) {
+			require.NoError(f.t, f.move())
+			f.recreate()
+			f.lose = loseEachKindOnce()
+		}, reason: reasonAlreadyMoved, want: "destination server milo-destination-0 already takes writes", modes: live},
+		"recreated after it finished, with every destination server waiting for a mode": {setup: func(f *fixture) {
+			require.NoError(f.t, f.move())
+			f.recreate()
+			f.scale(sourceServers, 3)
+			f.servers.states[sourceServers] = f.newServers(sourceServers, 3)
+			f.servers.starting = map[string]bool{"milo-destination-0": true, "milo-destination-1": true, "milo-destination-2": true}
+		}, reason: reasonRefused, want: "the Services point at the destination's servers"},
+		"with a destination server that follows no move": {setup: (*fixture).strayDestination,
+			reason: reasonRefused, want: "destination server milo-destination-0 takes writes but doesn't follow this move"},
+		"with a destination server that follows no move while the source waits for a mode": {setup: func(f *fixture) {
+			f.strayDestination()
+			f.servers.starting = map[string]bool{"milo-source-0": true, "milo-source-1": true, "milo-source-2": true}
+		}, reason: reasonRefused, want: "destination server milo-destination-0 takes writes but doesn't follow this move"},
+		"with both sides taking writes": {setup: func(f *fixture) {
+			f.strayDestination()
+			f.servers.states[destinationServers][0].Migration = key.String()
+			f.servers.states[destinationServers][0].ReadOnly = false
+		}, reason: reasonRefused, want: "destination server milo-destination-0 and source server milo-source-0 both take writes"},
+		"with no server on either side": {setup: func(f *fixture) {
+			f.scale(sourceServers, 0)
+			delete(f.servers.states, sourceServers)
+		}, reason: reasonRefused, want: "no server of the source Deployment milo-source is ready"},
+	} {
+		flow(t, name, func(t *testing.T) {
+			f := newFixture(t)
+			tc.setup(f)
+			before := f.takingWrites()
+			_ = f.move()
+			m := f.get()
+			ready := cond(m, infrav1alpha1.ConditionReady)
+			require.NotNil(t, ready)
+			require.Equal(t, metav1.ConditionFalse, ready.Status)
+			require.Equal(t, tc.reason, ready.Reason)
+			require.Contains(t, ready.Message, tc.want)
+			require.Equal(t, tc.modes, [2]infrav1alpha1.StorageMode{m.Status.SourceMode, m.Status.DestinationMode},
+				"servers that start read the modes the servers run")
+			require.Equal(t, before, f.takingWrites(), "each server takes writes as before")
+
+			f.restart().UID = m.UID
+			_ = f.move()
+			require.Equal(t, before, f.takingWrites(), "a restarted cutover leaves each server's writes alone")
+			if tc.reason == reasonAlreadyMoved {
+				require.Equal(t, m.Status, f.get().Status, "a restarted cutover leaves the finished move alone")
+			}
+		})
+	}
+}
+
+// A refused move that the operator fixes as its message says starts when the
+// cutover runs again.
+func TestReconcileStartsARefusedMoveOnceFixed(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setup, fix func(f *fixture)
+	}{
+		"with a destination server that follows no move": {setup: (*fixture).strayDestination, fix: func(f *fixture) {
+			delete(f.servers.states, destinationServers)
+		}},
+		"with the source scaled to 0": {setup: func(f *fixture) {
+			f.scale(sourceServers, 0)
+			delete(f.servers.states, sourceServers)
+		}, fix: func(f *fixture) {
+			f.scale(sourceServers, 3)
+			f.servers.states[sourceServers] = f.newServers(sourceServers, 3)
+		}},
+	} {
+		flow(t, name, func(t *testing.T) {
+			f := newFixture(t)
+			tc.setup(f)
+			_ = f.move()
+			require.Equal(t, reasonRefused, cond(f.get(), infrav1alpha1.ConditionReady).Reason)
+			tc.fix(f)
+			f.restart().UID = f.get().UID
+			require.NoError(t, f.move())
+			f.requireMoved()
+		})
+	}
+}
+
+// ReadOnly waits for a source server that is shutting down, which may still
+// finish a write it took, before Copy records the revision.
+func TestReconcileReadOnlyWaitsForSourceServersShuttingDown(t *testing.T) {
+	flow(t, "a source server shutting down during ReadOnly", func(t *testing.T) {
+		f := newFixture(t)
+		recordedWhileLingering := false
+		require.NoError(t, f.move(once(at(infrav1alpha1.PhaseReadOnly), func() {
+			f.servers.lingering, f.servers.lingeringSteps = sourceServers+"-old", 10
+		}), once(func(m *infrav1alpha1.StorageMigration) bool { return m.Status.Revision != 0 }, func() {
+			recordedWhileLingering = f.servers.lingering != ""
+		})))
+		f.requireMoved()
+		require.False(t, recordedWhileLingering, "Copy recorded the revision while a source server shut down")
+	})
+}
+
+// Source servers that wait for their first mode get it, so the move starts.
+func TestReconcileGivesWaitingSourceServersTheirFirstMode(t *testing.T) {
+	flow(t, "source servers waiting for a mode", func(t *testing.T) {
+		f := newFixture(t)
+		f.servers.starting = map[string]bool{"milo-source-0": true, "milo-source-1": true, "milo-source-2": true}
+		require.NoError(t, f.move(once(func(m *infrav1alpha1.StorageMigration) bool { return m.Status.SourceMode != "" }, func() {
+			f.servers.starting = nil
+		})))
+		f.requireMoved()
+	})
+}
+
+func TestStorageMigrationStaysWhileServersFollowIt(t *testing.T) {
+	flow(t, "deleted after the move", func(t *testing.T) {
+		f := newFixture(t)
+		require.NoError(t, f.move())
+		f.requireMoved()
+		require.Contains(t, f.get().Finalizers, infrav1alpha1.FollowedByServersFinalizer)
+
+		require.NoError(t, f.client.Delete(t.Context(), f.get()))
+		require.NotNil(t, f.get().DeletionTimestamp, "the finalizer keeps a deleted StorageMigration")
+		_, err := f.restart().Reconcile(t.Context(), request)
+		require.NoError(t, err)
+		require.Len(t, f.stopped, 1)
+		require.ErrorContains(t, f.stopped[0], "is being deleted")
+	})
+}
+
+func TestRetire(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setup func(f *fixture)
+		// want is the error, or "" when the StorageMigration is deleted.
+		want string
+	}{
+		"while destination servers follow the move": {want: "StorageMigration ns/m stays, since servers milo-destination-0, milo-destination-1, milo-destination-2 still follow it"},
+		"once its servers follow none": {setup: func(f *fixture) {
+			for i := range f.servers.states[destinationServers] {
+				f.servers.states[destinationServers][i].Migration = ""
+			}
+		}},
+		"while a server's metrics don't answer": {setup: func(f *fixture) { f.servers.silent = destinationServers },
+			want: "couldn't read server milo-destination-0 of Deployment milo-destination, so StorageMigration ns/m stays"},
+	} {
+		flow(t, name, func(t *testing.T) {
+			f := newFixture(t)
+			require.NoError(t, f.move())
+			f.requireMoved()
+			if tc.setup != nil {
+				tc.setup(f)
+			}
+			_, err := Retire(t.Context(), f.client, f.servers, key)
+			if tc.want != "" {
+				require.ErrorContains(t, err, tc.want)
+				require.Contains(t, f.get().Finalizers, infrav1alpha1.FollowedByServersFinalizer, "the StorageMigration stays")
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, apierrors.IsNotFound(f.client.Get(t.Context(), key, &infrav1alpha1.StorageMigration{})))
+			done, err := Retire(t.Context(), f.client, f.servers, key)
+			require.NoError(t, err)
+			require.Contains(t, done, "already gone")
+		})
+	}
 }

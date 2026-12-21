@@ -4,8 +4,11 @@ package storagemode
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net/http"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -77,11 +80,11 @@ var kinds = [...]struct {
 var infoMetric = k8smetrics.NewGaugeVec(&k8smetrics.GaugeOpts{
 	Name: "milo_storage_info",
 	Help: "1, labelled with the API server's version, the etcd prefix it keeps shared resources under, " +
-		"the storage engine it serves from, the storage migration it follows, and how long it waits " +
-		"before it stops listening and for its watches to close once it shuts down. A storage migration " +
-		"checks these before it holds writes.",
+		"the storage engine it serves from, the storage migration it follows, how long it waits " +
+		"before it stops listening and for its watches to close once it shuts down, and the hash of " +
+		"its encryption config, none, or reloads when it reloads the config automatically. A storage migration checks these before it holds writes.",
 	StabilityLevel: k8smetrics.ALPHA,
-}, []string{"version", "etcd_prefix", "storage", "migration", "shutdown_delay", "watch_termination_grace"})
+}, []string{"version", "etcd_prefix", "storage", "migration", "shutdown_delay", "watch_termination_grace", "encryption_config"})
 
 var identityMetric = k8smetrics.NewGaugeVec(&k8smetrics.GaugeOpts{
 	Name: "milo_storage_identity",
@@ -113,12 +116,43 @@ type ServerInfo struct {
 	// ShutdownDelay is how long a server that shuts down keeps listening,
 	// and WatchTerminationGrace how long it then gives its watches to close.
 	ShutdownDelay, WatchTerminationGrace time.Duration
+	// EncryptionConfig is the hash EncryptionConfigHash gives the server's
+	// encryption config, or "none".
+	EncryptionConfig string
+}
+
+// EncryptionConfigReloads is the encryption config a server reports when it
+// reloads its config automatically, since a hash taken when it starts may not
+// be the config it uses later.
+const EncryptionConfigReloads = "reloads"
+
+// EncryptionConfigHash hashes the encryption config at path as the API server
+// does when it loads it, returns "none" for an empty path, and
+// EncryptionConfigReloads when the server reloads its config automatically.
+// Otherwise a server loads its encryption config once, so the hash it takes
+// when it starts is the config it uses.
+//
+// upstream's apiserver_encryption_config_controller_last_config_info carries
+// the same hash, but a server without encryption doesn't export it, so a
+// rename of that alpha metric would read as every server having none.
+func EncryptionConfigHash(path string, reloads bool) (string, error) {
+	switch {
+	case path == "":
+		return "none", nil
+	case reloads:
+		return EncryptionConfigReloads, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read the encryption config: %w", err)
+	}
+	return fmt.Sprintf("sha256:%x", sha256.Sum256(data)), nil
 }
 
 // SetServerInfo exports info.
 func SetServerInfo(info ServerInfo) {
 	infoMetric.WithLabelValues(info.Version, info.EtcdPrefix, info.Storage, info.Migration,
-		info.ShutdownDelay.String(), info.WatchTerminationGrace.String()).Set(1)
+		info.ShutdownDelay.String(), info.WatchTerminationGrace.String(), info.EncryptionConfig).Set(1)
 }
 
 // SetStorageIdentity exports the storage the server reaches, and the

@@ -74,7 +74,8 @@ func TestParseState(t *testing.T) {
 	label := func(name, value string) *dto.LabelPair { return &dto.LabelPair{Name: &name, Value: &value} }
 	families := map[string]*dto.MetricFamily{
 		infoMetric: family(infoMetric, 1, label("version", "v1"), label("etcd_prefix", "/datum-core"), label("storage", "etcd"),
-			label("migration", "milo/m"), label("shutdown_delay", "10s"), label("watch_termination_grace", "15s")),
+			label("migration", "milo/m"), label("shutdown_delay", "10s"), label("watch_termination_grace", "15s"),
+			label("encryption_config", "sha256:aa")),
 		identityMetric: family(identityMetric, 1, label("id", "etcd:00000000000000aa")),
 	}
 	for name, value := range map[string]float64{
@@ -91,7 +92,7 @@ func TestParseState(t *testing.T) {
 		ReadOnly: true, WritesInFlight: 2, LeaseWrites: true, LeaseWritesInFlight: 1,
 		Version: "v1", EtcdPrefix: "/datum-core", Storage: "etcd",
 		Migration: "milo/m", ShutdownDelay: 10 * time.Second, WatchTerminationGrace: 15 * time.Second,
-		StorageID: "etcd:00000000000000aa", ModeChange: 3,
+		EncryptionConfig: "sha256:aa", StorageID: "etcd:00000000000000aa", ModeChange: 3,
 	}, state)
 
 	for _, name := range []string{leaseWritesStoppedMetric, identityMetric, modeChangeMetric} {
@@ -99,6 +100,27 @@ func TestParseState(t *testing.T) {
 		delete(without, name)
 		_, err = parseState(without)
 		require.ErrorContains(t, err, name)
+	}
+}
+
+func TestParseServing(t *testing.T) {
+	family := func(name string, value float64, labels ...*dto.LabelPair) *dto.MetricFamily {
+		return &dto.MetricFamily{Name: &name, Metric: []*dto.Metric{{Gauge: &dto.Gauge{Value: &value}, Label: labels}}}
+	}
+	label := func(name, value string) *dto.LabelPair { return &dto.LabelPair{Name: &name, Value: &value} }
+	info := func(migration string) *dto.MetricFamily { return family(infoMetric, 1, label("migration", migration)) }
+	for name, tc := range map[string]struct {
+		families map[string]*dto.MetricFamily
+		want     Serving
+	}{
+		"read-only, following a move": {families: map[string]*dto.MetricFamily{infoMetric: info("milo/m"), readOnlyMetric: family(readOnlyMetric, 1)},
+			want: Serving{Name: "s", Migration: "milo/m"}},
+		"read-write, following a move": {families: map[string]*dto.MetricFamily{infoMetric: info("milo/m"), readOnlyMetric: family(readOnlyMetric, 0)},
+			want: Serving{Name: "s", Migration: "milo/m", Writes: true}},
+		"following no move":         {families: map[string]*dto.MetricFamily{infoMetric: info("")}, want: Serving{Name: "s", Writes: true}},
+		"from before storage moves": {families: map[string]*dto.MetricFamily{}, want: Serving{Name: "s", Writes: true}},
+	} {
+		t.Run(name, func(t *testing.T) { require.Equal(t, tc.want, parseServing("s", tc.families)) })
 	}
 }
 

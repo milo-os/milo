@@ -109,7 +109,11 @@ type StorageMigrationSpec struct {
 	// on, going back is a StorageMigration the other way. A move aborts on
 	// its own, too, when ReadOnly, Copy, Start or Switch fails before a
 	// Service points at the destination, since writes stay held until it
-	// ends.
+	// ends. Past Switch, it goes back to the source on its own only when
+	// Drain finds the source's revision at the floor, with reason
+	// FloorPassed: the source's revision is raised past every one the
+	// destination gave out, and the destination's servers stop listening
+	// before the source takes writes.
 	// +optional
 	Abort bool `json:"abort,omitempty"`
 }
@@ -310,6 +314,10 @@ type StorageMigrationServer struct {
 	Version string `json:"version,omitempty"`
 }
 
+// FollowedByServersFinalizer keeps a StorageMigration that API servers may
+// still follow until `milo cutover retire` finds none does.
+const FollowedByServersFinalizer = "infrastructure.miloapis.com/followed-by-servers"
+
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:printcolumn:name="Source",type=string,JSONPath=`.spec.source.type`
@@ -318,7 +326,11 @@ type StorageMigrationServer struct {
 // +kubebuilder:printcolumn:name="Destination Mode",type=string,JSONPath=`.status.destinationMode`
 
 // StorageMigration is a move of the API server's objects between storages.
-// API servers started with one follow the mode its status gives their side.
+// API servers started with one follow the mode its status gives their side,
+// and can't start without it. The cutover adds the finalizer
+// infrastructure.miloapis.com/followed-by-servers to keep it while they do,
+// and `milo cutover retire` removes the finalizer and deletes the
+// StorageMigration once none does.
 type StorageMigration struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
