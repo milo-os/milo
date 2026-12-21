@@ -166,7 +166,7 @@ spec:
             description: WorkloadIdentityIssuerStatus is what consumers read.
             properties:
               conditions:
-                description: 'Conditions: Ready, DomainVerified and Disabled.'
+                description: 'Conditions: Ready, DomainVerified, Disabled and InUse.'
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

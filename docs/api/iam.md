@@ -3750,7 +3750,7 @@ WorkloadIdentityIssuerStatus is what consumers read.
         <td><b><a href="#workloadidentityissuerstatusconditionsindex">conditions</a></b></td>
         <td>[]object</td>
         <td>
-          Conditions: Ready, DomainVerified and Disabled.<br/>
+          Conditions: Ready, DomainVerified, Disabled and InUse.<br/>
         </td>
         <td>false</td>
       </tr><tr>

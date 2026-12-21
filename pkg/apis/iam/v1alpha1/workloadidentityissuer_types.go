@@ -160,7 +160,7 @@ type WorkloadIdentityIssuerStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// Conditions: Ready, DomainVerified and Disabled.
+	// Conditions: Ready, DomainVerified, Disabled and InUse.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -176,6 +176,10 @@ const (
 	WorkloadIdentityIssuerDomainVerifiedCondition = "DomainVerified"
 	// WorkloadIdentityIssuerDisabledCondition is true when spec.disabled is set.
 	WorkloadIdentityIssuerDisabledCondition = "Disabled"
+	// WorkloadIdentityIssuerInUseCondition reports whether the controller last saw an enabled network rule in the
+	// issuer's project referencing this issuer. It says nothing about whether that rule is accepted or the
+	// issuer's keys are usable. It is set only while network rules are checked, and removed otherwise.
+	WorkloadIdentityIssuerInUseCondition = "InUse"
 
 	// WorkloadIdentityIssuerKeySetVerifiedReason sets Ready=True.
 	WorkloadIdentityIssuerKeySetVerifiedReason = "KeySetVerified"
@@ -211,6 +215,14 @@ const (
 	// it for up to 24 hours from the condition's lastTransitionTime. A missing lastTransitionTime, or a False
 	// condition, gives no grace.
 	WorkloadIdentityIssuerDomainsUnreadableReason = "DomainsUnreadable"
+	// WorkloadIdentityIssuerNetworkRuleEnabledReason sets InUse=True.
+	WorkloadIdentityIssuerNetworkRuleEnabledReason = "NetworkRuleEnabled"
+	// WorkloadIdentityIssuerNoEnabledRuleReason sets InUse=False.
+	WorkloadIdentityIssuerNoEnabledRuleReason = "NoEnabledRule"
+	// WorkloadIdentityIssuerNotInUseReason sets Ready=False for an issuer whose keys come from its discovery
+	// document or a URL while nothing needs them: no enabled network rule names it, and its host is not a
+	// verified Domain. Its keys are not fetched, and KeySet is cleared.
+	WorkloadIdentityIssuerNotInUseReason = "NotInUse"
 )
 
 // +kubebuilder:object:root=true
