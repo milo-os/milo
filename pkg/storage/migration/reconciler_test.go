@@ -1757,6 +1757,22 @@ func TestReconcileStartsARefusedMoveOnceFixed(t *testing.T) {
 	}
 }
 
+// ReadOnly waits for a source server that is shutting down, which may still
+// finish a write it took, before Copy records the revision.
+func TestReconcileReadOnlyWaitsForSourceServersShuttingDown(t *testing.T) {
+	flow(t, "a source server shutting down during ReadOnly", func(t *testing.T) {
+		f := newFixture(t)
+		recordedWhileLingering := false
+		require.NoError(t, f.move(once(at(infrav1alpha1.PhaseReadOnly), func() {
+			f.servers.lingering, f.servers.lingeringSteps = sourceServers+"-old", 10
+		}), once(func(m *infrav1alpha1.StorageMigration) bool { return m.Status.Revision != 0 }, func() {
+			recordedWhileLingering = f.servers.lingering != ""
+		})))
+		f.requireMoved()
+		require.False(t, recordedWhileLingering, "Copy recorded the revision while a source server shut down")
+	})
+}
+
 // Source servers that wait for their first mode get it, so the move starts.
 func TestReconcileGivesWaitingSourceServersTheirFirstMode(t *testing.T) {
 	flow(t, "source servers waiting for a mode", func(t *testing.T) {
