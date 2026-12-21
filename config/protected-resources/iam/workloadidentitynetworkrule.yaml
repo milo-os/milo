@@ -1,0 +1,30 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: ProtectedResource
+metadata:
+  name: iam.miloapis.com-workloadidentitynetworkrule
+spec:
+  serviceRef:
+    name: "iam.miloapis.com"
+  kind: WorkloadIdentityNetworkRule
+  plural: workloadidentitynetworkrules
+  singular: workloadidentitynetworkrule
+  # Status says whether consumers may use the rule, so it is authorized on
+  # its own: every role may read it, and only the controller that checks
+  # rules writes it.
+  subresources:
+    - name: status
+      permissions:
+        - get
+        - update
+        - patch
+  permissions:
+    - list
+    - get
+    - create
+    - update
+    - delete
+    - patch
+    - watch
+  parentResources:
+    - apiGroup: resourcemanager.miloapis.com
+      kind: Project
