@@ -206,6 +206,11 @@ const (
 	WorkloadIdentityIssuerDomainVerifiedReason = "DomainVerified"
 	// WorkloadIdentityIssuerNoVerifiedDomainReason sets DomainVerified=False.
 	WorkloadIdentityIssuerNoVerifiedDomainReason = "NoVerifiedDomain"
+	// WorkloadIdentityIssuerDomainsUnreadableReason marks a DomainVerified that was True as Unknown after repeated
+	// failures to list the project's Domains. Consumers relying on that earlier verification may keep relying on
+	// it for up to 24 hours from the condition's lastTransitionTime. A missing lastTransitionTime, or a False
+	// condition, gives no grace.
+	WorkloadIdentityIssuerDomainsUnreadableReason = "DomainsUnreadable"
 )
 
 // +kubebuilder:object:root=true
