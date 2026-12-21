@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"go.miloapis.com/milo/internal/apiserver/storage/storagemode"
 	infrav1alpha1 "go.miloapis.com/milo/pkg/apis/infrastructure/v1alpha1"
 	"go.miloapis.com/milo/pkg/storage/cockroach"
 )
@@ -1322,8 +1323,13 @@ func TestReconcilePreflight(t *testing.T) {
 		"mixed encryption configs": {setup: func(f *fixture) { f.source(1).EncryptionConfig = "sha256:bb" },
 			want: "server milo-source-1 has encryption config sha256:bb, and source server milo-source-0 has sha256:aa, so one can't read what the other encrypts"},
 		"no encryption config reported": {setup: func(f *fixture) { f.source(1).EncryptionConfig = "" }, want: "doesn't report its encryption config"},
-		"swapped Deployments":           {setup: func(f *fixture) { f.source(1).Storage = "cockroachdb" }, want: "serves from cockroachdb, and this move's source is Etcd"},
-		"a long watch grace":            {setup: func(f *fixture) { f.source(1).WatchTerminationGrace = time.Minute }, want: "keeps its watches open for 1m0s"},
+		"encryption configs reloaded automatically": {setup: func(f *fixture) {
+			for i := range f.servers.states[sourceServers] {
+				f.source(i).EncryptionConfig = storagemode.EncryptionConfigReloads
+			}
+		}, want: "server milo-source-0 reloads its encryption config automatically"},
+		"swapped Deployments": {setup: func(f *fixture) { f.source(1).Storage = "cockroachdb" }, want: "serves from cockroachdb, and this move's source is Etcd"},
+		"a long watch grace":  {setup: func(f *fixture) { f.source(1).WatchTerminationGrace = time.Minute }, want: "keeps its watches open for 1m0s"},
 		"a short pod grace": {setup: func(f *fixture) {
 			f.editDeployment(sourceServers, func(d *appsv1.Deployment) { d.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To[int64](20) })
 		}, want: "gives its pods 20s to stop"},
@@ -1384,6 +1390,8 @@ func TestReconcilePreflight(t *testing.T) {
 			want: "has encryption config sha256:bb, and source server milo-source-0 has sha256:aa", condition: start},
 		"a destination without encryption": {setup: started(func(s *ServerState) { s.EncryptionConfig = "none" }),
 			want: "has encryption config none, and source server milo-source-0 has sha256:aa", condition: start},
+		"a destination that reloads its encryption config": {setup: started(func(s *ServerState) { s.EncryptionConfig = storagemode.EncryptionConfigReloads }),
+			want: "reloads its encryption config automatically", condition: start},
 		"a source server closing every watch at once": {setup: func(f *fixture) { f.source(1).WatchTerminationGrace = 0 }, warns: "server milo-source-1 closes every watch at once"},
 		"a destination slow to report ready": {setup: container(func(c *corev1.Container) { c.ReadinessProbe = &corev1.Probe{InitialDelaySeconds: 10} }),
 			warns: "report ready up to 20s after they are"},

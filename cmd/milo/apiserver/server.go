@@ -336,7 +336,7 @@ func checkProjectStorageIdleTimeout(d time.Duration) error {
 // run runs the API server, keeping its resources where storageConfig says.
 func run(ctx context.Context, opts options.CompletedOptions, storageConfig storageOptions) error {
 	klog.Infof("Version: %+v", version.Get())
-	encryptionConfig, err := storagemode.EncryptionConfigHash(opts.Etcd.EncryptionProviderConfigFilepath)
+	encryptionConfig, err := storagemode.EncryptionConfigHash(opts.Etcd.EncryptionProviderConfigFilepath, opts.Etcd.EncryptionProviderConfigAutomaticReload)
 	if err != nil {
 		return err
 	}

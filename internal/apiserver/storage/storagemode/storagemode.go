@@ -82,7 +82,7 @@ var infoMetric = k8smetrics.NewGaugeVec(&k8smetrics.GaugeOpts{
 	Help: "1, labelled with the API server's version, the etcd prefix it keeps shared resources under, " +
 		"the storage engine it serves from, the storage migration it follows, how long it waits " +
 		"before it stops listening and for its watches to close once it shuts down, and the hash of " +
-		"its encryption config, or none. A storage migration checks these before it holds writes.",
+		"its encryption config, none, or reloads when it reloads the config automatically. A storage migration checks these before it holds writes.",
 	StabilityLevel: k8smetrics.ALPHA,
 }, []string{"version", "etcd_prefix", "storage", "migration", "shutdown_delay", "watch_termination_grace", "encryption_config"})
 
@@ -121,17 +121,26 @@ type ServerInfo struct {
 	EncryptionConfig string
 }
 
+// EncryptionConfigReloads is the encryption config a server reports when it
+// reloads its config automatically, since a hash taken when it starts may not
+// be the config it uses later.
+const EncryptionConfigReloads = "reloads"
+
 // EncryptionConfigHash hashes the encryption config at path as the API server
-// does when it loads it, or returns "none" for an empty path. A server loads
-// its encryption config once unless it reloads it automatically, so the hash
-// it takes when it starts is the config it uses.
+// does when it loads it, returns "none" for an empty path, and
+// EncryptionConfigReloads when the server reloads its config automatically.
+// Otherwise a server loads its encryption config once, so the hash it takes
+// when it starts is the config it uses.
 //
 // upstream's apiserver_encryption_config_controller_last_config_info carries
 // the same hash, but a server without encryption doesn't export it, so a
 // rename of that alpha metric would read as every server having none.
-func EncryptionConfigHash(path string) (string, error) {
-	if path == "" {
+func EncryptionConfigHash(path string, reloads bool) (string, error) {
+	switch {
+	case path == "":
 		return "none", nil
+	case reloads:
+		return EncryptionConfigReloads, nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {

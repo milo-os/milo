@@ -29,16 +29,18 @@ resources:
 	require.NoError(t, err)
 
 	for name, tc := range map[string]struct {
-		path string
+		path    string
+		reloads bool
 		// want is the hash, or "" when hashing fails.
 		want string
 	}{
 		"a config, hashed as upstream does": {path: config, want: loaded.EncryptionFileContentHash},
 		"no config":                         {want: "none"},
 		"a config that's missing":           {path: filepath.Join(dir, "missing.yaml")},
+		"a config reloaded automatically":   {path: config, reloads: true, want: EncryptionConfigReloads},
 	} {
 		t.Run(name, func(t *testing.T) {
-			hash, err := EncryptionConfigHash(tc.path)
+			hash, err := EncryptionConfigHash(tc.path, tc.reloads)
 			if tc.want == "" {
 				require.Error(t, err)
 				return

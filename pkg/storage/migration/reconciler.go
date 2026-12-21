@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
+	"go.miloapis.com/milo/internal/apiserver/storage/storagemode"
 	infrav1alpha1 "go.miloapis.com/milo/pkg/apis/infrastructure/v1alpha1"
 )
 
@@ -985,6 +986,9 @@ func (r *StorageMigrationReconciler) checkServers(m *infrav1alpha1.StorageMigrat
 			switch {
 			case s.EncryptionConfig == "":
 				return needsOperator("server %s doesn't report its encryption config; it runs a version older than the move needs", s.Name)
+			case s.EncryptionConfig == storagemode.EncryptionConfigReloads:
+				return needsOperator("server %s reloads its encryption config automatically, so the move can't tell which config it uses. "+
+					"Turn off --encryption-provider-config-automatic-reload on both Deployments for the move", s.Name)
 			case s.EncryptionConfig != sources[0].EncryptionConfig:
 				return needsOperator("server %s has encryption config %s, and source server %s has %s, so one can't read what the other encrypts. Give both Deployments the same --encryption-provider-config file",
 					s.Name, s.EncryptionConfig, sources[0].Name, sources[0].EncryptionConfig)
