@@ -190,17 +190,25 @@ type fakeServers struct {
 	// for as many steps as stoppingSteps, as through their shutdown delay.
 	stopping      []string
 	stoppingSteps int
+	// lingering is a source server from before that is shutting down and
+	// refuses connections, for as many steps as lingeringSteps. It isn't
+	// ready, so the Services don't route to it.
+	lingering      string
+	lingeringSteps int
 }
 
-func (s *fakeServers) States(_ context.Context, d types.NamespacedName) ([]ServerState, error) {
+func (s *fakeServers) States(ctx context.Context, d types.NamespacedName) ([]ServerState, error) {
+	if d.Name == sourceServers && s.lingering != "" {
+		return nil, fmt.Errorf("pod %s: read the metrics: connection refused", s.lingering)
+	}
+	return s.ReadyStates(ctx, d)
+}
+
+func (s *fakeServers) ReadyStates(_ context.Context, d types.NamespacedName) ([]ServerState, error) {
 	if d.Name == s.silent && len(s.states[d.Name]) > 0 {
 		return nil, errors.New("read the metrics: context deadline exceeded")
 	}
 	return slices.Clone(s.states[d.Name]), nil
-}
-
-func (s *fakeServers) ReadyStates(ctx context.Context, d types.NamespacedName) ([]ServerState, error) {
-	return s.States(ctx, d)
 }
 
 func (s *fakeServers) Serving(_ context.Context, d types.NamespacedName) ([]Serving, error) {
@@ -535,6 +543,9 @@ func (f *fixture) play() {
 	}
 	if f.servers.stoppingSteps--; f.servers.stoppingSteps <= 0 {
 		f.servers.stopping = nil
+	}
+	if f.servers.lingeringSteps--; f.servers.lingeringSteps <= 0 {
+		f.servers.lingering = ""
 	}
 	if f.replicas(sourceServers) == 0 {
 		if _, listening := f.servers.states[sourceServers]; listening {
@@ -1535,11 +1546,16 @@ func TestReconcileGoesBackWhenDrainPassesTheFloor(t *testing.T) {
 			restarted := func(m *infrav1alpha1.StorageMigration) bool {
 				return goingBack(m) && len(f.servers.states[sourceServers]) > 0
 			}
+			movedWhileLingering := false
 			require.NoError(t, f.move(once(at(infrav1alpha1.PhaseDrain), func() {
 				f.stores.rev, f.stores.destinationRev = 1501, tc.destinationRev
 			}), once(restarted, func() {
-				// One restarted source server is slow to follow its modes.
+				// One restarted source server is slow to follow its modes, and
+				// one from before Drain is still shutting down.
 				f.servers.held[f.source(0).Name] = 4
+				f.servers.lingering, f.servers.lingeringSteps = sourceServers+"-old", 40
+			}), once(func(m *infrav1alpha1.StorageMigration) bool { return goingBack(m) && f.routedTo(sourceServers) }, func() {
+				movedWhileLingering = f.servers.lingering != ""
 			})))
 			m := f.get()
 			drain := cond(m, string(infrav1alpha1.PhaseDrain))
@@ -1550,6 +1566,7 @@ func TestReconcileGoesBackWhenDrainPassesTheFloor(t *testing.T) {
 			require.Nil(t, cond(m, string(infrav1alpha1.PhaseAllowWrites)))
 			require.Equal(t, tc.want, f.stores.rev)
 			require.Positive(t, f.stores.passes)
+			require.True(t, movedWhileLingering, "the Services waited for a source server that isn't ready")
 		})
 	}
 }

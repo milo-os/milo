@@ -814,7 +814,7 @@ func (r *StorageMigrationReconciler) preflight(ctx context.Context, m *infrav1al
 	if err := r.checkAccess(ctx, m); err != nil {
 		return "", err
 	}
-	states, err := r.states(ctx, m, deploymentKey(m, m.Spec.Source))
+	states, err := r.states(ctx, m, deploymentKey(m, m.Spec.Source), r.Servers.States)
 	if err != nil {
 		return "", err
 	}
@@ -1002,7 +1002,20 @@ func (r *StorageMigrationReconciler) readOnly(ctx context.Context, m *infrav1alp
 // deployment has at least want servers, and each is as ready says.
 func (r *StorageMigrationReconciler) waitForServers(ctx context.Context, m *infrav1alpha1.StorageMigration, deployment types.NamespacedName,
 	want int, ready func(ServerState) bool) (time.Duration, error) {
-	states, err := r.states(ctx, m, deployment)
+	return r.waitFor(ctx, m, deployment, want, ready, r.Servers.States)
+}
+
+// waitForReadyServers is waitForServers for the Deployment's ready servers
+// only, the ones Services route to. A server shutting down stops being ready,
+// so it doesn't hold up a wait for servers to take requests.
+func (r *StorageMigrationReconciler) waitForReadyServers(ctx context.Context, m *infrav1alpha1.StorageMigration, deployment types.NamespacedName,
+	want int, ready func(ServerState) bool) (time.Duration, error) {
+	return r.waitFor(ctx, m, deployment, want, ready, r.Servers.ReadyStates)
+}
+
+func (r *StorageMigrationReconciler) waitFor(ctx context.Context, m *infrav1alpha1.StorageMigration, deployment types.NamespacedName,
+	want int, ready func(ServerState) bool, read func(context.Context, types.NamespacedName) ([]ServerState, error)) (time.Duration, error) {
+	states, err := r.states(ctx, m, deployment, read)
 	if err != nil {
 		return 0, err
 	}
@@ -1038,8 +1051,9 @@ var (
 
 // states reads deployment's servers, and records them in m's status when
 // they changed.
-func (r *StorageMigrationReconciler) states(ctx context.Context, m *infrav1alpha1.StorageMigration, deployment types.NamespacedName) ([]ServerState, error) {
-	states, err := r.Servers.States(ctx, deployment)
+func (r *StorageMigrationReconciler) states(ctx context.Context, m *infrav1alpha1.StorageMigration, deployment types.NamespacedName,
+	read func(context.Context, types.NamespacedName) ([]ServerState, error)) ([]ServerState, error) {
+	states, err := read(ctx, deployment)
 	if err != nil {
 		return nil, err
 	}
@@ -1153,11 +1167,11 @@ func (r *StorageMigrationReconciler) start(ctx context.Context, m *infrav1alpha1
 	if wait, err := r.waitForServers(ctx, m, client.ObjectKeyFromObject(destination), int(replicas), writesStopped); err != nil || wait > 0 {
 		return wait, err
 	}
-	sources, err := r.states(ctx, m, client.ObjectKeyFromObject(source))
+	sources, err := r.states(ctx, m, client.ObjectKeyFromObject(source), r.Servers.States)
 	if err != nil {
 		return 0, err
 	}
-	destinations, err := r.states(ctx, m, client.ObjectKeyFromObject(destination))
+	destinations, err := r.states(ctx, m, client.ObjectKeyFromObject(destination), r.Servers.States)
 	if err != nil {
 		return 0, err
 	}
@@ -1656,7 +1670,7 @@ func (r *StorageMigrationReconciler) startSource(ctx context.Context, m *infrav1
 // read writes the source takes as missing, so the source takes them only
 // after.
 func (r *StorageMigrationReconciler) drainDestination(ctx context.Context, m *infrav1alpha1.StorageMigration, source, destination *appsv1.Deployment) (time.Duration, error) {
-	if wait, err := r.waitForServers(ctx, m, deploymentKey(m, m.Spec.Source), int(m.Status.SourceReplicas), leaseWrites); err != nil || wait > 0 {
+	if wait, err := r.waitForReadyServers(ctx, m, deploymentKey(m, m.Spec.Source), int(m.Status.SourceReplicas), leaseWrites); err != nil || wait > 0 {
 		return wait, err
 	}
 	if err := r.selectServers(ctx, m, source, "Pointing the Service back at the source servers"); err != nil {
