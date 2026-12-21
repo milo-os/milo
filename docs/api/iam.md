@@ -3750,7 +3750,7 @@ WorkloadIdentityIssuerStatus is what consumers read.
         <td><b><a href="#workloadidentityissuerstatusconditionsindex">conditions</a></b></td>
         <td>[]object</td>
         <td>
-          Conditions: Ready, DomainVerified and Disabled.<br/>
+          Conditions: Ready, DomainVerified, Disabled and InUse.<br/>
         </td>
         <td>false</td>
       </tr><tr>
@@ -3758,6 +3758,14 @@ WorkloadIdentityIssuerStatus is what consumers read.
         <td>string</td>
         <td>
           Issuer is the exact iss value tokens carry: spec.oidc.issuerUri.<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>jwksUri</b></td>
+        <td>string</td>
+        <td>
+          JWKSURI is the URL the key set is fetched from: the jwks_uri of the issuer's discovery document, or
+spec.oidc.jwks.explicitUrl. Empty for an inline key set.<br/>
         </td>
         <td>false</td>
       </tr><tr>
@@ -3780,11 +3788,32 @@ set, and each with its public members only.<br/>
         </td>
         <td>false</td>
       </tr><tr>
+        <td><b>keySetSource</b></td>
+        <td>enum</td>
+        <td>
+          KeySetSource records how the last fetched key set was obtained, Discovery or ExplicitURL. It and JWKSURI can
+remain after the keys expire. For pasted keys the controller leaves both empty; it never writes Inline.<br/>
+          <br/>
+            <i>Enum</i>: Discovery, ExplicitURL, Inline<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
+        <td><b>lastAttemptTime</b></td>
+        <td>string</td>
+        <td>
+          LastAttemptTime is the controller's last recorded attempt to fetch the issuer's discovery document or key
+set, whether or not it succeeded. LastFetchTime is the last success.<br/>
+          <br/>
+            <i>Format</i>: date-time<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
         <td><b>lastFetchTime</b></td>
         <td>string</td>
         <td>
-          LastFetchTime is when the key set in KeySet was last obtained and verified: for an inline key set,
-when KeySet last changed.<br/>
+          LastFetchTime is when the key set in KeySet was last obtained and verified: for a fetched key set, the
+last successful fetch, even one that found the keys unchanged; for an inline key set, when KeySet last
+changed.<br/>
           <br/>
             <i>Format</i>: date-time<br/>
         </td>
