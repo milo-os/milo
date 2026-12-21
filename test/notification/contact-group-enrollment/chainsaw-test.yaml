@@ -92,8 +92,11 @@ spec:
           condition:
             name: Ready
             value: 'True'
-    - apply:
-        file: 00-test-users-access.yaml
+    # A PlatformAccess cannot be deleted, so it is applied outside chainsaw's cleanup and
+    # is garbage collected with its User
+    - script:
+        timeout: 30s
+        content: kubectl apply -f 00-test-users-access.yaml
     # Wait for UserContactController to create the Contacts
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1
@@ -255,8 +258,11 @@ spec:
           condition:
             name: Ready
             value: 'True'
-    - apply:
-        file: 10-opted-out-user-access.yaml
+    # A PlatformAccess cannot be deleted, so it is applied outside chainsaw's cleanup and
+    # is garbage collected with its User
+    - script:
+        timeout: 30s
+        content: kubectl apply -f 10-opted-out-user-access.yaml
     # Wait for UserContactController to create the Contact before applying the removal
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1
@@ -442,8 +448,11 @@ spec:
           condition:
             name: Ready
             value: 'True'
-    - apply:
-        file: 09-signup-user-access.yaml
+    # A PlatformAccess cannot be deleted, so it is applied outside chainsaw's cleanup and
+    # is garbage collected with its User
+    - script:
+        timeout: 30s
+        content: kubectl apply -f 09-signup-user-access.yaml
     # Wait for UserContactController to create the Contact
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1

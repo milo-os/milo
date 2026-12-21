@@ -69,7 +69,7 @@ Create Users whose auto-created Contacts are used in subsequent scenarios
 | 3 | `assert` | 0 | 0 | *No description* |
 | 4 | `wait` | 0 | 0 | *No description* |
 | 5 | `wait` | 0 | 0 | *No description* |
-| 6 | `apply` | 0 | 0 | *No description* |
+| 6 | `script` | 0 | 0 | *No description* |
 | 7 | `wait` | 0 | 0 | *No description* |
 | 8 | `wait` | 0 | 0 | *No description* |
 
@@ -129,7 +129,7 @@ memberships from the basic policy.
 | 2 | `assert` | 0 | 0 | *No description* |
 | 3 | `apply` | 0 | 0 | *No description* |
 | 4 | `wait` | 0 | 0 | *No description* |
-| 5 | `apply` | 0 | 0 | *No description* |
+| 5 | `script` | 0 | 0 | *No description* |
 | 6 | `wait` | 0 | 0 | *No description* |
 | 7 | `apply` | 0 | 0 | *No description* |
 | 8 | `assert` | 0 | 0 | *No description* |
@@ -206,7 +206,7 @@ Create a User and verify the full enrollment chain:
 |:-:|---|:-:|:-:|---|
 | 1 | `apply` | 0 | 0 | *No description* |
 | 2 | `wait` | 0 | 0 | *No description* |
-| 3 | `apply` | 0 | 0 | *No description* |
+| 3 | `script` | 0 | 0 | *No description* |
 | 4 | `wait` | 0 | 0 | *No description* |
 | 5 | `script` | 0 | 0 | *No description* |
 | 6 | `assert` | 0 | 0 | *No description* |

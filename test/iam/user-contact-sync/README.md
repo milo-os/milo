@@ -38,7 +38,7 @@ Create a new User and verify a corresponding Contact is created
 |:-:|---|:-:|:-:|---|
 | 1 | `apply` | 0 | 0 | *No description* |
 | 2 | `wait` | 0 | 0 | *No description* |
-| 3 | `apply` | 0 | 0 | *No description* |
+| 3 | `script` | 0 | 0 | *No description* |
 | 4 | `wait` | 0 | 0 | *No description* |
 | 5 | `assert` | 0 | 0 | *No description* |
 
@@ -63,7 +63,7 @@ Create a User with the same email as the newsletter Contact
 |:-:|---|:-:|:-:|---|
 | 1 | `apply` | 0 | 0 | *No description* |
 | 2 | `wait` | 0 | 0 | *No description* |
-| 3 | `apply` | 0 | 0 | *No description* |
+| 3 | `script` | 0 | 0 | *No description* |
 | 4 | `wait` | 0 | 0 | *No description* |
 | 5 | `assert` | 0 | 0 | *No description* |
 
@@ -135,7 +135,7 @@ Approve the pending User and verify its Contact is created
 
 | # | Operation | Bindings | Outputs | Description |
 |:-:|---|:-:|:-:|---|
-| 1 | `apply` | 0 | 0 | *No description* |
+| 1 | `script` | 0 | 0 | *No description* |
 | 2 | `wait` | 0 | 0 | *No description* |
 
 ### Step: `rejected-user-contact-is-deleted`
@@ -146,7 +146,7 @@ Reject the approved User and verify its Contact is deleted
 
 | # | Operation | Bindings | Outputs | Description |
 |:-:|---|:-:|:-:|---|
-| 1 | `apply` | 0 | 0 | *No description* |
+| 1 | `script` | 0 | 0 | *No description* |
 | 2 | `error` | 0 | 0 | *No description* |
 | 3 | `assert` | 0 | 0 | *No description* |
 
