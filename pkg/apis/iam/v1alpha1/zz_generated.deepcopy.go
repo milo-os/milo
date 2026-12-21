@@ -1684,6 +1684,10 @@ func (in *WorkloadIdentityIssuerStatus) DeepCopyInto(out *WorkloadIdentityIssuer
 		in, out := &in.LastFetchTime, &out.LastFetchTime
 		*out = (*in).DeepCopy()
 	}
+	if in.LastAttemptTime != nil {
+		in, out := &in.LastAttemptTime, &out.LastAttemptTime
+		*out = (*in).DeepCopy()
+	}
 	if in.MaxTokenLifetime != nil {
 		in, out := &in.MaxTokenLifetime, &out.MaxTokenLifetime
 		*out = new(v1.Duration)

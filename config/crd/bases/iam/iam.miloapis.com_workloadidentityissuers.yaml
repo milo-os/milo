@@ -228,6 +228,11 @@ spec:
               issuer:
                 description: 'Issuer is the exact iss value tokens carry: spec.oidc.issuerUri.'
                 type: string
+              jwksUri:
+                description: |-
+                  JWKSURI is the URL the key set is fetched from: the jwks_uri of the issuer's discovery document, or
+                  spec.oidc.jwks.explicitUrl. Empty for an inline key set.
+                type: string
               keySet:
                 description: |-
                   KeySet is the verified JSON Web Key Set: only the keys a token verifier can use, Ed25519 (EdDSA),
@@ -239,10 +244,26 @@ spec:
                 description: KeySetGeneration increases each time KeySet changes.
                 format: int64
                 type: integer
+              keySetSource:
+                description: |-
+                  KeySetSource records how the last fetched key set was obtained, Discovery or ExplicitURL. It and JWKSURI can
+                  remain after the keys expire. For pasted keys the controller leaves both empty; it never writes Inline.
+                enum:
+                - Discovery
+                - ExplicitURL
+                - Inline
+                type: string
+              lastAttemptTime:
+                description: |-
+                  LastAttemptTime is the controller's last recorded attempt to fetch the issuer's discovery document or key
+                  set, whether or not it succeeded. LastFetchTime is the last success.
+                format: date-time
+                type: string
               lastFetchTime:
                 description: |-
-                  LastFetchTime is when the key set in KeySet was last obtained and verified: for an inline key set,
-                  when KeySet last changed.
+                  LastFetchTime is when the key set in KeySet was last obtained and verified: for a fetched key set, the
+                  last successful fetch, even one that found the keys unchanged; for an inline key set, when KeySet last
+                  changed.
                 format: date-time
                 type: string
               maxTokenLifetime:
