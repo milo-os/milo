@@ -1,0 +1,8 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: PlatformAccess
+metadata:
+  name: test-contact-user
+spec:
+  userRef:
+    name: test-contact-user
+  state: Approved

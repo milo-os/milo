@@ -12,7 +12,7 @@ This test verifies the following scenarios:
    ContactGroupMembership records.
 5. An existing Contact is enrolled retroactively when a new
    ContactGroupEnrollmentPolicy is applied (the policy watcher triggers re-evaluation).
-6. Full pipeline: creating a User triggers UserContactController to create a Contact,
+6. Full pipeline: approving a User triggers UserContactController to create a Contact,
    which in turn triggers enrollment via ContactGroupEnrollmentPolicy.
 
 
@@ -22,16 +22,16 @@ This test verifies the following scenarios:
 |:-:|---|:-:|:-:|:-:|:-:|:-:|
 | 1 | [setup-contact-group](#step-setup-contact-group) | 0 | 2 | 0 | 0 | 0 |
 | 2 | [setup-basic-policy](#step-setup-basic-policy) | 0 | 2 | 0 | 0 | 0 |
-| 3 | [setup-test-users](#step-setup-test-users) | 0 | 5 | 0 | 0 | 0 |
+| 3 | [setup-test-users](#step-setup-test-users) | 0 | 8 | 0 | 0 | 0 |
 | 4 | [enroll-user-contact](#step-enroll-user-contact) | 0 | 2 | 1 | 0 | 0 |
 | 5 | [verify-enrollment-annotation](#step-verify-enrollment-annotation) | 0 | 1 | 0 | 0 | 0 |
 | 6 | [no-enrollment-for-bare-contact](#step-no-enrollment-for-bare-contact) | 0 | 4 | 0 | 0 | 0 |
-| 7 | [setup-opt-out-removal](#step-setup-opt-out-removal) | 0 | 6 | 0 | 0 | 0 |
+| 7 | [setup-opt-out-removal](#step-setup-opt-out-removal) | 0 | 8 | 0 | 0 | 0 |
 | 8 | [no-enrollment-when-opted-out](#step-no-enrollment-when-opted-out) | 0 | 4 | 0 | 0 | 0 |
 | 9 | [enrollment-is-idempotent](#step-enrollment-is-idempotent) | 0 | 2 | 0 | 0 | 0 |
 | 10 | [create-contact-before-policy](#step-create-contact-before-policy) | 0 | 3 | 0 | 0 | 0 |
 | 11 | [apply-retroactive-policy](#step-apply-retroactive-policy) | 0 | 4 | 1 | 0 | 0 |
-| 12 | [full-pipeline-user-signup](#step-full-pipeline-user-signup) | 0 | 4 | 1 | 0 | 0 |
+| 12 | [full-pipeline-user-signup](#step-full-pipeline-user-signup) | 0 | 6 | 1 | 0 | 0 |
 | 13 | [cleanup](#step-cleanup) | 0 | 1 | 0 | 0 | 0 |
 
 ### Step: `setup-contact-group`
@@ -69,6 +69,9 @@ Create Users whose auto-created Contacts are used in subsequent scenarios
 | 3 | `assert` | 0 | 0 | *No description* |
 | 4 | `wait` | 0 | 0 | *No description* |
 | 5 | `wait` | 0 | 0 | *No description* |
+| 6 | `script` | 0 | 0 | *No description* |
+| 7 | `wait` | 0 | 0 | *No description* |
+| 8 | `wait` | 0 | 0 | *No description* |
 
 ### Step: `enroll-user-contact`
 
@@ -126,8 +129,10 @@ memberships from the basic policy.
 | 2 | `assert` | 0 | 0 | *No description* |
 | 3 | `apply` | 0 | 0 | *No description* |
 | 4 | `wait` | 0 | 0 | *No description* |
-| 5 | `apply` | 0 | 0 | *No description* |
-| 6 | `assert` | 0 | 0 | *No description* |
+| 5 | `script` | 0 | 0 | *No description* |
+| 6 | `wait` | 0 | 0 | *No description* |
+| 7 | `apply` | 0 | 0 | *No description* |
+| 8 | `assert` | 0 | 0 | *No description* |
 
 ### Step: `no-enrollment-when-opted-out`
 
@@ -202,7 +207,9 @@ Create a User and verify the full enrollment chain:
 | 1 | `apply` | 0 | 0 | *No description* |
 | 2 | `wait` | 0 | 0 | *No description* |
 | 3 | `script` | 0 | 0 | *No description* |
-| 4 | `assert` | 0 | 0 | *No description* |
+| 4 | `wait` | 0 | 0 | *No description* |
+| 5 | `script` | 0 | 0 | *No description* |
+| 6 | `assert` | 0 | 0 | *No description* |
 
 #### Catch
 

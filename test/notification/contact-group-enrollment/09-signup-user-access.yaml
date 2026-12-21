@@ -1,0 +1,8 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: PlatformAccess
+metadata:
+  name: enrollment-signup-user
+spec:
+  userRef:
+    name: enrollment-signup-user
+  state: Approved

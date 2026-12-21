@@ -1,0 +1,8 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: PlatformAccess
+metadata:
+  name: enrollment-opted-out-user
+spec:
+  userRef:
+    name: enrollment-opted-out-user
+  state: Approved
