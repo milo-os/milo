@@ -1,0 +1,9 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: PlatformAccess
+metadata:
+  name: pending-contact-user
+spec:
+  userRef:
+    name: pending-contact-user
+  state: Rejected
+  reason: Rejected by the user-contact-sync end-to-end test

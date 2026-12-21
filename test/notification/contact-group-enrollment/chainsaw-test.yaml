@@ -16,7 +16,7 @@ spec:
        ContactGroupMembership records.
     5. An existing Contact is enrolled retroactively when a new
        ContactGroupEnrollmentPolicy is applied (the policy watcher triggers re-evaluation).
-    6. Full pipeline: creating a User triggers UserContactController to create a Contact,
+    6. Full pipeline: approving a User triggers UserContactController to create a Contact,
        which in turn triggers enrollment via ContactGroupEnrollmentPolicy.
 
   concurrent: false
@@ -73,6 +73,27 @@ spec:
           kind: User
           metadata:
             name: enrollment-existing-user
+    # Only an approved User gets a Contact: approve both once the UserController has seen them
+    - wait:
+        apiVersion: iam.miloapis.com/v1alpha1
+        kind: User
+        name: enrollment-test-user
+        timeout: 30s
+        for:
+          condition:
+            name: Ready
+            value: 'True'
+    - wait:
+        apiVersion: iam.miloapis.com/v1alpha1
+        kind: User
+        name: enrollment-existing-user
+        timeout: 30s
+        for:
+          condition:
+            name: Ready
+            value: 'True'
+    - apply:
+        file: 00-test-users-access.yaml
     # Wait for UserContactController to create the Contacts
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1
@@ -224,6 +245,18 @@ spec:
             namespace: milo-system
     - apply:
         file: 10-opted-out-user.yaml
+    # Only an approved User gets a Contact
+    - wait:
+        apiVersion: iam.miloapis.com/v1alpha1
+        kind: User
+        name: enrollment-opted-out-user
+        timeout: 30s
+        for:
+          condition:
+            name: Ready
+            value: 'True'
+    - apply:
+        file: 10-opted-out-user-access.yaml
     # Wait for UserContactController to create the Contact before applying the removal
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1
@@ -399,6 +432,18 @@ spec:
     try:
     - apply:
         file: 09-signup-user.yaml
+    # Only an approved User gets a Contact
+    - wait:
+        apiVersion: iam.miloapis.com/v1alpha1
+        kind: User
+        name: enrollment-signup-user
+        timeout: 30s
+        for:
+          condition:
+            name: Ready
+            value: 'True'
+    - apply:
+        file: 09-signup-user-access.yaml
     # Wait for UserContactController to create the Contact
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1

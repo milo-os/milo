@@ -7,11 +7,13 @@ spec:
     End-to-end tests for the UserContactController.
 
     This test verifies the following scenarios:
-    1. Creating a new User creates a corresponding Contact with SubjectRef
-    2. Creating a User with an existing newsletter Contact (same email) links them together
+    1. Approving a new User creates a corresponding Contact with SubjectRef
+    2. Approving a User with an existing newsletter Contact (same email) links them together
     3. When a User changes email, their linked Contact is updated
     4. When a User changes email to match an unlinked Contact, the unlinked Contact is deleted
     5. When a User is deleted, the Contact's SubjectRef is cleaned up
+    6. A User whose platform access is Pending gets no Contact until it is Approved
+    7. When an approved User is Rejected, its Contact is deleted
 
   concurrent: false
   steps:
@@ -30,6 +32,9 @@ spec:
           condition:
             name: Ready
             value: 'True'
+    # Only an approved User gets a Contact
+    - apply:
+        file: 01-new-user-access.yaml
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1
         kind: Contact
@@ -86,6 +91,9 @@ spec:
           condition:
             name: Ready
             value: 'True'
+    # Only an approved User gets a Contact
+    - apply:
+        file: 03-newsletter-user-access.yaml
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1
         kind: Contact
@@ -211,6 +219,80 @@ spec:
           echo "SubjectRef was not cleaned up in time"
           exit 1
 
+  # Scenario 6: A pending User gets no Contact until it is approved
+  - name: pending-user-gets-no-contact
+    description: Create a User without an approved PlatformAccess and verify no Contact is created
+    try:
+    - apply:
+        file: 07-pending-user.yaml
+    - wait:
+        apiVersion: iam.miloapis.com/v1alpha1
+        kind: User
+        name: pending-contact-user
+        timeout: 30s
+        for:
+          condition:
+            name: ContactSynced
+            value: 'False'
+    - assert:
+        resource:
+          apiVersion: iam.miloapis.com/v1alpha1
+          kind: User
+          metadata:
+            name: pending-contact-user
+          status:
+            platformAccess: Pending
+            (conditions[?type == 'ContactSynced']):
+            - reason: AwaitingPlatformAccessApproval
+    - error:
+        resource:
+          apiVersion: notification.miloapis.com/v1alpha1
+          kind: Contact
+          metadata:
+            name: user-pending-contact-user
+            namespace: milo-system
+
+  - name: approved-user-gets-contact
+    description: Approve the pending User and verify its Contact is created
+    try:
+    - apply:
+        file: 08-pending-user-approved.yaml
+    - wait:
+        apiVersion: notification.miloapis.com/v1alpha1
+        kind: Contact
+        name: user-pending-contact-user
+        namespace: milo-system
+        timeout: 30s
+        for:
+          jsonPath:
+            path: '{.spec.subject.name}'
+            value: pending-contact-user
+
+  # Scenario 7: Rejecting an approved User deletes its Contact
+  - name: rejected-user-contact-is-deleted
+    description: Reject the approved User and verify its Contact is deleted
+    try:
+    - apply:
+        file: 09-pending-user-rejected.yaml
+    - error:
+        resource:
+          apiVersion: notification.miloapis.com/v1alpha1
+          kind: Contact
+          metadata:
+            name: user-pending-contact-user
+            namespace: milo-system
+        timeout: 30s
+    - assert:
+        resource:
+          apiVersion: iam.miloapis.com/v1alpha1
+          kind: User
+          metadata:
+            name: pending-contact-user
+          status:
+            platformAccess: Rejected
+            (conditions[?type == 'ContactSynced']):
+            - reason: PlatformAccessRejected
+
   # Cleanup: Delete remaining resources
   - name: cleanup
     description: Clean up all test resources
@@ -220,6 +302,11 @@ spec:
           apiVersion: iam.miloapis.com/v1alpha1
           kind: User
           name: newsletter-user
+    - delete:
+        ref:
+          apiVersion: iam.miloapis.com/v1alpha1
+          kind: User
+          name: pending-contact-user
     - script:
         timeout: 30s
         content: |
