@@ -16,6 +16,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
+	"go.miloapis.com/milo/internal/emailaddress"
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	resourcemanagerv1alpha1 "go.miloapis.com/milo/pkg/apis/resourcemanager/v1alpha1"
 
@@ -29,16 +30,22 @@ var acceptedAPIGroups = []string{"iam.miloapis.com", "resourcemanager.miloapis.c
 const contactSpecKey = "contactSpecKey"
 const contactEmailKey = "contactEmailKey"
 
-// buildContactSpecKey returns the composite key used for indexing contact spec (subjectRef + email)
+// buildContactSpecKey returns the composite key used for indexing contact spec (subjectRef + normalized email)
 func buildContactSpecKey(contact notificationv1alpha1.Contact) string {
+	email := emailaddress.Normalize(contact.Spec.Email)
 	if contact.Spec.SubjectRef == nil {
 		// Newsletter Contact
-		return fmt.Sprintf("%s|%s", contact.Spec.Email, contact.Namespace)
+		return fmt.Sprintf("%s|%s", email, contact.Namespace)
 	}
 	// Contact with a related subject
 	sr := contact.Spec.SubjectRef
 	return fmt.Sprintf("%s|%s|%s|%s|%s|%s",
-		sr.APIGroup, sr.Kind, sr.Name, sr.Namespace, contact.Spec.Email, contact.Namespace)
+		sr.APIGroup, sr.Kind, sr.Name, sr.Namespace, email, contact.Namespace)
+}
+
+// indexContactByEmail indexes a Contact by its normalized email.
+func indexContactByEmail(obj client.Object) []string {
+	return []string{emailaddress.Normalize(obj.(*notificationv1alpha1.Contact).Spec.Email)}
 }
 
 // SetupContactWebhooksWithManager sets up the webhooks for the Contact resource.
@@ -54,20 +61,18 @@ func SetupContactWebhooksWithManager(mgr ctrl.Manager) error {
 	}
 
 	// Index for contact email
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &notificationv1alpha1.Contact{}, contactEmailKey, func(rawObj client.Object) []string {
-		contact := rawObj.(*notificationv1alpha1.Contact)
-		return []string{contact.Spec.Email}
-	}); err != nil {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &notificationv1alpha1.Contact{}, contactEmailKey, indexContactByEmail); err != nil {
 		return fmt.Errorf("failed to index contactEmailKey: %w", err)
 	}
 
 	return ctrl.NewWebhookManagedBy(mgr, &notificationv1alpha1.Contact{}).
 		WithDefaulter(&ContactMutator{
-			client: mgr.GetClient(),
-			scheme: mgr.GetScheme(),
+			userReader: mgr.GetAPIReader(),
+			scheme:     mgr.GetScheme(),
 		}).
 		WithValidator(&ContactValidator{
-			Client: mgr.GetClient(),
+			Client:     mgr.GetClient(),
+			UserReader: mgr.GetAPIReader(),
 		}).
 		Complete()
 }
@@ -76,8 +81,9 @@ func SetupContactWebhooksWithManager(mgr ctrl.Manager) error {
 
 // ContactMutator sets default values on Contact resources.
 type ContactMutator struct {
-	client client.Client
-	scheme *runtime.Scheme
+	// userReader reads Users from the API server, not the cache; see ContactValidator.UserReader.
+	userReader client.Reader
+	scheme     *runtime.Scheme
 }
 
 func (m *ContactMutator) Default(ctx context.Context, contact *notificationv1alpha1.Contact) error {
@@ -88,7 +94,11 @@ func (m *ContactMutator) Default(ctx context.Context, contact *notificationv1alp
 			if contact.Spec.SubjectRef.Kind == "User" {
 				// Set the owner reference so the Contact is garbage collected when the User is deleted.
 				user := &iamv1alpha1.User{}
-				if err := m.client.Get(ctx, client.ObjectKey{Name: contact.Spec.SubjectRef.Name}, user); err != nil {
+				if err := m.userReader.Get(ctx, client.ObjectKey{Name: contact.Spec.SubjectRef.Name}, user); err != nil {
+					if errors.IsNotFound(err) {
+						// The validator runs next and reports the missing User on its field
+						return nil
+					}
 					return errors.NewInternalError(fmt.Errorf("failed to fetch referenced User while setting owner reference for contact, %w", err))
 				}
 				if err := controllerutil.SetOwnerReference(user, contact, m.scheme); err != nil {
@@ -104,6 +114,26 @@ func (m *ContactMutator) Default(ctx context.Context, contact *notificationv1alp
 
 type ContactValidator struct {
 	Client client.Client
+	// UserReader reads Users from the API server, not the cache. The user-contact controller writes a User's new
+	// address to its Contact as soon as its own cache has it, and a webhook replica whose cache lags would refuse that.
+	UserReader client.Reader
+}
+
+// validateUserSubject checks that the User a Contact names exists and has the Contact's address. It returns a field
+// error for a Contact to refuse, and an error when the User cannot be read.
+func (v *ContactValidator) validateUserSubject(ctx context.Context, contact *notificationv1alpha1.Contact) (*field.Error, error) {
+	user := &iamv1alpha1.User{}
+	if err := v.UserReader.Get(ctx, client.ObjectKey{Name: contact.Spec.SubjectRef.Name}, user); err != nil {
+		if errors.IsNotFound(err) {
+			return field.NotFound(field.NewPath("spec", "subject", "name"), contact.Spec.SubjectRef.Name), nil
+		}
+		return nil, errors.NewInternalError(fmt.Errorf("failed to get user: %w", err))
+	}
+	if !emailaddress.Same(contact.Spec.Email, user.Spec.Email) {
+		// The caller may not be allowed to read the User, so the message leaves out its address
+		return field.Invalid(field.NewPath("spec", "email"), contact.Spec.Email, "must be the address of the User this Contact names"), nil
+	}
+	return nil, nil
 }
 
 func (v *ContactValidator) ValidateCreate(ctx context.Context, contact *notificationv1alpha1.Contact) (admission.Warnings, error) {
@@ -118,7 +148,7 @@ func (v *ContactValidator) ValidateCreate(ctx context.Context, contact *notifica
 	// Validate that a contact with the same email does not already exist in any namespace
 	var existingByEmail notificationv1alpha1.ContactList
 	if err := v.Client.List(ctx, &existingByEmail,
-		client.MatchingFields{contactEmailKey: contact.Spec.Email}); err != nil {
+		client.MatchingFields{contactEmailKey: emailaddress.Normalize(contact.Spec.Email)}); err != nil {
 		return nil, errors.NewInternalError(fmt.Errorf("failed to list contacts by email: %w", err))
 	}
 	if len(existingByEmail.Items) > 0 {
@@ -176,14 +206,13 @@ func (v *ContactValidator) ValidateCreate(ctx context.Context, contact *notifica
 		if err := contactValidationResult(errs, contact); err != nil {
 			return nil, err
 		}
-		// Validate User exists
-		user := &iamv1alpha1.User{}
-		if err := v.Client.Get(ctx, client.ObjectKey{Name: contact.Spec.SubjectRef.Name}, user); err != nil {
-			if errors.IsNotFound(err) {
-				errs = append(errs, field.NotFound(field.NewPath("spec", "subjectRef", "name"), contact.Spec.SubjectRef.Name))
-			} else {
-				return nil, errors.NewInternalError(fmt.Errorf("failed to get user: %w", err))
-			}
+		// Validate User exists and has this address
+		fieldErr, err := v.validateUserSubject(ctx, contact)
+		if err != nil {
+			return nil, err
+		}
+		if fieldErr != nil {
+			errs = append(errs, fieldErr)
 		}
 	}
 
@@ -259,16 +288,23 @@ func (v *ContactValidator) ValidateUpdate(ctx context.Context, contactOld, conta
 		}
 	}
 
+	// The checks against other objects run only when this update could break them. A Contact that already breaks one,
+	// from before the check existed, must stay updatable: finalizers, names, clearing the subject.
+	addressChanged := !emailaddress.Same(contactNew.Spec.Email, contactOld.Spec.Email)
+	subjectSet := contactOld.Spec.SubjectRef == nil && contactNew.Spec.SubjectRef != nil
+
 	// Validate Email format
 	if contactNew.Spec.Email != contactOld.Spec.Email {
 		if _, err := mail.ParseAddress(contactNew.Spec.Email); err != nil {
 			errs = append(errs, field.Invalid(field.NewPath("spec", "email"), contactNew.Spec.Email, fmt.Sprintf("invalid email address: %v", err)))
 		}
+	}
 
+	if addressChanged {
 		// Validate that another contact (different object) with the same email does not already exist in any namespace
 		var existingByEmail notificationv1alpha1.ContactList
 		if err := v.Client.List(ctx, &existingByEmail,
-			client.MatchingFields{contactEmailKey: contactNew.Spec.Email}); err != nil {
+			client.MatchingFields{contactEmailKey: emailaddress.Normalize(contactNew.Spec.Email)}); err != nil {
 			return nil, errors.NewInternalError(fmt.Errorf("failed to list contacts by email: %w", err))
 		}
 		for _, c := range existingByEmail.Items {
@@ -282,20 +318,33 @@ func (v *ContactValidator) ValidateUpdate(ctx context.Context, contactOld, conta
 		}
 	}
 
-	// Validate that another contact (different object) with the same subject and email does not already exist
-	var existing notificationv1alpha1.ContactList
-	if err := v.Client.List(ctx, &existing,
-		client.MatchingFields{contactSpecKey: buildContactSpecKey(*contactNew)}); err != nil {
-		return nil, errors.NewInternalError(fmt.Errorf("failed to list contacts: %w", err))
-	}
-	for _, c := range existing.Items {
-		if c.Name == contactNew.Name && c.Namespace == contactNew.Namespace {
-			continue // skip the object being updated
+	if addressChanged || subjectSet {
+		// Validate that another contact (different object) with the same subject and email does not already exist
+		var existing notificationv1alpha1.ContactList
+		if err := v.Client.List(ctx, &existing,
+			client.MatchingFields{contactSpecKey: buildContactSpecKey(*contactNew)}); err != nil {
+			return nil, errors.NewInternalError(fmt.Errorf("failed to list contacts: %w", err))
 		}
-		dup := field.Duplicate(field.NewPath("spec"), contactNew.Spec)
-		dup.Detail = fmt.Sprintf("a Contact named %s already has this subject and email in the same Contact namespace", c.Name)
-		errs = append(errs, dup)
-		break
+		for _, c := range existing.Items {
+			if c.Name == contactNew.Name && c.Namespace == contactNew.Namespace {
+				continue // skip the object being updated
+			}
+			dup := field.Duplicate(field.NewPath("spec"), contactNew.Spec)
+			dup.Detail = fmt.Sprintf("a Contact named %s already has this subject and email in the same Contact namespace", c.Name)
+			errs = append(errs, dup)
+			break
+		}
+
+		// Validate that a User subject exists and has this address
+		if contactNew.Spec.SubjectRef != nil && contactNew.Spec.SubjectRef.Kind == "User" {
+			fieldErr, err := v.validateUserSubject(ctx, contactNew)
+			if err != nil {
+				return nil, err
+			}
+			if fieldErr != nil {
+				errs = append(errs, fieldErr)
+			}
+		}
 	}
 
 	return nil, contactValidationResult(errs, contactNew)

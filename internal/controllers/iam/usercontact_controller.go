@@ -1,10 +1,14 @@
 package iam
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 
+	"go.miloapis.com/milo/internal/emailaddress"
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
 	notificationv1alpha1 "go.miloapis.com/milo/pkg/apis/notification/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -19,13 +23,13 @@ import (
 )
 
 const (
-	// contactEmailIndexKey is the field index key used for efficient lookups by email.
+	// contactEmailIndexKey is the field index key used for efficient lookups by normalized email.
 	contactEmailIndexKey = "spec.email"
 
 	// contactSubjectNameIndexKey is the field index key used for efficient lookups by SubjectRef.Name.
 	contactSubjectNameIndexKey = "spec.subject.name"
 
-	// userContactEmailIndexKey is the field index key for looking up Users by email. It must differ from the keys
+	// userContactEmailIndexKey is the field index key for looking up Users by normalized email. It must differ from the keys
 	// other controllers in the same manager register on User (userEmailIndexKey, platformInvitationUserEmailIndexKey):
 	// a second registration of one key fails the manager's start.
 	userContactEmailIndexKey = "iam.miloapis.com/usercontact-useremail"
@@ -33,7 +37,8 @@ const (
 	// userContactFieldOwner is the field manager name used for server-side apply/patch operations.
 	userContactFieldOwner = "user-contact-controller"
 
-	// ContactUserSyncedCondition is the condition type that tracks sync status with a User.
+	// ContactUserSyncedCondition is the condition type that tracks sync status with a User. It is True on the one
+	// Contact Milo linked to the User, which is the Contact that follows a change of the User's address.
 	ContactUserSyncedCondition = "UserSynced"
 
 	// ContactUserSyncedReason indicates the contact was successfully synced with a user.
@@ -41,6 +46,9 @@ const (
 
 	// ContactUserUnlinkedReason indicates the contact's user reference was removed.
 	ContactUserUnlinkedReason = "UserUnlinked"
+
+	// ContactUserNotLinkedReason indicates the contact names a user that is linked to another contact.
+	ContactUserNotLinkedReason = "LinkedToAnotherContact"
 
 	// UserContactSyncedCondition is the condition type that tracks sync status with a Contact.
 	UserContactSyncedCondition = "ContactSynced"
@@ -75,7 +83,11 @@ var errEmailHeld = errors.New("the Contact for this email belongs to another sub
 //
 // When an approved User is created or updated, it searches for existing Contacts with the same email.
 // If no Contact is found, a new Contact referencing the User is created.
-// If a Contact exists, it updates the Contact to reference the User and syncs the email.
+// If a Contact exists, it updates the Contact to reference the User and syncs the names.
+// When the User's email changes, the Contact linked to the User moves to the new email.
+//
+// Naming a User does not make a Contact the User's: older Contacts may name a User with someone else's email. Such a
+// Contact is left as it is, see chooseContact.
 //
 // This controller does NOT use finalizers. Instead, it watches Contacts and cleans up
 // dangling references (Contacts pointing to deleted Users) when the Contact is reconciled.
@@ -317,64 +329,140 @@ func (r *UserContactController) updateUserStatus(ctx context.Context, user *iamv
 }
 
 // ensureContactForUser ensures that a Contact exists for the given User and keeps it in sync.
-// It first searches for Contacts that already reference this User (by SubjectRef.Name).
-// If found, it syncs the email address if it has changed.
-// If not found, it searches by email or creates a new Contact.
-// It also cleans up any unlinked contacts with the same email to prevent duplicates.
+// It uses the User's own Contact among those that name the User, see chooseContact. Without one, it searches by
+// email or creates a new Contact.
+// It leaves at most one Contact linked to the User, so a later change of address cannot move another one.
 func (r *UserContactController) ensureContactForUser(ctx context.Context, user *iamv1alpha1.User) (*notificationv1alpha1.Contact, error) {
 	log := log.FromContext(ctx).WithName("ensure-contact-for-user").WithValues("user", user.Name, "email", user.Spec.Email)
 
-	// First, search for Contacts that already reference this user (by SubjectRef.Name).
-	// This handles the case where the user's email has changed.
-	existingContactList := &notificationv1alpha1.ContactList{}
-	if err := r.Client.List(ctx, existingContactList,
+	contactList := &notificationv1alpha1.ContactList{}
+	if err := r.Client.List(ctx, contactList,
 		client.MatchingFields{contactSubjectNameIndexKey: user.Name}); err != nil {
 		return nil, fmt.Errorf("failed to list contacts by subject name: %w", err)
 	}
 
-	// Filter to only contacts that reference this User (Kind=User check)
-	for i := range existingContactList.Items {
-		contact := &existingContactList.Items[i]
-		if contactNamesUser(contact, user.Name) {
-			log.Info("Found existing contact referencing this user", "contact", contact.Name)
+	contact := r.chooseContact(contactList.Items, user)
+	if contact == nil {
+		return r.claimContactByEmail(ctx, user)
+	}
+	log.Info("Found existing contact of this user", "contact", contact.Name)
 
-			// Before syncing, delete any unlinked contacts with the user's new email
-			// to prevent duplicate emails across contacts
-			if err := r.deleteUnlinkedContactsWithEmail(ctx, user.Spec.Email, contact.Name); err != nil {
-				return nil, err
-			}
-
-			if err := r.syncContactWithUser(ctx, contact, user); err != nil {
-				return nil, err
-			}
-			return contact, nil
+	for i := range contactList.Items {
+		other := &contactList.Items[i]
+		if other == contact || !contactNamesUser(other, user.Name) || !r.contactLinked(other, user) {
+			continue
+		}
+		if err := r.setContactUserSynced(ctx, other, metav1.ConditionFalse, ContactUserNotLinkedReason,
+			"The User this Contact names is linked to another Contact"); err != nil {
+			return nil, err
 		}
 	}
 
-	// No contact referencing this user found.
-	return r.claimContactByEmail(ctx, user)
+	if !emailaddress.Same(contact.Spec.Email, user.Spec.Email) {
+		// Before moving the contact, delete any unlinked contacts with the user's new email
+		// to prevent duplicate emails across contacts
+		if err := r.deleteUnlinkedContactsWithEmail(ctx, user.Spec.Email, contact); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := r.syncContactWithUser(ctx, contact, user); err != nil {
+		return nil, err
+	}
+	return contact, nil
+}
+
+// chooseContact returns the User's own Contact among contacts, or nil when none is. In order of preference:
+//  1. a Contact that names the User and has its email, a linked one first
+//  2. a linked Contact that names the User, whose email is the one the User had before
+//
+// Any other Contact that names the User has an email that was never the User's, as far as Milo knows.
+func (r *UserContactController) chooseContact(contacts []notificationv1alpha1.Contact, user *iamv1alpha1.User) *notificationv1alpha1.Contact {
+	var own []*notificationv1alpha1.Contact
+	for i := range contacts {
+		contact := &contacts[i]
+		if contactNamesUser(contact, user.Name) &&
+			(emailaddress.Same(contact.Spec.Email, user.Spec.Email) || r.contactLinked(contact, user)) {
+			own = append(own, contact)
+		}
+	}
+	if len(own) == 0 {
+		return nil
+	}
+	return slices.MinFunc(own, func(a, b *notificationv1alpha1.Contact) int {
+		return cmp.Or(
+			trueFirst(emailaddress.Same(a.Spec.Email, user.Spec.Email), emailaddress.Same(b.Spec.Email, user.Spec.Email)),
+			trueFirst(r.contactLinked(a, user), r.contactLinked(b, user)),
+			trueFirst(r.isDefaultContact(a, user), r.isDefaultContact(b, user)),
+			compareContactAge(a, b),
+		)
+	})
+}
+
+// contactLinked reports whether Milo linked the Contact to the User it names. A Contact without the condition counts
+// when it is the one Milo creates for the User: the status write that follows the creation may have failed.
+func (r *UserContactController) contactLinked(contact *notificationv1alpha1.Contact, user *iamv1alpha1.User) bool {
+	if c := meta.FindStatusCondition(contact.Status.Conditions, ContactUserSyncedCondition); c != nil {
+		return c.Status == metav1.ConditionTrue
+	}
+	return r.isDefaultContact(contact, user)
+}
+
+// isDefaultContact reports whether the Contact has the namespace and name Milo gives the Contact it creates for the User.
+func (r *UserContactController) isDefaultContact(contact *notificationv1alpha1.Contact, user *iamv1alpha1.User) bool {
+	return contact.Namespace == r.ContactNamespace && contact.Name == defaultContactName(user)
+}
+
+func defaultContactName(user *iamv1alpha1.User) string {
+	return "user-" + user.Name
+}
+
+// compareContactAge orders Contacts by age, the oldest first, then by namespace and name.
+func compareContactAge(a, b *notificationv1alpha1.Contact) int {
+	return cmp.Or(
+		a.CreationTimestamp.Compare(b.CreationTimestamp.Time),
+		strings.Compare(a.Namespace, b.Namespace),
+		strings.Compare(a.Name, b.Name),
+	)
+}
+
+func trueFirst(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return -1
+	default:
+		return 1
+	}
 }
 
 // claimContactByEmail links the user to the Contact with its email, or creates one when there is none.
 // A Contact that names another subject is not taken: its subject cannot change.
+// Among several Contacts with the email, the oldest is taken.
 func (r *UserContactController) claimContactByEmail(ctx context.Context, user *iamv1alpha1.User) (*notificationv1alpha1.Contact, error) {
 	log := log.FromContext(ctx).WithName("claim-contact-by-email").WithValues("user", user.Name, "email", user.Spec.Email)
 
 	// Search for existing Contacts with the same email across all namespaces.
 	contactList := &notificationv1alpha1.ContactList{}
 	if err := r.Client.List(ctx, contactList,
-		client.MatchingFields{contactEmailIndexKey: user.Spec.Email}); err != nil {
+		client.MatchingFields{contactEmailIndexKey: emailaddress.Normalize(user.Spec.Email)}); err != nil {
 		return nil, fmt.Errorf("failed to list contacts by email: %w", err)
 	}
 
 	if len(contactList.Items) > 0 {
-		// Contact with same email exists, update it with SubjectRef
-		contact := &contactList.Items[0]
-		// Any subject here is another one: ensureContactForUser looks for a Contact naming this User first
-		if contact.Spec.SubjectRef != nil {
-			log.Info("Found existing contact with same email, held by another subject", "contact", contact.Name)
-			return nil, errEmailHeld
+		// Several match when their emails differ only in case, from before emails were compared without it
+		for i := range contactList.Items {
+			// Any subject here is another one: ensureContactForUser looks for a Contact naming this User first
+			if contact := &contactList.Items[i]; contact.Spec.SubjectRef != nil {
+				log.Info("Found existing contact with same email, held by another subject", "contact", contact.Name)
+				return nil, errEmailHeld
+			}
 		}
+		oldest := slices.MinFunc(contactList.Items, func(a, b notificationv1alpha1.Contact) int {
+			return compareContactAge(&a, &b)
+		})
+		contact := &oldest
 		log.Info("Found existing contact with same email", "contact", contact.Name)
 		if err := r.syncContactWithUser(ctx, contact, user); err != nil {
 			return nil, err
@@ -389,13 +477,13 @@ func (r *UserContactController) claimContactByEmail(ctx context.Context, user *i
 
 // deleteUnlinkedContactsWithEmail deletes any contacts with the given email that don't have a SubjectRef.
 // This is used to clean up newsletter contacts when a user changes their email to match.
-// The excludeContactName parameter is used to skip the user's own contact.
-func (r *UserContactController) deleteUnlinkedContactsWithEmail(ctx context.Context, email string, excludeContactName string) error {
+// The own parameter is the user's own contact, which is skipped.
+func (r *UserContactController) deleteUnlinkedContactsWithEmail(ctx context.Context, email string, own *notificationv1alpha1.Contact) error {
 	log := log.FromContext(ctx).WithName("delete-unlinked-contacts")
 
 	contactList := &notificationv1alpha1.ContactList{}
 	if err := r.Client.List(ctx, contactList,
-		client.MatchingFields{contactEmailIndexKey: email}); err != nil {
+		client.MatchingFields{contactEmailIndexKey: emailaddress.Normalize(email)}); err != nil {
 		return fmt.Errorf("failed to list contacts by email: %w", err)
 	}
 
@@ -403,7 +491,7 @@ func (r *UserContactController) deleteUnlinkedContactsWithEmail(ctx context.Cont
 		contact := &contactList.Items[i]
 
 		// Skip the user's own contact
-		if contact.Name == excludeContactName {
+		if contact.Namespace == own.Namespace && contact.Name == own.Name {
 			continue
 		}
 
@@ -422,109 +510,112 @@ func (r *UserContactController) deleteUnlinkedContactsWithEmail(ctx context.Cont
 }
 
 // syncContactWithUser synchronizes the Contact with the User's data.
-// It updates the SubjectRef to point to the User and syncs email.
+// It updates the SubjectRef to point to the User, syncs email and names, and marks the Contact as linked.
 func (r *UserContactController) syncContactWithUser(ctx context.Context, contact *notificationv1alpha1.Contact, user *iamv1alpha1.User) error {
 	log := log.FromContext(ctx).WithName("sync-contact-with-user")
 
 	if contactMatchesUser(contact, user) {
 		log.Info("Contact already in sync with user, no update needed", "contact", contact.Name)
+	} else {
+		before := contact.DeepCopy()
+
+		// Only update SubjectRef if it doesn't already point to this user.
+		// This avoids triggering the webhook's immutability check for minor corrections (like missing APIGroup).
+		if !contactNamesUser(contact, user.Name) {
+			contact.Spec.SubjectRef = userSubject(user)
+		}
+
+		contact.Spec.Email = user.Spec.Email
+		contact.Spec.GivenName = user.Spec.GivenName
+		contact.Spec.FamilyName = user.Spec.FamilyName
+
+		if err := r.Client.Patch(ctx, contact, client.MergeFrom(before), client.FieldOwner(userContactFieldOwner)); err != nil {
+			return fmt.Errorf("failed to sync contact with user: %w", err)
+		}
+		log.Info("Synced contact with user", "contact", contact.Name, "user", user.Name, "email", user.Spec.Email)
+	}
+
+	// Also for a Contact that already matched: only a linked Contact follows the User's next change of address
+	return r.setContactUserSynced(ctx, contact, metav1.ConditionTrue, ContactUserSyncedReason,
+		fmt.Sprintf("Contact synced with user %s", user.Name))
+}
+
+// setContactUserSynced sets the Contact's UserSynced condition when it does not have the given status yet.
+// The update carries the resourceVersion read, so it conflicts instead of undoing the conditions an email provider's
+// controller writes to the same list.
+func (r *UserContactController) setContactUserSynced(ctx context.Context, contact *notificationv1alpha1.Contact, status metav1.ConditionStatus, reason, message string) error {
+	if meta.IsStatusConditionPresentAndEqual(contact.Status.Conditions, ContactUserSyncedCondition, status) {
 		return nil
 	}
-
-	// Update the Contact
-	before := contact.DeepCopy()
-
-	// Only update SubjectRef if it doesn't already point to this user.
-	// This avoids triggering the webhook's immutability check for minor corrections (like missing APIGroup).
-	if !contactNamesUser(contact, user.Name) {
-		contact.Spec.SubjectRef = &notificationv1alpha1.SubjectReference{
-			APIGroup: iamv1alpha1.SchemeGroupVersion.Group,
-			Kind:     "User",
-			Name:     user.Name,
-			// Namespace is omitted for cluster-scoped resources like User
-		}
-	}
-
-	contact.Spec.Email = user.Spec.Email
-	contact.Spec.GivenName = user.Spec.GivenName
-	contact.Spec.FamilyName = user.Spec.FamilyName
-
-	if err := r.Client.Patch(ctx, contact, client.MergeFrom(before), client.FieldOwner(userContactFieldOwner)); err != nil {
-		return fmt.Errorf("failed to sync contact with user: %w", err)
-	}
-
-	// Update the status with UserSynced condition
 	meta.SetStatusCondition(&contact.Status.Conditions, metav1.Condition{
 		Type:               ContactUserSyncedCondition,
-		Status:             metav1.ConditionTrue,
-		Reason:             ContactUserSyncedReason,
-		Message:            fmt.Sprintf("Contact synced with user %s", user.Name),
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
 		LastTransitionTime: metav1.Now(),
 	})
-
 	if err := r.Client.Status().Update(ctx, contact); err != nil {
 		return fmt.Errorf("failed to update contact status: %w", err)
 	}
-
-	log.Info("Synced contact with user", "contact", contact.Name, "user", user.Name, "email", user.Spec.Email)
 	return nil
+}
+
+func userSubject(user *iamv1alpha1.User) *notificationv1alpha1.SubjectReference {
+	return &notificationv1alpha1.SubjectReference{
+		APIGroup: iamv1alpha1.SchemeGroupVersion.Group,
+		Kind:     "User",
+		Name:     user.Name,
+		// Namespace is omitted for cluster-scoped resources like User
+	}
 }
 
 // createContactForUser creates a new Contact for the given User.
 func (r *UserContactController) createContactForUser(ctx context.Context, user *iamv1alpha1.User) (*notificationv1alpha1.Contact, error) {
 	log := log.FromContext(ctx).WithName("create-contact-for-user")
 
-	contactName := fmt.Sprintf("user-%s", user.Name)
-
-	contact := &notificationv1alpha1.Contact{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      contactName,
-			Namespace: r.ContactNamespace,
-		},
-		Spec: notificationv1alpha1.ContactSpec{
-			Email:      user.Spec.Email,
-			GivenName:  user.Spec.GivenName,
-			FamilyName: user.Spec.FamilyName,
-			SubjectRef: &notificationv1alpha1.SubjectReference{
-				APIGroup: iamv1alpha1.SchemeGroupVersion.Group,
-				Kind:     "User",
-				Name:     user.Name,
-				// Namespace is omitted for cluster-scoped resources like User
+	// The second name is for a User whose first is taken by a Contact with someone else's email
+	for _, name := range []string{defaultContactName(user), defaultContactName(user) + "-2"} {
+		contact := &notificationv1alpha1.Contact{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: r.ContactNamespace,
 			},
-		},
-	}
+			Spec: notificationv1alpha1.ContactSpec{
+				Email:      user.Spec.Email,
+				GivenName:  user.Spec.GivenName,
+				FamilyName: user.Spec.FamilyName,
+				SubjectRef: userSubject(user),
+			},
+		}
 
-	if err := r.Client.Create(ctx, contact); err != nil {
-		if apierrors.IsAlreadyExists(err) {
-			// Contact already exists (race condition), try to update it instead
-			log.Info("Contact already exists, attempting to update", "contact", contactName)
-			existingContact := &notificationv1alpha1.Contact{}
-			if getErr := r.Client.Get(ctx, types.NamespacedName{Name: contactName, Namespace: r.ContactNamespace}, existingContact); getErr != nil {
+		err := r.Client.Create(ctx, contact)
+		if err == nil {
+			log.Info("Created contact for user", "contact", name, "user", user.Name)
+		} else if apierrors.IsAlreadyExists(err) {
+			// Created since the lists were read, or not the User's
+			contact = &notificationv1alpha1.Contact{}
+			if getErr := r.Client.Get(ctx, types.NamespacedName{Name: name, Namespace: r.ContactNamespace}, contact); getErr != nil {
 				return nil, fmt.Errorf("failed to get existing contact: %w", getErr)
 			}
-			if err := r.syncContactWithUser(ctx, existingContact, user); err != nil {
-				return nil, err
+			sameEmail := emailaddress.Same(contact.Spec.Email, user.Spec.Email)
+			unclaimed := contact.Spec.SubjectRef == nil && sameEmail
+			own := contactNamesUser(contact, user.Name) && (sameEmail || r.contactLinked(contact, user))
+			if !unclaimed && !own {
+				log.Info("Contact name is taken by a contact that is not the user's", "contact", name)
+				continue
 			}
-			return existingContact, nil
+			log.Info("Contact already exists, attempting to update", "contact", name)
+		} else {
+			return nil, fmt.Errorf("failed to create contact: %w", err)
 		}
-		return nil, fmt.Errorf("failed to create contact: %w", err)
+
+		if err := r.syncContactWithUser(ctx, contact, user); err != nil {
+			return nil, err
+		}
+		return contact, nil
 	}
 
-	// Update the status with UserSynced condition
-	meta.SetStatusCondition(&contact.Status.Conditions, metav1.Condition{
-		Type:               ContactUserSyncedCondition,
-		Status:             metav1.ConditionTrue,
-		Reason:             ContactUserSyncedReason,
-		Message:            fmt.Sprintf("Contact created and synced with user %s", user.Name),
-		LastTransitionTime: metav1.Now(),
-	})
-
-	if err := r.Client.Status().Update(ctx, contact); err != nil {
-		return nil, fmt.Errorf("failed to update contact status: %w", err)
-	}
-
-	log.Info("Created contact for user", "contact", contactName, "user", user.Name)
-	return contact, nil
+	return nil, fmt.Errorf("every name for the contact of user %s is taken by a contact that is not the user's", user.Name)
 }
 
 // findContactsForDeletedUser finds all Contacts that reference a given User.
@@ -569,11 +660,13 @@ func (r *UserContactController) findContactsForDeletedUser(ctx context.Context, 
 	return requests
 }
 
-// findUsersWaitingForContact finds the Users with a Contact's email that the Contact does not name.
-// Used to reconcile a user whose email is held when that Contact is released or deleted.
+// findUsersWaitingForContact finds the Users with a Contact's email that are not linked to it.
+// Used to reconcile a user whose email is held when that Contact is released or deleted, and to link a new Contact
+// that names its own User. Reconciling a User writes nothing once its Contacts have their conditions, so a Contact
+// that names the User and stays unlinked does not make this loop.
 func (r *UserContactController) findUsersWaitingForContact(ctx context.Context, obj client.Object) []reconcile.Request {
 	contact, ok := obj.(*notificationv1alpha1.Contact)
-	if !ok || contact.Spec.Email == "" {
+	if !ok || emailaddress.Normalize(contact.Spec.Email) == "" {
 		return nil
 	}
 
@@ -581,15 +674,16 @@ func (r *UserContactController) findUsersWaitingForContact(ctx context.Context, 
 
 	userList := &iamv1alpha1.UserList{}
 	if err := r.Client.List(ctx, userList,
-		client.MatchingFields{userContactEmailIndexKey: contact.Spec.Email}); err != nil {
+		client.MatchingFields{userContactEmailIndexKey: emailaddress.Normalize(contact.Spec.Email)}); err != nil {
 		log.Error(err, "Failed to list users by email")
 		return nil
 	}
 
 	var requests []reconcile.Request
 	for _, user := range userList.Items {
-		// The Contact's own subject is reconciled through its own events
-		if contactNamesUser(contact, user.Name) {
+		// Already linked: the User's own events cover the rest
+		if contactNamesUser(contact, user.Name) &&
+			meta.IsStatusConditionTrue(contact.Status.Conditions, ContactUserSyncedCondition) {
 			continue
 		}
 		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: user.Name}})
@@ -640,16 +734,17 @@ func (r *UserContactController) SetupWithManager(mgr ctrl.Manager) error {
 	return nil
 }
 
-// indexContactByEmail indexes a Contact by its email.
+// indexContactByEmail indexes a Contact by its normalized email.
 func indexContactByEmail(obj client.Object) []string {
 	contact, ok := obj.(*notificationv1alpha1.Contact)
 	if !ok {
 		return nil
 	}
-	if contact.Spec.Email == "" {
+	email := emailaddress.Normalize(contact.Spec.Email)
+	if email == "" {
 		return nil
 	}
-	return []string{contact.Spec.Email}
+	return []string{email}
 }
 
 // indexContactBySubjectName indexes a Contact by the name of its subject.
@@ -664,16 +759,17 @@ func indexContactBySubjectName(obj client.Object) []string {
 	return []string{contact.Spec.SubjectRef.Name}
 }
 
-// indexUserByEmail indexes a User by its email.
+// indexUserByEmail indexes a User by its normalized email.
 func indexUserByEmail(obj client.Object) []string {
 	user, ok := obj.(*iamv1alpha1.User)
 	if !ok {
 		return nil
 	}
-	if user.Spec.Email == "" {
+	email := emailaddress.Normalize(user.Spec.Email)
+	if email == "" {
 		return nil
 	}
-	return []string{user.Spec.Email}
+	return []string{email}
 }
 
 // contactNamesUser reports whether the Contact's subject is the named User.

@@ -137,6 +137,81 @@ func TestUserContactWithWebhook(t *testing.T) {
 			return apierrors.IsNotFound(env.server.Get(env.ctx, client.ObjectKeyFromObject(contact), &notificationv1alpha1.Contact{}))
 		}, "the rejected user's Contact is deleted")
 	})
+
+	t.Run("a User and a Contact for them created close together settle", func(t *testing.T) {
+		user := &iamv1alpha1.User{
+			ObjectMeta: metav1.ObjectMeta{Name: "together-user"},
+			Spec:       iamv1alpha1.UserSpec{Email: "together@example.com", GivenName: "Test", FamilyName: "User"},
+		}
+		require.NoError(t, env.client.Create(env.ctx, user))
+		contact := contactNaming(user.Name, testContactNamespace, "together", "Together@example.com")
+		require.NoError(t, env.client.Create(env.ctx, contact), "admission reads the User live")
+		env.setAccess(t, user, iamv1alpha1.PlatformAccessStateApproved)
+		env.waitReason(t, user, UserContactSyncedReason)
+		env.waitLinked(t, contact, "together@example.com")
+		require.Equal(t, contact.Name, env.contactOf(t, user).Name)
+		env.requireQuiet(t)
+	})
+
+	t.Run("a new Contact for a User is linked without another change to the User", func(t *testing.T) {
+		user := env.user(t, "relink-user", "relink@example.com")
+		env.waitReason(t, user, UserContactSyncedReason)
+		env.requireQuiet(t) // a late reconcile after the deletion would create another Contact
+		require.NoError(t, env.client.Delete(env.ctx, env.contactOf(t, user)))
+		contact := contactNaming(user.Name, testContactNamespace, "relink", "relink@example.com")
+		// The webhook's cache may still hold the deleted Contact
+		env.eventually(t, func() bool { return env.client.Create(env.ctx, contact.DeepCopy()) == nil }, "the Contact is admitted")
+		env.waitLinked(t, contact, "relink@example.com")
+	})
+
+	t.Run("an email changed twice quickly settles at the last one", func(t *testing.T) {
+		user := env.user(t, "twice-user", "twice-1@example.com")
+		contact := env.contactOf(t, user)
+		env.waitLinked(t, contact, "twice-1@example.com")
+		env.setEmail(t, user, "twice-2@example.com")
+		env.setEmail(t, user, "twice-3@example.com")
+		env.waitLinked(t, contact, "twice-3@example.com")
+		env.waitReason(t, user, UserContactSyncedReason)
+		env.requireQuiet(t)
+		env.waitReason(t, user, UserContactSyncedReason)
+		require.Equal(t, contact.Name, env.contactOf(t, user).Name)
+	})
+
+	t.Run("a Contact with another email that names the User is refused, and an older one is left alone", func(t *testing.T) {
+		user := env.user(t, "stray-user", "stray@example.com")
+		own := env.contactOf(t, user)
+		env.waitLinked(t, own, "stray@example.com")
+		err := env.client.Create(env.ctx, contactNaming(user.Name, testContactNamespace, "a-stray", "stranger@example.com"))
+		require.True(t, apierrors.IsInvalid(err), "got %v", err)
+		require.NotContains(t, err.Error(), "stray@example.com")
+
+		// Admitted while the User had that email, as an older Milo admitted it with any. Its condition says linked.
+		other := &iamv1alpha1.User{ObjectMeta: metav1.ObjectMeta{Name: "older-user"}, Spec: iamv1alpha1.UserSpec{Email: "older-stranger@example.com"}}
+		require.NoError(t, env.client.Create(env.ctx, other))
+		env.cached(t, other)
+		stray := contactNaming(other.Name, testContactNamespace, "a-older-stray", "older-stranger@example.com")
+		require.NoError(t, env.client.Create(env.ctx, stray))
+		env.setEmail(t, other, "older@example.com")
+		env.setAccess(t, other, iamv1alpha1.PlatformAccessStateApproved)
+		env.waitReason(t, other, UserContactSyncedReason)
+		created := &notificationv1alpha1.Contact{ObjectMeta: metav1.ObjectMeta{Name: "user-older-user", Namespace: testContactNamespace}}
+		env.waitLinked(t, created, "older@example.com")
+		env.requireQuiet(t) // a late reconcile would correct the condition before the test sees it
+		env.linkedByOlderMilo(t, stray)
+
+		env.setEmail(t, other, "older-2@example.com")
+		env.touch(t, other)
+		env.waitLinked(t, created, "older-2@example.com")
+		got := &notificationv1alpha1.Contact{}
+		require.NoError(t, env.server.Get(env.ctx, client.ObjectKeyFromObject(stray), got))
+		require.Equal(t, stray.Spec, got.Spec)
+		require.False(t, meta.IsStatusConditionTrue(got.Status.Conditions, ContactUserSyncedCondition))
+
+		// It stays updatable, and can stop naming the User.
+		before := got.DeepCopy()
+		got.Spec.SubjectRef = nil
+		require.NoError(t, env.client.Patch(env.ctx, got, client.MergeFrom(before)))
+	})
 }
 
 func startContactEnv(t *testing.T) *contactEnv {
@@ -419,6 +494,53 @@ func (e *contactEnv) waitReason(t *testing.T, user *iamv1alpha1.User, want strin
 		reason, err := e.readReason(user)
 		return err == nil && reason == want
 	}, user.Name+" never reported "+want)
+}
+
+func (e *contactEnv) setEmail(t *testing.T, user *iamv1alpha1.User, email string) {
+	t.Helper()
+	e.patchUser(t, user, func(u *iamv1alpha1.User) { u.Spec.Email = email })
+}
+
+// waitLinked waits until the Contact has the email and is linked to its User.
+func (e *contactEnv) waitLinked(t *testing.T, contact *notificationv1alpha1.Contact, email string) {
+	t.Helper()
+	e.eventually(t, func() bool {
+		got := &notificationv1alpha1.Contact{}
+		return e.server.Get(e.ctx, client.ObjectKeyFromObject(contact), got) == nil && got.Spec.Email == email &&
+			meta.IsStatusConditionTrue(got.Status.Conditions, ContactUserSyncedCondition)
+	}, "the Contact "+contact.Name+" was never linked with "+email)
+}
+
+// linkedByOlderMilo marks a Contact as linked, as an older Milo did for any Contact that named the User.
+func (e *contactEnv) linkedByOlderMilo(t *testing.T, contact *notificationv1alpha1.Contact) {
+	t.Helper()
+	e.eventually(t, func() bool {
+		got := &notificationv1alpha1.Contact{}
+		if e.server.Get(e.ctx, client.ObjectKeyFromObject(contact), got) != nil {
+			return false
+		}
+		return e.client.Status().Update(e.ctx, withUserSynced(got, metav1.ConditionTrue)) == nil
+	}, "the Contact's condition was never set")
+	e.eventually(t, func() bool {
+		got := &notificationv1alpha1.Contact{}
+		return e.client.Get(e.ctx, client.ObjectKeyFromObject(contact), got) == nil &&
+			meta.IsStatusConditionTrue(got.Status.Conditions, ContactUserSyncedCondition)
+	}, "the cache never saw the Contact's condition")
+}
+
+// requireQuiet checks that the user-contact controller stops: no failing retries, and no reconcile that its own writes
+// keep triggering.
+func (e *contactEnv) requireQuiet(t *testing.T) {
+	t.Helper()
+	count := func() float64 { return reconciles(t, "error") + reconciles(t, "success") }
+	last := count()
+	e.eventually(t, func() bool {
+		time.Sleep(2 * time.Second)
+		now := count()
+		quiet := now == last
+		last = now
+		return quiet
+	}, "the user-contact controller never came to rest")
 }
 
 // touch changes a label on the User, which the user-contact controller sees as an update.
