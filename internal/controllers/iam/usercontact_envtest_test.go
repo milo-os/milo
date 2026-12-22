@@ -153,6 +153,31 @@ func TestUserContactWithWebhook(t *testing.T) {
 		env.requireQuiet(t)
 	})
 
+	t.Run("the Contact of a User awaiting approval follows an email changed before approval", func(t *testing.T) {
+		user := &iamv1alpha1.User{
+			ObjectMeta: metav1.ObjectMeta{Name: "waiting-user"},
+			Spec:       iamv1alpha1.UserSpec{Email: "waiting-1@example.com", GivenName: "Test", FamilyName: "User"},
+		}
+		require.NoError(t, env.client.Create(env.ctx, user))
+		env.setAccess(t, user, iamv1alpha1.PlatformAccessStatePending)
+		contact := contactNaming(user.Name, testContactNamespace, "waiting", "waiting-1@example.com")
+		require.NoError(t, env.client.Create(env.ctx, contact))
+		env.waitLinked(t, contact, "waiting-1@example.com")
+		env.waitReason(t, user, UserContactAwaitingApprovalReason)
+
+		env.setEmail(t, user, "waiting-2@example.com")
+		env.requireQuiet(t)
+		got := &notificationv1alpha1.Contact{}
+		require.NoError(t, env.server.Get(env.ctx, client.ObjectKeyFromObject(contact), got))
+		require.Equal(t, contact.Spec, got.Spec, "no spec changes before approval")
+
+		env.setAccess(t, user, iamv1alpha1.PlatformAccessStateApproved)
+		env.waitLinked(t, contact, "waiting-2@example.com")
+		env.waitReason(t, user, UserContactSyncedReason)
+		env.requireQuiet(t)
+		require.Equal(t, contact.Name, env.contactOf(t, user).Name, "the only Contact of the User")
+	})
+
 	t.Run("a new Contact for a User is linked without another change to the User", func(t *testing.T) {
 		user := env.user(t, "relink-user", "relink@example.com")
 		env.waitReason(t, user, UserContactSyncedReason)
@@ -185,17 +210,12 @@ func TestUserContactWithWebhook(t *testing.T) {
 		require.True(t, apierrors.IsInvalid(err), "got %v", err)
 		require.NotContains(t, err.Error(), "stray@example.com")
 
-		// Admitted while the User had that email, as an older Milo admitted it with any. Its condition says linked.
-		other := &iamv1alpha1.User{ObjectMeta: metav1.ObjectMeta{Name: "older-user"}, Spec: iamv1alpha1.UserSpec{Email: "older-stranger@example.com"}}
-		require.NoError(t, env.client.Create(env.ctx, other))
-		env.cached(t, other)
-		stray := contactNaming(other.Name, testContactNamespace, "a-older-stray", "older-stranger@example.com")
-		require.NoError(t, env.client.Create(env.ctx, stray))
-		env.setEmail(t, other, "older@example.com")
-		env.setAccess(t, other, iamv1alpha1.PlatformAccessStateApproved)
-		env.waitReason(t, other, UserContactSyncedReason)
-		created := &notificationv1alpha1.Contact{ObjectMeta: metav1.ObjectMeta{Name: "user-older-user", Namespace: testContactNamespace}}
+		// An older Milo admitted a Contact with any email, and its condition says linked.
+		other := env.user(t, "older-user", "older@example.com")
+		created := env.contactOf(t, other)
 		env.waitLinked(t, created, "older@example.com")
+		stray := contactNaming(other.Name, testContactNamespace, "a-older-stray", "older-stranger@example.com")
+		env.withoutValidation(t, stray)
 		env.requireQuiet(t) // a late reconcile would correct the condition before the test sees it
 		env.linkedByOlderMilo(t, stray)
 
@@ -509,6 +529,25 @@ func (e *contactEnv) waitLinked(t *testing.T, contact *notificationv1alpha1.Cont
 		return e.server.Get(e.ctx, client.ObjectKeyFromObject(contact), got) == nil && got.Spec.Email == email &&
 			meta.IsStatusConditionTrue(got.Status.Conditions, ContactUserSyncedCondition)
 	}, "the Contact "+contact.Name+" was never linked with "+email)
+}
+
+// withoutValidation creates a Contact while the API server does not call the validating webhook, then waits until it
+// calls the webhook again.
+func (e *contactEnv) withoutValidation(t *testing.T, contact *notificationv1alpha1.Contact) {
+	t.Helper()
+	configs := &admissionregistrationv1.ValidatingWebhookConfigurationList{}
+	require.NoError(t, e.server.List(e.ctx, configs))
+	require.Len(t, configs.Items, 1)
+	config := &configs.Items[0]
+	require.NoError(t, e.client.Delete(e.ctx, config))
+	e.eventually(t, func() bool { return e.client.Create(e.ctx, contact.DeepCopy()) == nil }, "the webhook was never off")
+
+	config.ResourceVersion, config.UID = "", ""
+	require.NoError(t, e.client.Create(e.ctx, config))
+	probe := contactNaming(contact.Spec.SubjectRef.Name, contact.Namespace, "probe", "probe@example.com")
+	e.eventually(t, func() bool {
+		return apierrors.IsInvalid(e.client.Create(e.ctx, probe.DeepCopy(), client.DryRunAll))
+	}, "the webhook was never on again")
 }
 
 // linkedByOlderMilo marks a Contact as linked, as an older Milo did for any Contact that named the User.

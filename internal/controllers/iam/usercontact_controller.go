@@ -37,9 +37,8 @@ const (
 	// userContactFieldOwner is the field manager name used for server-side apply/patch operations.
 	userContactFieldOwner = "user-contact-controller"
 
-	// ContactUserSyncedCondition is the condition type that tracks sync status with a User. It is True on the one
-	// Contact Milo linked to the User, which is the Contact that follows a change of the User's address.
-	ContactUserSyncedCondition = "UserSynced"
+	// ContactUserSyncedCondition is the condition type that tracks sync status with a User.
+	ContactUserSyncedCondition = notificationv1alpha1.ContactUserSyncedCondition
 
 	// ContactUserSyncedReason indicates the contact was successfully synced with a user.
 	ContactUserSyncedReason = "SyncedWithUser"
@@ -63,7 +62,7 @@ const (
 	// subject cannot change once set, so the user is linked only when that Contact is released.
 	UserContactEmailHeldReason = "EmailHeldByAnotherUser"
 
-	// UserContactAwaitingApprovalReason indicates the user has no Contact yet because its platform access is not
+	// UserContactAwaitingApprovalReason indicates the user is given no Contact yet because its platform access is not
 	// Approved. A Contact puts the user on marketing lists, so it waits for approval.
 	UserContactAwaitingApprovalReason = "AwaitingPlatformAccessApproval"
 
@@ -79,7 +78,8 @@ var errEmailHeld = errors.New("the Contact for this email belongs to another sub
 // A Contact puts the user on marketing lists, so the controller acts on the user's platform access state:
 //   - Approved: the user gets a Contact, as described below.
 //   - Rejected: the Contacts that name the user are deleted.
-//   - Pending, Suspended, or not yet set: no Contact is created or linked, and an existing one is kept.
+//   - Pending, Suspended, or not yet set: no Contact is created, claimed or changed. One that already names the user
+//     and has its email is only marked as linked, so it still follows the user if the email changes before approval.
 //
 // When an approved User is created or updated, it searches for existing Contacts with the same email.
 // If no Contact is found, a new Contact referencing the User is created.
@@ -136,8 +136,11 @@ func (r *UserContactController) Reconcile(ctx context.Context, req ctrl.Request)
 			"The user's platform access is Rejected, so it has no Contact")
 	default:
 		log.Info("User's platform access is not approved, not creating a Contact", "platformAccess", user.Status.PlatformAccess)
-		return ctrl.Result{}, r.setUserContactCondition(ctx, user, metav1.ConditionFalse, UserContactAwaitingApprovalReason,
-			"The user gets a Contact once its platform access is Approved")
+		if err := r.setUserContactCondition(ctx, user, metav1.ConditionFalse, UserContactAwaitingApprovalReason,
+			"The user gets a Contact once its platform access is Approved"); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.markExistingContact(ctx, user)
 	}
 
 	// Ensure a Contact exists for this User
@@ -335,27 +338,18 @@ func (r *UserContactController) updateUserStatus(ctx context.Context, user *iamv
 func (r *UserContactController) ensureContactForUser(ctx context.Context, user *iamv1alpha1.User) (*notificationv1alpha1.Contact, error) {
 	log := log.FromContext(ctx).WithName("ensure-contact-for-user").WithValues("user", user.Name, "email", user.Spec.Email)
 
-	contactList := &notificationv1alpha1.ContactList{}
-	if err := r.Client.List(ctx, contactList,
-		client.MatchingFields{contactSubjectNameIndexKey: user.Name}); err != nil {
-		return nil, fmt.Errorf("failed to list contacts by subject name: %w", err)
+	contacts, err := r.contactsWithSubjectName(ctx, user)
+	if err != nil {
+		return nil, err
 	}
-
-	contact := r.chooseContact(contactList.Items, user)
+	contact := r.chooseContact(contacts, user)
 	if contact == nil {
 		return r.claimContactByEmail(ctx, user)
 	}
 	log.Info("Found existing contact of this user", "contact", contact.Name)
 
-	for i := range contactList.Items {
-		other := &contactList.Items[i]
-		if other == contact || !contactNamesUser(other, user.Name) || !r.contactLinked(other, user) {
-			continue
-		}
-		if err := r.setContactUserSynced(ctx, other, metav1.ConditionFalse, ContactUserNotLinkedReason,
-			"The User this Contact names is linked to another Contact"); err != nil {
-			return nil, err
-		}
+	if err := r.unlinkOtherContacts(ctx, contacts, contact, user); err != nil {
+		return nil, err
 	}
 
 	if !emailaddress.Same(contact.Spec.Email, user.Spec.Email) {
@@ -370,6 +364,49 @@ func (r *UserContactController) ensureContactForUser(ctx context.Context, user *
 		return nil, err
 	}
 	return contact, nil
+}
+
+// markExistingContact marks the Contact that names the User and has its email as the linked one. It writes only the
+// status of Contacts: it serves Users that are not approved, which get no Contact and whose Contacts stay as they are.
+func (r *UserContactController) markExistingContact(ctx context.Context, user *iamv1alpha1.User) error {
+	contacts, err := r.contactsWithSubjectName(ctx, user)
+	if err != nil {
+		return err
+	}
+	contact := r.chooseContact(contacts, user)
+	if contact == nil || !emailaddress.Same(contact.Spec.Email, user.Spec.Email) {
+		return nil
+	}
+	if err := r.unlinkOtherContacts(ctx, contacts, contact, user); err != nil {
+		return err
+	}
+	return r.setContactUserSynced(ctx, contact, metav1.ConditionTrue, ContactUserSyncedReason,
+		fmt.Sprintf("Contact linked to user %s", user.Name))
+}
+
+// contactsWithSubjectName lists the Contacts whose subject has the User's name.
+func (r *UserContactController) contactsWithSubjectName(ctx context.Context, user *iamv1alpha1.User) ([]notificationv1alpha1.Contact, error) {
+	contactList := &notificationv1alpha1.ContactList{}
+	if err := r.Client.List(ctx, contactList,
+		client.MatchingFields{contactSubjectNameIndexKey: user.Name}); err != nil {
+		return nil, fmt.Errorf("failed to list contacts by subject name: %w", err)
+	}
+	return contactList.Items, nil
+}
+
+// unlinkOtherContacts marks every linked Contact of the User except own, an element of contacts, as not linked.
+func (r *UserContactController) unlinkOtherContacts(ctx context.Context, contacts []notificationv1alpha1.Contact, own *notificationv1alpha1.Contact, user *iamv1alpha1.User) error {
+	for i := range contacts {
+		other := &contacts[i]
+		if other == own || !contactNamesUser(other, user.Name) || !r.contactLinked(other, user) {
+			continue
+		}
+		if err := r.setContactUserSynced(ctx, other, metav1.ConditionFalse, ContactUserNotLinkedReason,
+			"The User this Contact names is linked to another Contact"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // chooseContact returns the User's own Contact among contacts, or nil when none is. In order of preference:

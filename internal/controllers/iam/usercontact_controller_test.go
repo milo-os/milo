@@ -983,3 +983,72 @@ func TestUserContactController_FindUsersWaitingForContact(t *testing.T) {
 		})
 	}
 }
+
+var unapprovedStates = map[string]iamv1alpha1.PlatformAccessState{
+	"unset":     "",
+	"pending":   iamv1alpha1.PlatformAccessStatePending,
+	"suspended": iamv1alpha1.PlatformAccessStateSuspended,
+}
+
+func requireAwaitingApproval(t *testing.T, c client.Client, user *iamv1alpha1.User) {
+	t.Helper()
+	got := &iamv1alpha1.User{}
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(user), got))
+	cond := meta.FindStatusCondition(got.Status.Conditions, UserContactSyncedCondition)
+	require.NotNil(t, cond)
+	require.Equal(t, metav1.ConditionFalse, cond.Status)
+	require.Equal(t, UserContactAwaitingApprovalReason, cond.Reason)
+}
+
+// A Contact marked while the User waits is still the User's when the email changes before approval.
+func TestUserContactController_UnapprovedUserKeepsItsContact(t *testing.T) {
+	for name, state := range unapprovedStates {
+		t.Run(name, func(t *testing.T) {
+			user := approvedUser("test@example.com")
+			user.Status.PlatformAccess = state
+			own := contactNaming(user.Name, "elsewhere", "own", "Test@example.com")
+			stray := withUserSynced(contactNaming(user.Name, "a", "a", "stranger@example.com"), metav1.ConditionTrue)
+			controller, c := newUserContactTestController(t, user, own, stray)
+
+			reconcileUserContact(t, controller, user)
+			requireLinked(t, c, client.ObjectKeyFromObject(own), "Test@example.com")
+			require.Equal(t, own.Spec, readContact(t, c, own).Spec)
+			require.Equal(t, stray.Spec, readContact(t, c, stray).Spec)
+			requireAwaitingApproval(t, c, user)
+
+			changeEmail(t, c, user, "moved@example.com")
+			reconcileUserContact(t, controller, user)
+			require.Equal(t, own.Spec, readContact(t, c, own).Spec, "a Contact moves only once the User is approved")
+
+			got := &iamv1alpha1.User{}
+			require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(user), got))
+			got.Status.PlatformAccess = iamv1alpha1.PlatformAccessStateApproved
+			require.NoError(t, c.Status().Update(context.Background(), got))
+			reconcileUserContact(t, controller, user)
+			requireLinked(t, c, client.ObjectKeyFromObject(own), "moved@example.com")
+			contacts := &notificationv1alpha1.ContactList{}
+			require.NoError(t, c.List(context.Background(), contacts))
+			require.Len(t, contacts.Items, 2, "no further Contact")
+		})
+	}
+}
+
+func TestUserContactController_UnapprovedUserMismatchedContactUntouched(t *testing.T) {
+	for name, state := range unapprovedStates {
+		for contactName, namespace := range map[string]string{"a": "a", "user-test-user": testContactNamespace} {
+			t.Run(name+"/"+contactName, func(t *testing.T) {
+				user := approvedUser("test@example.com")
+				user.Status.PlatformAccess = state
+				stray := contactNaming(user.Name, namespace, contactName, "stranger@example.com")
+				controller, c := newUserContactTestController(t, user, stray)
+				before := readContact(t, c, stray)
+				reconcileUserContact(t, controller, user)
+				require.Equal(t, before, readContact(t, c, stray))
+				contacts := &notificationv1alpha1.ContactList{}
+				require.NoError(t, c.List(context.Background(), contacts))
+				require.Len(t, contacts.Items, 1)
+				requireAwaitingApproval(t, c, user)
+			})
+		}
+	}
+}
