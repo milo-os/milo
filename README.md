@@ -67,34 +67,81 @@ scaled vendors. Here are some examples:
 - Payments can be provided by Stripe, Adyen, etc.
 - Tax and financial compliance can be provided by Avalara, NetSuite, etc.
 
-## What We're Starting With
+## What's Built Today
 
 There are a few big "System of Record" buckets to which we think folks should
 have programmatic access, namely: contacts, accounts, products, vendors, and
-assets.
+assets. Most of what's below lives in this repo; some capabilities ship as
+separate services in the [milo-os](https://github.com/milo-os) org. Everything
+is alpha and its APIs may change.
+
+System of record:
+
+- Customers: Organizations, projects, and memberships with invitations and
+  project suspension workflows.
+- Identity & Access: Users, groups, roles, policy bindings, service accounts,
+  and passkeys, with authentication via
+  [Zitadel](https://github.com/milo-os/zitadel-provider) and authorization via
+  [OpenFGA](https://github.com/milo-os/openfga-provider).
+- Staff Management: Platform access approvals and invitations as the source of
+  truth for staff RBAC.
+- Vendors: A vendor registry that publishes a public subprocessor list
+  ([compliance](https://github.com/milo-os/compliance)), synced from
+  [Ramp](https://github.com/milo-os/ramp-provider).
+- Contacts: Contacts and contact groups with auto-enrollment, opt-in/opt-out,
+  and email broadcasts via [Resend](https://github.com/milo-os/resend-provider)
+  and [Loops](https://github.com/milo-os/loops-provider).
+- Audit Logs: Searchable audit logs and a plain-English activity feed across
+  every resource ([activity](https://github.com/milo-os/activity),
+  [search](https://github.com/milo-os/search)).
+
+Product experience:
+
+- Product Catalog: A registry of every service that billing, quota, and the
+  portal read from ([service-catalog](https://github.com/milo-os/service-catalog)).
+- Entitlements & Quotas: Feature access, tiering, and quota enforcement per
+  organization and project.
+- Pricing: Price lists, metered and fixed prices, versioned offers, discounts,
+  and credits ([billing](https://github.com/milo-os/billing)).
+- Agreements: Versioned AuP, ToS, and other documents with recorded
+  click-through acceptance.
+- Fraud & Abuse: Sign-up risk scoring with MaxMind and reCAPTCHA, plus
+  enforcement policies ([fraud](https://github.com/milo-os/fraud)).
+- Feedback: Public roadmap, votes, changelog, and security reports
+  ([feedback](https://github.com/milo-os/feedback)).
+
+Go-to-market:
+
+- Billing: Billing accounts, payment methods, and invoices, with
+  [Stripe](https://github.com/milo-os/stripe-provider) as the reference
+  payment provider.
+- Usage Metering: A usage pipeline and meter definitions, invoiced via
+  [OpenMeter](https://github.com/milo-os/openmeter-provider) or
+  [Amberflo](https://github.com/milo-os/amberflo-provider).
+- Payment Terms: Invoice terms and sponsored access, with an application and
+  approval flow and purchase order numbers printed on invoices.
+- Contracts: Setup fees, fixed-term pricing, contract start dates, and
+  first-invoice previews.
+- Product Analytics: Platform activity turned into analytics events via
+  [RudderStack](https://github.com/milo-os/rudderstack-provider).
+
+## What's Planned
+
+We see integrated commercial functionality as the big unlock for scale. Here are
+some areas we're working on or planning:
 
 - Operator Portal: Hosted admin panel for a "single pane of glass" business
   view.
-- Contacts: Marketing contacts management with dynamic lists and opt-in.
-- Customers: User, Account, Parent Account management w/ standard workflows.
-- Staff Management: A source of truth for RBAC and related workflows.
-- Vendor Profiles: Supplier profiles with related documents.
-- Fraud & Abuse: Basic risk and fraud scoring for user sign ups
-- Agreements: Online and offline management of AuP, ToS, MSA, NDA, etc.
-- Audit Logs: Unified cross platform event and audit logs.
-- Product Catalog: Programmable foundation for billing, quoting, feature access.
-- Pricing: Transparent pricing models tailored for scalability and flexibility.
-- Entitlements: Management of feature access, quotas and tiering.
-
-## Future Capabilities
-
-We see integrated commercial functionality as the big unlock for scale. Here are
-some areas we're planning to work on:
-
-- Privacy: GDPR policy management with sub-processor and change notifications
-- Deal Rooms: Hosted trust centers for quotes, policies, & agreements
+- CRM: Companies, people, and opportunities, with sales-led organization
+  onboarding ([crm](https://github.com/milo-os/crm), in progress).
+- Parent Accounts: Account hierarchies for resellers and enterprises.
+- Billing Ledger: Account statements and a two-sided ledger of invoices,
+  payments, credits, and refunds.
+- Contract Renewals: Renewal handling for term contracts.
+- Offline Agreements: Recording signed MSAs, NDAs, and other offline
+  agreements.
+- Privacy: GDPR policy management with sub-processor change notifications.
 - Quoting: Generate and manage quotes for streamlined sales engagements.
 - Order Management: A workflow for contract and order lifecycle management.
-- Purchase Orders: An API to support end user procurement tracking
-- Billing: A centralized hub for account statements, two sided ledger, & invoice
-  status
+- Purchase Orders: An API to support end user procurement tracking.
+- Deal Rooms: Hosted trust centers for quotes, policies, & agreements.
