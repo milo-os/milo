@@ -7,7 +7,7 @@ spec:
   subject:
     apiGroup: iam.miloapis.com
     kind: User
-    name: admin
+    name: visibility-test-user
   familyName: Visibility
   givenName: Test
   email: visibility-test@test.local

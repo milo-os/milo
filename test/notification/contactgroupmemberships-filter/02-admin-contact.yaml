@@ -10,4 +10,4 @@ spec:
     name: admin
   familyName: Admin
   givenName: Test
-  email: admin-filter@test.local
+  email: admin@test.local

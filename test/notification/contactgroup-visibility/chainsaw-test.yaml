@@ -16,8 +16,22 @@ spec:
       kubeconfig: kubeconfig-user
   steps:
   - name: setup-contact
-    description: Create the contact associated with admin user
+    description: Create a user of this suite and the contact associated with it
     try:
+    # A Contact must have the address of the User it names, and only one Contact can have an address. The suite
+    # creates its own User, so its Contact cannot collide with one of another suite.
+    - apply:
+        file: 01-test-user.yaml
+    # Until the controller manager has seen the User, it removes the User from a Contact that names it
+    - wait:
+        apiVersion: iam.miloapis.com/v1alpha1
+        kind: User
+        name: visibility-test-user
+        timeout: 60s
+        for:
+          condition:
+            name: Ready
+            value: 'True'
     - apply:
         file: 02-test-contact.yaml
     - assert:

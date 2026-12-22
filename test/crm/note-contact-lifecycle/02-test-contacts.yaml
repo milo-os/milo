@@ -12,7 +12,7 @@ spec:
     name: test-crm-note-user
   familyName: CrmNote
   givenName: ContactOne
-  email: contact-one@example.com
+  email: test-crm-note-user@example.com
 
 ---
 apiVersion: notification.miloapis.com/v1alpha1

@@ -12,14 +12,27 @@ This test verifies:
 
 | # | Name | Bindings | Try | Catch | Finally | Cleanup |
 |:-:|---|:-:|:-:|:-:|:-:|:-:|
-| 1 | [setup-admin-contact](#step-setup-admin-contact) | 0 | 2 | 0 | 0 | 0 |
-| 2 | [setup-test-user-contact](#step-setup-test-user-contact) | 0 | 2 | 0 | 0 | 0 |
-| 3 | [verify-filter-only-shows-test-user-contact](#step-verify-filter-only-shows-test-user-contact) | 0 | 1 | 0 | 0 | 0 |
-| 4 | [verify-field-selector-override](#step-verify-field-selector-override) | 0 | 1 | 0 | 0 | 0 |
+| 1 | [setup-users](#step-setup-users) | 0 | 3 | 0 | 0 | 0 |
+| 2 | [setup-other-user-contact](#step-setup-other-user-contact) | 0 | 2 | 0 | 0 | 0 |
+| 3 | [setup-test-user-contact](#step-setup-test-user-contact) | 0 | 2 | 0 | 0 | 0 |
+| 4 | [verify-filter-only-shows-test-user-contact](#step-verify-filter-only-shows-test-user-contact) | 0 | 1 | 0 | 0 | 0 |
+| 5 | [verify-field-selector-override](#step-verify-field-selector-override) | 0 | 1 | 0 | 0 | 0 |
 
-### Step: `setup-admin-contact`
+### Step: `setup-users`
 
-Create the contact for admin user
+Create the two users of this suite
+
+#### Try
+
+| # | Operation | Bindings | Outputs | Description |
+|:-:|---|:-:|:-:|---|
+| 1 | `apply` | 0 | 0 | *No description* |
+| 2 | `wait` | 0 | 0 | *No description* |
+| 3 | `wait` | 0 | 0 | *No description* |
+
+### Step: `setup-other-user-contact`
+
+Create the contact for the other user
 
 #### Try
 
@@ -30,7 +43,7 @@ Create the contact for admin user
 
 ### Step: `setup-test-user-contact`
 
-Create the contact for test-user
+Create the contact for contacts-filter-user
 
 #### Try
 
@@ -41,7 +54,7 @@ Create the contact for test-user
 
 ### Step: `verify-filter-only-shows-test-user-contact`
 
-Verify that test-user can only see their own contact
+Verify that contacts-filter-user can only see their own contact
 
 #### Try
 

@@ -1,13 +1,13 @@
 apiVersion: notification.miloapis.com/v1alpha1
 kind: Contact
 metadata:
-  name: admin-contacts-test
+  name: other-contacts-test
   namespace: default
 spec:
   subject:
     apiGroup: iam.miloapis.com
     kind: User
-    name: admin
+    name: contacts-filter-other
   familyName: ContactsTest
-  givenName: Admin
-  email: admin-contacts@test.local
+  givenName: Other
+  email: contacts-filter-other@test.local

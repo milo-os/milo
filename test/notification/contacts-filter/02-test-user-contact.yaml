@@ -7,7 +7,7 @@ spec:
   subject:
     apiGroup: iam.miloapis.com
     kind: User
-    name: test-user
+    name: contacts-filter-user
   familyName: ContactsTest
   givenName: TestUser
-  email: testuser-contacts@test.local
+  email: contacts-filter-user@test.local

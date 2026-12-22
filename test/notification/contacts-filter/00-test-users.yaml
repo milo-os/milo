@@ -1,0 +1,17 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: User
+metadata:
+  name: contacts-filter-user
+spec:
+  email: contacts-filter-user@test.local
+  givenName: Test
+  familyName: Filter
+---
+apiVersion: iam.miloapis.com/v1alpha1
+kind: User
+metadata:
+  name: contacts-filter-other
+spec:
+  email: contacts-filter-other@test.local
+  givenName: Other
+  familyName: Filter
