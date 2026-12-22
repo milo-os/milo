@@ -405,3 +405,39 @@ func TestContactGroupVisibilityFilter_Visibility(t *testing.T) {
 		})
 	}
 }
+
+func TestFindContactForUser(t *testing.T) {
+	contact := func(name string, synced metav1.ConditionStatus) *notificationv1alpha1.Contact {
+		c := &notificationv1alpha1.Contact{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: notificationv1alpha1.ContactSpec{
+				SubjectRef: &notificationv1alpha1.SubjectReference{APIGroup: "iam.miloapis.com", Kind: "User", Name: "user-1"},
+			},
+		}
+		if synced != "" {
+			c.Status.Conditions = []metav1.Condition{{Type: notificationv1alpha1.ContactUserSyncedCondition, Status: synced}}
+		}
+		return c
+	}
+	scheme := runtime.NewScheme()
+	if err := notificationv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	// The fake client lists by name, so a-stray comes first.
+	for name, tc := range map[string]struct {
+		contacts []runtime.Object
+		want     string
+	}{
+		"the linked one, listed last":      {[]runtime.Object{contact("a-stray", metav1.ConditionFalse), contact("b-own", metav1.ConditionTrue)}, "b-own"},
+		"the linked one after an unmarked": {[]runtime.Object{contact("a-stray", ""), contact("b-own", metav1.ConditionTrue)}, "b-own"},
+		"the first when none is linked":    {[]runtime.Object{contact("a", ""), contact("b", "")}, "a"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := NewContactGroupVisibilityWithPrivateFilter(nil)
+			got, _, err := f.findContactForUser(context.Background(), fake.NewSimpleDynamicClient(scheme, tc.contacts...), "user-1")
+			if err != nil || got != tc.want {
+				t.Fatalf("got %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}

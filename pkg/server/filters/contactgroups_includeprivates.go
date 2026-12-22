@@ -11,6 +11,7 @@ import (
 	"net/http"
 
 	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/endpoints/handlers/responsewriters"
@@ -238,6 +239,7 @@ func (f *ContactGroupVisibilityWithPrivateFilter) isGroupVisible(group notificat
 
 // findContactForUser finds the Contact resource for the given user ID.
 // Searches across all namespaces and returns the contact name, namespace, and any error.
+// Several Contacts can name one User, and some may be a stranger's, so the one Milo linked to the User comes first.
 func (f *ContactGroupVisibilityWithPrivateFilter) findContactForUser(ctx context.Context, client dynamic.Interface, userID string) (string, string, error) {
 	// Query contacts across all namespaces
 	contactGVR := notificationv1alpha1.SchemeGroupVersion.WithResource("contacts")
@@ -248,6 +250,7 @@ func (f *ContactGroupVisibilityWithPrivateFilter) findContactForUser(ctx context
 		return "", "", fmt.Errorf("failed to list contacts: %w", err)
 	}
 
+	var first *notificationv1alpha1.Contact
 	for _, unstructContact := range contactList.Items {
 		var contact notificationv1alpha1.Contact
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(unstructContact.Object, &contact); err != nil {
@@ -255,9 +258,18 @@ func (f *ContactGroupVisibilityWithPrivateFilter) findContactForUser(ctx context
 			continue
 		}
 
-		if contact.Spec.SubjectRef != nil && contact.Spec.SubjectRef.Name == userID {
+		if contact.Spec.SubjectRef == nil || contact.Spec.SubjectRef.Name != userID {
+			continue
+		}
+		if meta.IsStatusConditionTrue(contact.Status.Conditions, notificationv1alpha1.ContactUserSyncedCondition) {
 			return contact.Name, contact.Namespace, nil
 		}
+		if first == nil {
+			first = &contact
+		}
+	}
+	if first != nil {
+		return first.Name, first.Namespace, nil
 	}
 
 	return "", "", errors.NewNotFound(contactGVR.GroupResource(), userID)
