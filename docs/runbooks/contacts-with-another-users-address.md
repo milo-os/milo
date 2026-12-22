@@ -9,26 +9,51 @@ that User's address. Milo refuses a Contact that breaks this rule, but older
 Contacts from before the check can still exist. This runbook lists and repairs
 them.
 
-Letter case and surrounding spaces do not count as a difference.
+The case of the letters A to Z and surrounding whitespace do not count as a
+difference.
 
 ## Impact
 
-Milo does not treat such a Contact as the User's own. It gives the User another
-Contact and leaves this one as it is.
+What Milo does depends on whether it counts the Contact as the User's own. It
+does when one of these is true:
 
-- Email sent to the Contact reaches an address that is not the User's.
-- Milo never deletes or changes the address of a Contact because of the
-  mismatch.
+- The Contact's `UserSynced` condition is `True`: Milo linked it to the User.
+- The Contact has no `UserSynced` condition and is named `user-<user ID>` in
+  the namespace where Milo creates Contacts (`milo-system` by default).
+
+**The User's own Contact.** When the User's platform access is Approved and no
+other Contact that names the User has the User's address, Milo **replaces the
+Contact's address with the User's** at the next sync. It also deletes any
+Contact that has the User's address and names nobody. The first sync comes
+right after an upgrade. When another Contact that names the User has the User's
+address, Milo uses that one and sets `UserSynced` to `False` on this one.
+When several count as the User's own and none has the address, Milo keeps one
+and sets `UserSynced` to `False` on the rest. The replacement fails, and Milo
+retries it, while a Contact that names another User has the address.
+
+**Any other Contact.** Milo leaves its address, names, and subject as they are.
+An approved User gets another Contact, and email sent to this one reaches an
+address that is not the User's.
+
+**While the User is not approved,** Milo changes no Contact's address, names, or
+subject, and creates none. It only sets `UserSynced`, when one of the Contacts
+that name the User has the User's address.
+
+Milo never deletes a Contact because of the mismatch, but a listed Contact can
+still disappear:
+
 - **Milo deletes every Contact that names a User when that User's platform
   access is rejected.** That includes a Contact that belongs to someone else.
-  Deleting the User can also delete the Contact, which has the User as its
+- Deleting the User can also delete the Contact, which has the User as its
   owner.
 
-The User's own Contact can differ for a moment after the User's address
-changes. Milo then moves it to the new address. It counts a Contact as the
-User's own when the Contact's `UserSynced` condition is `True`, or when the
-Contact has no such condition and is named `user-<user ID>` in the namespace
-where Milo creates Contacts (`milo-system` by default).
+### Before an upgrade
+
+Run the list below before you upgrade to the first version with this check. If
+the address of a listed Contact must be kept, note it, delete the Contact, and
+create one with that address, another name, and no `spec.subject`. After the
+upgrade the address may already be replaced. See [Resolution](#resolution) for
+what deleting a Contact removes.
 
 ## Investigation
 
@@ -51,7 +76,7 @@ kubectl get contacts.notification.miloapis.com -A -o json > "$dir/contacts.json"
 
 ```sh
 jq -rn --slurpfile u "$dir/users.json" --slurpfile c "$dir/contacts.json" '
-  def norm: gsub("^\\s+|\\s+$";"")|ascii_downcase;
+  def norm: gsub("^[ \t\n\u000b\f\r]+|[ \t\n\u000b\f\r]+$";"")|ascii_downcase;
   ($u[0].items|map({(.metadata.name):(.spec.email|norm)})|add) as $m
   | $c[0].items[]
   | select(.spec.subject.kind=="User" and $m[.spec.subject.name]!=(.spec.email|norm))
