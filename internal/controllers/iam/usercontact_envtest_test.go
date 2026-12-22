@@ -109,6 +109,34 @@ func TestUserContactWithWebhook(t *testing.T) {
 		env.waitReason(t, other, UserContactSyncedReason)
 		require.Equal(t, other.Name, env.subjectOf(t, env.contactOf(t, other)))
 	})
+
+	t.Run("a User awaiting approval gets no Contact, and gets one once approved", func(t *testing.T) {
+		user := &iamv1alpha1.User{
+			ObjectMeta: metav1.ObjectMeta{Name: "pending-user"},
+			Spec:       iamv1alpha1.UserSpec{Email: "pending@example.com", GivenName: "Test", FamilyName: "User"},
+		}
+		require.NoError(t, env.client.Create(env.ctx, user))
+		env.setAccess(t, user, iamv1alpha1.PlatformAccessStatePending)
+		env.waitReason(t, user, UserContactAwaitingApprovalReason)
+		contacts := &notificationv1alpha1.ContactList{}
+		require.NoError(t, env.server.List(env.ctx, contacts))
+		for _, c := range contacts.Items {
+			require.NotEqual(t, "pending@example.com", c.Spec.Email, "a pending user has no Contact")
+		}
+		env.setAccess(t, user, iamv1alpha1.PlatformAccessStateApproved)
+		env.waitReason(t, user, UserContactSyncedReason)
+		env.contactOf(t, user)
+	})
+
+	t.Run("a rejected User's Contact is deleted", func(t *testing.T) {
+		user := env.user(t, "rejected-user", "rejected@example.com")
+		contact := env.contactOf(t, user)
+		env.setAccess(t, user, iamv1alpha1.PlatformAccessStateRejected)
+		env.waitReason(t, user, UserContactRemovedReason)
+		env.eventually(t, func() bool {
+			return apierrors.IsNotFound(env.server.Get(env.ctx, client.ObjectKeyFromObject(contact), &notificationv1alpha1.Contact{}))
+		}, "the rejected user's Contact is deleted")
+	})
 }
 
 func startContactEnv(t *testing.T) *contactEnv {
@@ -254,8 +282,33 @@ func (e *contactEnv) user(t *testing.T, name, email string) *iamv1alpha1.User {
 		Spec:       iamv1alpha1.UserSpec{Email: email, GivenName: "Test", FamilyName: "User"},
 	}
 	require.NoError(t, e.client.Create(e.ctx, user))
-	e.cached(t, user)
+	// Only an approved user gets a Contact. The UserController, which sets this state in production, does not run here.
+	before := user.DeepCopy()
+	user.Status.PlatformAccess = iamv1alpha1.PlatformAccessStateApproved
+	require.NoError(t, e.client.Status().Patch(e.ctx, user, client.MergeFrom(before)))
+	e.waitAccess(t, user, iamv1alpha1.PlatformAccessStateApproved)
 	return user
+}
+
+// setAccess sets the user's platform access state, as the UserController does from its PlatformAccess.
+func (e *contactEnv) setAccess(t *testing.T, user *iamv1alpha1.User, state iamv1alpha1.PlatformAccessState) {
+	t.Helper()
+	got := &iamv1alpha1.User{}
+	require.NoError(t, e.server.Get(e.ctx, client.ObjectKeyFromObject(user), got))
+	before := got.DeepCopy()
+	got.Status.PlatformAccess = state
+	require.NoError(t, e.client.Status().Patch(e.ctx, got, client.MergeFrom(before)))
+	e.waitAccess(t, user, state)
+}
+
+// waitAccess waits until the manager's cache holds the user with the given platform access state, so a direct
+// Reconcile reads it.
+func (e *contactEnv) waitAccess(t *testing.T, user *iamv1alpha1.User, state iamv1alpha1.PlatformAccessState) {
+	t.Helper()
+	got := &iamv1alpha1.User{}
+	e.eventually(t, func() bool {
+		return e.client.Get(e.ctx, client.ObjectKeyFromObject(user), got) == nil && got.Status.PlatformAccess == state
+	}, "the cache never saw "+user.Name+" with platform access "+string(state))
 }
 
 // newsletterContact creates a Contact that names nobody, as a newsletter sign-up does.

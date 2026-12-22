@@ -42,30 +42,23 @@ spec:
             name: testuser-contacts-test
             namespace: default
 
+  # test-user also has a Contact of its own, user-test-user, when its platform access is Approved. The checks below
+  # hold either way: every Contact test-user lists names test-user, and the one created here is among them.
   - name: verify-filter-only-shows-test-user-contact
     description: Verify that test-user can only see their own contact
     try:
     - script:
         timeout: 30s
         content: |
-          count=$(kubectl --kubeconfig=kubeconfig-user get contacts -A -o json | jq '.items | length')
-          if [ "$count" -ne 2 ]; then
-            echo "Expected 2 contacts (test-user's manually created contact + auto-created contact from the iam usercontact_controller), got $count"
-            kubectl --kubeconfig=kubeconfig-user get contacts -A -o json | jq '.items[].metadata.name'
+          contacts=$(kubectl --kubeconfig=kubeconfig-user get contacts -A -o json)
+          others=$(echo "$contacts" | jq -r '.items[] | select(.spec.subject.name != "test-user") | .metadata.name')
+          if [ -n "$others" ]; then
+            echo "test-user can see contacts of other subjects: $others"
             exit 1
           fi
-
-          names=$(kubectl --kubeconfig=kubeconfig-user get contacts -A -o json | jq -r '.items[].metadata.name' | sort)
-          expected_names="testuser-contacts-test
-          user-test-user"
-          
-          # Normalize whitespace for comparison
-          names=$(echo "$names" | tr -d '[:space:]')
-          expected_names=$(echo "$expected_names" | tr -d '[:space:]')
-
-          if [ "$names" != "$expected_names" ]; then
-            echo "Expected contacts: testuser-contacts-test and user-test-user"
-            echo "Got: $names"
+          if ! echo "$contacts" | jq -e '.items[] | select(.metadata.name == "testuser-contacts-test")' >/dev/null; then
+            echo "test-user cannot see its own contact testuser-contacts-test"
+            echo "$contacts" | jq -r '.items[].metadata.name'
             exit 1
           fi
           echo "Test-user can only see their own contacts as expected"
@@ -77,23 +70,15 @@ spec:
         timeout: 30s
         content: |
           # Attempt to list contacts for admin - the filter should override this
-          count=$(kubectl --kubeconfig=kubeconfig-user get contacts -A --field-selector spec.subject.name=admin -o json | jq '.items | length')
-          if [ "$count" -ne 2 ]; then
-            echo "Expected filter override to return 2 (test-user's contacts), got $count"
+          contacts=$(kubectl --kubeconfig=kubeconfig-user get contacts -A --field-selector spec.subject.name=admin -o json)
+          others=$(echo "$contacts" | jq -r '.items[] | select(.spec.subject.name != "test-user") | .metadata.name')
+          if [ -n "$others" ]; then
+            echo "The field selector let test-user see contacts of other subjects: $others"
             exit 1
           fi
-          
-          names=$(kubectl --kubeconfig=kubeconfig-user get contacts -A --field-selector spec.subject.name=admin -o json | jq -r '.items[].metadata.name' | sort)
-          expected_names="testuser-contacts-test
-          user-test-user"
-          
-          # Normalize whitespace for comparison
-          names=$(echo "$names" | tr -d '[:space:]')
-          expected_names=$(echo "$expected_names" | tr -d '[:space:]')
-
-          if [ "$names" != "$expected_names" ]; then
-            echo "Expected testuser-contacts-test and user-test-user (filter override)"
-            echo "Got: $names"
+          if ! echo "$contacts" | jq -e '.items[] | select(.metadata.name == "testuser-contacts-test")' >/dev/null; then
+            echo "Expected the filter to override the selector and return test-user's contacts"
+            echo "$contacts" | jq -r '.items[].metadata.name'
             exit 1
           fi
           echo "Field selector override working correctly - test-user cannot spy on other users"

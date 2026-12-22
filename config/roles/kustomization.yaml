@@ -86,6 +86,8 @@ resources:
   - iam-workload-identity-issuers-viewer.yaml
   - iam-workload-identity-issuers-editor.yaml
   - iam-workload-identity-issuers-admin.yaml
+  - iam-workload-identity-network-rules-editor.yaml
+  - iam-workload-identity-network-rules-viewer.yaml
   - identity-service-account-keys-viewer.yaml
   - identity-service-account-keys-editor.yaml
   - identity-service-account-keys-admin.yaml

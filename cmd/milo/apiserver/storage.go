@@ -9,16 +9,22 @@ import (
 	"time"
 
 	"github.com/spf13/pflag"
+	"go.etcd.io/etcd/client/pkg/v3/transport"
+	clientv3 "go.etcd.io/etcd/client/v3"
 	"k8s.io/apiserver/pkg/registry/generic"
 	"k8s.io/apiserver/pkg/server/healthz"
+	"k8s.io/apiserver/pkg/storage/storagebackend"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/klog/v2"
 
+	"go.miloapis.com/milo/internal/apiserver/storage/etcdshared"
 	projectstorage "go.miloapis.com/milo/internal/apiserver/storage/project"
 	"go.miloapis.com/milo/internal/apiserver/storage/storagemode"
 	infracluster "go.miloapis.com/milo/internal/infra-cluster"
 	infrav1alpha1 "go.miloapis.com/milo/pkg/apis/infrastructure/v1alpha1"
 	"go.miloapis.com/milo/pkg/storage/cockroach"
+	"go.miloapis.com/milo/pkg/storage/migration"
 )
 
 const (
@@ -66,7 +72,7 @@ func newStorageOptions() storageOptions {
 
 func (o *storageOptions) addFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.engine, "storage-engine", o.engine, "Where the API server stores resources: etcd, or cockroachdb (experimental). Before switching to cockroachdb, apply its schema with \"milo storage migrate\" or --cockroachdb-migrate-on-start.")
-	fs.StringVar(&o.migration, "storage-migration", o.migration, "A StorageMigration in the infrastructure cluster, as <namespace>/<name>, whose status gives this server's storage its mode: ReadWrite, or ReadOnly, where reads and watches work and every write, the server's own included, fails with 429 Too Many Requests. The server doesn't serve until it has read a mode. Set it only for a move between storages.")
+	fs.StringVar(&o.migration, "storage-migration", o.migration, "A StorageMigration in the infrastructure cluster, as <namespace>/<name>, whose status gives this server's storage its mode: ReadWrite; ReadOnlyExceptLeases, where reads, watches and writes to Leases work and every other write, the server's own included, fails with 429 Too Many Requests; or ReadOnly, where every write fails. The server doesn't serve until it has read a mode. Set it only for a move between storages.")
 	o.infraCluster.AddFlags(fs)
 	fs.Var(&o.dsn, "cockroachdb-dsn", "Connection string for the CockroachDB database, such as postgresql://milo@cockroachdb:26257/milo?sslmode=verify-full. Required with --storage-engine=cockroachdb.")
 	fs.BoolVar(&o.migrate, "cockroachdb-migrate-on-start", o.migrate, "Apply pending schema migrations when the server starts, as \"milo storage migrate\" does. Servers starting together take turns. The database user then needs permission to change the schema and cluster settings.")
@@ -137,7 +143,9 @@ func (o storageOptions) storageGuard() *storagemode.Guard {
 	if o.migration == "" {
 		return nil
 	}
-	return &storagemode.Guard{}
+	guard := &storagemode.Guard{}
+	legacyregistry.CustomMustRegister(guard.Collector())
+	return guard
 }
 
 // followStorageMigration keeps guard in the mode --storage-migration gives
@@ -162,8 +170,40 @@ func (o storageOptions) followStorageMigration(ctx context.Context, guard *stora
 	if err := storagemode.Follow(ctx, lw, namespace, name, t, guard, storageMigrationFollowTimeout); err != nil {
 		return err
 	}
-	klog.InfoS("Following the storage mode of a StorageMigration", "storageMigration", o.migration, "storage", t, "readOnly", guard.ReadOnly())
+	klog.InfoS("Following the storage mode of a StorageMigration", "storageMigration", o.migration, "storage", t, "mode", guard.Mode())
+	if t == infrav1alpha1.StorageTypeEtcd {
+		go requestProgressWhileReadOnly(ctx, guard, readOnlyProgressInterval, etcdshared.RequestProgress)
+	}
 	return nil
+}
+
+// readOnlyProgressInterval is how often a read-only etcd-backed server asks
+// etcd for its watches' progress, one request per watch cache. A move records
+// the freeze revision some time after making servers read-only, and watch
+// caches bookmark their watchers about once a minute, so watches drained a
+// minute or more after the freeze carry a revision past it.
+const readOnlyProgressInterval = 10 * time.Second
+
+// requestProgressWhileReadOnly calls request every interval while guard is
+// read-only, until ctx ends. A quiet resource's watch cache otherwise keeps a
+// revision from before the freeze, and its watchers resume on the destination
+// from below it and relist.
+func requestProgressWhileReadOnly(ctx context.Context, guard *storagemode.Guard, interval time.Duration, request func(context.Context) error) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if !guard.ReadOnly() {
+			continue
+		}
+		if err := request(ctx); err != nil && ctx.Err() == nil {
+			klog.ErrorS(err, "Asking etcd for the progress of the watches")
+		}
+	}
 }
 
 func (o storageOptions) withoutEtcdServersError(errs []error) []error {
@@ -175,7 +215,7 @@ func (o storageOptions) withoutEtcdServersError(errs []error) []error {
 	})
 }
 
-func (o storageOptions) open(ctx context.Context) (generic.StorageDecorator, func(), healthz.HealthChecker, error) {
+func (o storageOptions) open(ctx context.Context, guard *storagemode.Guard) (generic.StorageDecorator, func(), healthz.HealthChecker, error) {
 	if o.engine != storageEngineCockroachDB {
 		return nil, func() {}, nil, nil
 	}
@@ -203,6 +243,17 @@ func (o storageOptions) open(ctx context.Context) (generic.StorageDecorator, fun
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if guard != nil {
+		id, err := backend.Identity(ctx)
+		if err != nil {
+			backend.Close()
+			return nil, nil, nil, err
+		}
+		guard.SetStorageIdentity(id, backend.RevisionFloor())
+	}
+	if guard != nil {
+		guard.CountWritesUnderWay(backend.WritesUnderWay)
+	}
 	klog.InfoS("Storing resources in CockroachDB", "maxConns", o.maxConns, "groupCommit", o.groupCommit, "migrateOnStart", o.migrate,
 		"replayWindow", o.replayWindow, "replayEvents", o.replayEvents, "lagReadiness", o.lagReadiness, "watchFeed", o.watchFeed)
 	check := healthz.NamedCheck("cockroachdb", func(r *http.Request) error {
@@ -214,4 +265,35 @@ func (o storageOptions) open(ctx context.Context) (generic.StorageDecorator, fun
 		return backend.WatchReady()
 	})
 	return cockroach.Decorator(backend, projectstorage.ProjectFromPrefix), backend.Close, check, nil
+}
+
+// reportEtcdIdentity exports the etcd cluster the server keeps its objects in,
+// which a storage migration checks against the one it moves.
+func reportEtcdIdentity(ctx context.Context, guard *storagemode.Guard, t storagebackend.TransportConfig, prefix string) error {
+	layout, err := migration.NewEtcdLayout(prefix)
+	if err != nil {
+		return err
+	}
+	cfg := clientv3.Config{Endpoints: t.ServerList, DialTimeout: 10 * time.Second, Context: ctx}
+	if t.CertFile != "" || t.TrustedCAFile != "" {
+		tlsInfo := transport.TLSInfo{CertFile: t.CertFile, KeyFile: t.KeyFile, TrustedCAFile: t.TrustedCAFile}
+		tls, err := tlsInfo.ClientConfig()
+		if err != nil {
+			return fmt.Errorf("load the etcd TLS files: %w", err)
+		}
+		cfg.TLS = tls
+	}
+	c, err := clientv3.New(cfg)
+	if err != nil {
+		return fmt.Errorf("connect to etcd: %w", err)
+	}
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	id, err := migration.EtcdIdentity(ctx, c, layout)
+	if err != nil {
+		return err
+	}
+	guard.SetStorageIdentity(id, 0)
+	return nil
 }

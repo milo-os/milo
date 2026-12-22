@@ -20,6 +20,8 @@ spec:
     # chart only runs postInitSQL with TLS on.
     cockroachdb:
       crdbCluster:
+        image:
+          name: cockroachdb/cockroach:v26.4.3
         postInitSQL:
           inline:
             - CREATE DATABASE IF NOT EXISTS milo

@@ -1,0 +1,16 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: iam-workload-identity-network-rules-editor
+  annotations:
+    kubernetes.io/display-name: IAM Workload Identity Network Rules Editor
+    kubernetes.io/description: "Allows creating, editing and deleting workload identity network rules, which decide whose tokens may join the project's networks. Their status is written only by the controller that checks rules."
+spec:
+  launchStage: Beta
+  inheritedRoles:
+    - name: iam-workload-identity-network-rules-viewer
+  includedPermissions:
+    - iam.miloapis.com/workloadidentitynetworkrules.create
+    - iam.miloapis.com/workloadidentitynetworkrules.update
+    - iam.miloapis.com/workloadidentitynetworkrules.patch
+    - iam.miloapis.com/workloadidentitynetworkrules.delete

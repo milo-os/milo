@@ -54,6 +54,13 @@ const (
 	// UserContactEmailHeldReason indicates the Contact for the user's email belongs to another subject. A Contact's
 	// subject cannot change once set, so the user is linked only when that Contact is released.
 	UserContactEmailHeldReason = "EmailHeldByAnotherUser"
+
+	// UserContactAwaitingApprovalReason indicates the user has no Contact yet because its platform access is not
+	// Approved. A Contact puts the user on marketing lists, so it waits for approval.
+	UserContactAwaitingApprovalReason = "AwaitingPlatformAccessApproval"
+
+	// UserContactRemovedReason indicates the user's Contact was deleted because its platform access was Rejected.
+	UserContactRemovedReason = "PlatformAccessRejected"
 )
 
 // errEmailHeld reports that the Contact for a user's email names another subject. The Contact webhook refuses to
@@ -61,7 +68,12 @@ const (
 var errEmailHeld = errors.New("the Contact for this email belongs to another subject")
 
 // UserContactController reconciles User objects and ensures corresponding Contacts exist.
-// When a User is created or updated, it searches for existing Contacts with the same email.
+// A Contact puts the user on marketing lists, so the controller acts on the user's platform access state:
+//   - Approved: the user gets a Contact, as described below.
+//   - Rejected: the Contacts that name the user are deleted.
+//   - Pending, Suspended, or not yet set: no Contact is created or linked, and an existing one is kept.
+//
+// When an approved User is created or updated, it searches for existing Contacts with the same email.
 // If no Contact is found, a new Contact referencing the User is created.
 // If a Contact exists, it updates the Contact to reference the User and syncs the email.
 //
@@ -97,6 +109,23 @@ func (r *UserContactController) Reconcile(ctx context.Context, req ctrl.Request)
 	if !user.DeletionTimestamp.IsZero() {
 		log.Info("User is being deleted, skipping reconciliation")
 		return ctrl.Result{}, nil
+	}
+
+	switch user.Status.PlatformAccess {
+	case iamv1alpha1.PlatformAccessStateApproved:
+		// Approved users get a Contact, below.
+	case iamv1alpha1.PlatformAccessStateRejected:
+		log.Info("User's platform access is rejected, removing its Contacts")
+		if err := r.deleteContactsForUser(ctx, user); err != nil {
+			log.Error(err, "Failed to remove contacts for rejected user")
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, r.setUserContactCondition(ctx, user, metav1.ConditionFalse, UserContactRemovedReason,
+			"The user's platform access is Rejected, so it has no Contact")
+	default:
+		log.Info("User's platform access is not approved, not creating a Contact", "platformAccess", user.Status.PlatformAccess)
+		return ctrl.Result{}, r.setUserContactCondition(ctx, user, metav1.ConditionFalse, UserContactAwaitingApprovalReason,
+			"The user gets a Contact once its platform access is Approved")
 	}
 
 	// Ensure a Contact exists for this User
@@ -162,6 +191,48 @@ func (r *UserContactController) ReconcileContact(ctx context.Context, req ctrl.R
 
 	// User exists and is not being deleted - no cleanup needed
 	return ctrl.Result{}, nil
+}
+
+// deleteContactsForUser deletes every Contact that names the User, so a rejected user leaves the marketing lists.
+func (r *UserContactController) deleteContactsForUser(ctx context.Context, user *iamv1alpha1.User) error {
+	log := log.FromContext(ctx).WithName("delete-contacts-for-user")
+
+	contactList := &notificationv1alpha1.ContactList{}
+	if err := r.Client.List(ctx, contactList,
+		client.MatchingFields{contactSubjectNameIndexKey: user.Name}); err != nil {
+		return fmt.Errorf("failed to list contacts by subject name: %w", err)
+	}
+
+	for i := range contactList.Items {
+		contact := &contactList.Items[i]
+		if !contactNamesUser(contact, user.Name) {
+			continue
+		}
+		log.Info("Deleting contact of rejected user", "contact", contact.Name, "namespace", contact.Namespace, "user", user.Name)
+		if err := r.Client.Delete(ctx, contact); err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("failed to delete contact %s: %w", contact.Name, err)
+		}
+	}
+
+	return nil
+}
+
+// setUserContactCondition sets the User's ContactSynced condition, patching the status only when it changes.
+func (r *UserContactController) setUserContactCondition(ctx context.Context, user *iamv1alpha1.User, status metav1.ConditionStatus, reason, message string) error {
+	patch := client.MergeFrom(user.DeepCopy())
+	if !meta.SetStatusCondition(&user.Status.Conditions, metav1.Condition{
+		Type:               UserContactSyncedCondition,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		LastTransitionTime: metav1.Now(),
+	}) {
+		return nil
+	}
+	if err := r.Client.Status().Patch(ctx, user, patch, client.FieldOwner(userContactFieldOwner)); err != nil {
+		return fmt.Errorf("failed to patch user status: %w", err)
+	}
+	return nil
 }
 
 // removeSubjectRefFromContact removes the SubjectRef from a Contact.

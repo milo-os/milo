@@ -336,7 +336,19 @@ func checkProjectStorageIdleTimeout(d time.Duration) error {
 // run runs the API server, keeping its resources where storageConfig says.
 func run(ctx context.Context, opts options.CompletedOptions, storageConfig storageOptions) error {
 	klog.Infof("Version: %+v", version.Get())
-	storagemode.SetServerInfo(version.Get().GitVersion, opts.Etcd.StorageConfig.Prefix)
+	encryptionConfig, err := storagemode.EncryptionConfigHash(opts.Etcd.EncryptionProviderConfigFilepath, opts.Etcd.EncryptionProviderConfigAutomaticReload)
+	if err != nil {
+		return err
+	}
+	storagemode.SetServerInfo(storagemode.ServerInfo{
+		Version:               version.Get().GitVersion,
+		EtcdPrefix:            opts.Etcd.StorageConfig.Prefix,
+		Storage:               storageConfig.engine,
+		Migration:             storageConfig.migration,
+		ShutdownDelay:         opts.GenericServerRunOptions.ShutdownDelayDuration,
+		WatchTerminationGrace: opts.GenericServerRunOptions.ShutdownWatchTerminationGracePeriod,
+		EncryptionConfig:      encryptionConfig,
+	})
 
 	klog.InfoS("Golang settings", "GOGC", os.Getenv("GOGC"), "GOMAXPROCS", os.Getenv("GOMAXPROCS"), "GOTRACEBACK", os.Getenv("GOTRACEBACK"))
 
@@ -348,13 +360,19 @@ func run(ctx context.Context, opts options.CompletedOptions, storageConfig stora
 	}
 	klog.InfoS("Project storage idle timeout configured", "timeout", projectStorageIdleTimeout)
 
-	storage, closeStorage, storageCheck, err := storageConfig.open(ctx)
+	guard := storageConfig.storageGuard()
+	storage, closeStorage, storageCheck, err := storageConfig.open(ctx, guard)
 	if err != nil {
 		return err
 	}
 	defer closeStorage()
+	if guard != nil && storageConfig.engine != storageEngineCockroachDB {
+		if err := reportEtcdIdentity(ctx, guard, opts.Etcd.StorageConfig.Transport, opts.Etcd.StorageConfig.Prefix); err != nil {
+			return err
+		}
+	}
 
-	config, err := NewConfig(opts, storageConfig.storageGuard())
+	config, err := NewConfig(opts, guard)
 	if err != nil {
 		return err
 	}
@@ -372,6 +390,9 @@ func run(ctx context.Context, opts options.CompletedOptions, storageConfig stora
 		// is a copy taken in NewConfig, so a check added to the control plane's
 		// config now would never be served.
 		config.Aggregator.GenericConfig.AddReadyzChecks(storageCheck)
+	}
+	if guard != nil {
+		config.Aggregator.GenericConfig.AddReadyzChecks(guard.StorageCheck())
 	}
 
 	config.ExtraConfig.SessionsProvider.URL = sessionsProviderURL

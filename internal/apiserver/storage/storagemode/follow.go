@@ -41,14 +41,14 @@ func NewStorageMigrationListWatch(config *rest.Config, namespace, name string) (
 // goes away or can't be read, the guard keeps its mode, so a slow hosting
 // cluster leaves reads up.
 func Follow(ctx context.Context, lw cache.ListerWatcher, namespace, name string, t infrav1alpha1.StorageType, guard *Guard, timeout time.Duration) error {
-	guard.SetReadOnly(true)
+	guard.SetMode(infrav1alpha1.StorageModeReadOnly)
 	informer := cache.NewTypedSharedIndexInformer[*infrav1alpha1.StorageMigration](
 		cache.NewSharedIndexInformer(lw, &infrav1alpha1.StorageMigration{}, 0, cache.Indexers{}))
 	registration, err := informer.AddTypedEventHandler(cache.TypedResourceEventHandlerFuncs[*infrav1alpha1.StorageMigration]{
 		AddFunc:    func(m *infrav1alpha1.StorageMigration) { reconcile(guard, t, m) },
 		UpdateFunc: func(_, m *infrav1alpha1.StorageMigration) { reconcile(guard, t, m) },
 		DeleteFunc: func(cache.DeletedObject[*infrav1alpha1.StorageMigration]) {
-			klog.InfoS("The StorageMigration was deleted; keeping the storage mode", "namespace", namespace, "name", name, "readOnly", guard.ReadOnly())
+			klog.InfoS("The StorageMigration was deleted; keeping the storage mode", "namespace", namespace, "name", name, "mode", guard.Mode())
 		},
 	})
 	if err != nil {
@@ -74,17 +74,28 @@ func Follow(ctx context.Context, lw cache.ListerWatcher, namespace, name string,
 }
 
 // reconcile puts the guard in the mode m gives servers on storage t. It keeps
-// the guard's mode when m gives none.
+// the guard's mode when m gives none. A destination's server that reaches
+// another storage than m records stays read-only.
 func reconcile(guard *Guard, t infrav1alpha1.StorageType, m *infrav1alpha1.StorageMigration) {
+	if want := m.Status.DestinationStorage; t == m.Spec.Destination.Type && want != "" && guard.identity != want {
+		wrong := fmt.Sprintf("the server reaches storage %s, and StorageMigration %s moves to %s", guard.identity, klog.KObj(m), want)
+		if guard.wrongStorage.Swap(&wrong) == nil {
+			klog.ErrorS(nil, "Keeping the storage read-only", "reason", wrong)
+		}
+		guard.SetMode(infrav1alpha1.StorageModeReadOnly)
+		guard.applyModeChange(m.Status.ModeChange)
+		return
+	}
+	guard.wrongStorage.Store(nil)
 	mode := m.ModeFor(t)
 	if !mode.Valid() {
 		klog.InfoS("The StorageMigration gives no mode for this storage; keeping the storage mode",
-			"storageMigration", klog.KObj(m), "storage", t, "readOnly", guard.ReadOnly())
+			"storageMigration", klog.KObj(m), "storage", t, "mode", guard.Mode())
 		return
 	}
-	readOnly := mode == infrav1alpha1.StorageModeReadOnly
-	if readOnly != guard.ReadOnly() {
+	if guard.Mode() != mode {
 		klog.InfoS("Changing the storage mode", "storageMigration", klog.KObj(m), "mode", mode)
 	}
-	guard.SetReadOnly(readOnly)
+	guard.SetMode(mode)
+	guard.applyModeChange(m.Status.ModeChange)
 }

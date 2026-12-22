@@ -34,4 +34,4 @@ jobs:
           # Fail instead of skipping when the tests can't start CockroachDB.
           MILO_COCKROACH_TEST_REQUIRE: "1"
           MILO_COCKROACH_TEST_NO_GROUP_COMMIT: ${{ matrix.group-commit == 'off' && '1' || '' }}
-        run: go test -race -timeout 10m ./pkg/storage/cockroach/
+        run: go test -race -count=1 -timeout 10m ./pkg/storage/cockroach/

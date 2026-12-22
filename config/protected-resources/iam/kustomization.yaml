@@ -16,4 +16,5 @@ resources:
   - platforminvitation.yaml
   - serviceaccount.yaml
   - workloadidentityissuer.yaml
+  - workloadidentitynetworkrule.yaml
 

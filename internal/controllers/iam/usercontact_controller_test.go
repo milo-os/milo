@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
@@ -39,6 +40,7 @@ func TestUserContactController_CreateContactForNewUser(t *testing.T) {
 			GivenName:  "Test",
 			FamilyName: "User",
 		},
+		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
 	}
 
 	fakeClient := fake.NewClientBuilder().
@@ -91,6 +93,7 @@ func TestUserContactController_UpdateExistingContactWithUserReference(t *testing
 			GivenName:  "Test",
 			FamilyName: "User",
 		},
+		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
 	}
 
 	// Pre-existing contact without SubjectRef
@@ -154,6 +157,7 @@ func TestUserContactController_ContactWithDifferentUserReferenceIsHeld(t *testin
 			GivenName:  "Test",
 			FamilyName: "User",
 		},
+		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
 	}
 
 	// Pre-existing contact with SubjectRef pointing to another user
@@ -279,6 +283,7 @@ func TestUserContactController_SyncEmailOnUserEmailChange(t *testing.T) {
 			GivenName:  "Updated",
 			FamilyName: "Name",
 		},
+		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
 	}
 
 	// Existing contact with OLD email but SubjectRef pointing to this user
@@ -345,6 +350,7 @@ func TestUserContactController_DeleteUnlinkedContactOnEmailChange(t *testing.T) 
 			GivenName:  "Test",
 			FamilyName: "User",
 		},
+		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
 	}
 
 	// Existing contact linked to the user with OLD email
@@ -449,6 +455,7 @@ func TestUserContactController_UpdateContactInDifferentNamespace(t *testing.T) {
 			GivenName:  "Test",
 			FamilyName: "User",
 		},
+		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
 	}
 
 	// Pre-existing contact in a DIFFERENT namespace
@@ -509,6 +516,7 @@ func TestUserContactController_ContactReconcileWithValidUser(t *testing.T) {
 		Spec: iamv1alpha1.UserSpec{
 			Email: "test@example.com",
 		},
+		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
 	}
 
 	contact := &notificationv1alpha1.Contact{
@@ -571,6 +579,7 @@ func TestUserContactController_SkipUserBeingDeleted(t *testing.T) {
 		Spec: iamv1alpha1.UserSpec{
 			Email: "test@example.com",
 		},
+		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
 	}
 
 	fakeClient := fake.NewClientBuilder().
@@ -598,4 +607,95 @@ func TestUserContactController_SkipUserBeingDeleted(t *testing.T) {
 	err = fakeClient.List(ctx, contactList)
 	require.NoError(t, err)
 	assert.Len(t, contactList.Items, 0, "No contact should be created for user being deleted")
+}
+
+func newUserContactTestController(t *testing.T, objs ...client.Object) (*UserContactController, client.Client) {
+	t.Helper()
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(setupUserContactTestScheme()).
+		WithObjects(objs...).
+		WithStatusSubresource(&notificationv1alpha1.Contact{}).
+		WithStatusSubresource(&iamv1alpha1.User{}).
+		WithIndex(&notificationv1alpha1.Contact{}, contactEmailIndexKey, indexContactByEmail).
+		WithIndex(&notificationv1alpha1.Contact{}, contactSubjectNameIndexKey, indexContactBySubjectName).
+		Build()
+	return &UserContactController{Client: fakeClient, ContactNamespace: testContactNamespace}, fakeClient
+}
+
+func TestUserContactController_NoContactUntilApproved(t *testing.T) {
+	for _, state := range []iamv1alpha1.PlatformAccessState{
+		"",
+		iamv1alpha1.PlatformAccessStatePending,
+		iamv1alpha1.PlatformAccessStateSuspended,
+	} {
+		name := string(state)
+		if name == "" {
+			name = "Unset"
+		}
+		t.Run(name, func(t *testing.T) {
+			user := &iamv1alpha1.User{
+				ObjectMeta: metav1.ObjectMeta{Name: "waiting-user"},
+				Spec:       iamv1alpha1.UserSpec{Email: "waiting@example.com"},
+				Status:     iamv1alpha1.UserStatus{PlatformAccess: state},
+			}
+			// A newsletter Contact with the same email is not claimed either.
+			newsletter := &notificationv1alpha1.Contact{
+				ObjectMeta: metav1.ObjectMeta{Name: "newsletter", Namespace: testContactNamespace},
+				Spec:       notificationv1alpha1.ContactSpec{Email: "waiting@example.com"},
+			}
+			controller, c := newUserContactTestController(t, user, newsletter)
+			ctx := context.Background()
+
+			_, err := controller.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: user.Name}})
+			require.NoError(t, err)
+
+			contacts := &notificationv1alpha1.ContactList{}
+			require.NoError(t, c.List(ctx, contacts))
+			require.Len(t, contacts.Items, 1, "no Contact is created for a user that is not approved")
+			assert.Nil(t, contacts.Items[0].Spec.SubjectRef, "the newsletter Contact is not linked to a user that is not approved")
+
+			got := &iamv1alpha1.User{}
+			require.NoError(t, c.Get(ctx, types.NamespacedName{Name: user.Name}, got))
+			cond := meta.FindStatusCondition(got.Status.Conditions, UserContactSyncedCondition)
+			require.NotNil(t, cond)
+			assert.Equal(t, metav1.ConditionFalse, cond.Status)
+			assert.Equal(t, UserContactAwaitingApprovalReason, cond.Reason)
+		})
+	}
+}
+
+func TestUserContactController_DeleteContactOnRejection(t *testing.T) {
+	user := &iamv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: "rejected-user"},
+		Spec:       iamv1alpha1.UserSpec{Email: "rejected@example.com"},
+		Status:     iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateRejected},
+	}
+	own := &notificationv1alpha1.Contact{
+		ObjectMeta: metav1.ObjectMeta{Name: "user-rejected-user", Namespace: testContactNamespace},
+		Spec: notificationv1alpha1.ContactSpec{
+			Email: "rejected@example.com",
+			SubjectRef: &notificationv1alpha1.SubjectReference{
+				APIGroup: iamv1alpha1.SchemeGroupVersion.Group, Kind: "User", Name: user.Name,
+			},
+		},
+	}
+	unrelated := &notificationv1alpha1.Contact{
+		ObjectMeta: metav1.ObjectMeta{Name: "someone-else", Namespace: testContactNamespace},
+		Spec:       notificationv1alpha1.ContactSpec{Email: "else@example.com"},
+	}
+	controller, c := newUserContactTestController(t, user, own, unrelated)
+	ctx := context.Background()
+
+	_, err := controller.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Name: user.Name}})
+	require.NoError(t, err)
+
+	err = c.Get(ctx, client.ObjectKeyFromObject(own), &notificationv1alpha1.Contact{})
+	assert.True(t, apierrors.IsNotFound(err), "the rejected user's Contact is deleted")
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(unrelated), &notificationv1alpha1.Contact{}))
+
+	got := &iamv1alpha1.User{}
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: user.Name}, got))
+	cond := meta.FindStatusCondition(got.Status.Conditions, UserContactSyncedCondition)
+	require.NotNil(t, cond)
+	assert.Equal(t, UserContactRemovedReason, cond.Reason)
 }

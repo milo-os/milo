@@ -1,0 +1,17 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: PlatformAccess
+metadata:
+  name: enrollment-test-user
+spec:
+  userRef:
+    name: enrollment-test-user
+  state: Approved
+---
+apiVersion: iam.miloapis.com/v1alpha1
+kind: PlatformAccess
+metadata:
+  name: enrollment-existing-user
+spec:
+  userRef:
+    name: enrollment-existing-user
+  state: Approved

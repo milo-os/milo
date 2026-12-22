@@ -125,10 +125,26 @@ type WorkloadIdentityIssuerStatus struct {
 	// +optional
 	KeySetGeneration int64 `json:"keySetGeneration,omitempty"`
 
-	// LastFetchTime is when the key set in KeySet was last obtained and verified: for an inline key set,
-	// when KeySet last changed.
+	// LastFetchTime is when the key set in KeySet was last obtained and verified: for a fetched key set, the
+	// last successful fetch, even one that found the keys unchanged; for an inline key set, when KeySet last
+	// changed.
 	// +optional
 	LastFetchTime *metav1.Time `json:"lastFetchTime,omitempty"`
+
+	// JWKSURI is the URL the key set is fetched from: the jwks_uri of the issuer's discovery document, or
+	// spec.oidc.jwks.explicitUrl. Empty for an inline key set.
+	// +optional
+	JWKSURI string `json:"jwksUri,omitempty"`
+
+	// KeySetSource records how the last fetched key set was obtained, Discovery or ExplicitURL. It and JWKSURI can
+	// remain after the keys expire. For pasted keys the controller leaves both empty; it never writes Inline.
+	// +optional
+	KeySetSource JWKSSourceType `json:"keySetSource,omitempty"`
+
+	// LastAttemptTime is the controller's last recorded attempt to fetch the issuer's discovery document or key
+	// set, whether or not it succeeded. LastFetchTime is the last success.
+	// +optional
+	LastAttemptTime *metav1.Time `json:"lastAttemptTime,omitempty"`
 
 	// MaxTokenLifetime is the lifetime bound in effect: spec.maxTokenLifetime, or one hour when that is
 	// unset.
@@ -144,7 +160,7 @@ type WorkloadIdentityIssuerStatus struct {
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
-	// Conditions: Ready, DomainVerified and Disabled.
+	// Conditions: Ready, DomainVerified, Disabled and InUse.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -160,6 +176,10 @@ const (
 	WorkloadIdentityIssuerDomainVerifiedCondition = "DomainVerified"
 	// WorkloadIdentityIssuerDisabledCondition is true when spec.disabled is set.
 	WorkloadIdentityIssuerDisabledCondition = "Disabled"
+	// WorkloadIdentityIssuerInUseCondition reports whether the controller last saw an enabled network rule in the
+	// issuer's project referencing this issuer. It says nothing about whether that rule is accepted or the
+	// issuer's keys are usable. It is set only while network rules are checked, and removed otherwise.
+	WorkloadIdentityIssuerInUseCondition = "InUse"
 
 	// WorkloadIdentityIssuerKeySetVerifiedReason sets Ready=True.
 	WorkloadIdentityIssuerKeySetVerifiedReason = "KeySetVerified"
@@ -170,6 +190,18 @@ const (
 	// WorkloadIdentityIssuerKeySourceNotSupportedReason sets Ready=False for a key source the controller does
 	// not read.
 	WorkloadIdentityIssuerKeySourceNotSupportedReason = "KeySourceNotSupported"
+	// WorkloadIdentityIssuerDiscoveryFailedReason: the issuer's discovery document could not be fetched or
+	// read. Ready stays True while the last key set is kept (see KeySetStale), and is False otherwise.
+	WorkloadIdentityIssuerDiscoveryFailedReason = "DiscoveryFailed"
+	// WorkloadIdentityIssuerDiscoveryIssuerMismatchReason: the discovery document names another issuer than
+	// spec.oidc.issuerUri. Ready stays True while the last key set is kept, and is False otherwise.
+	WorkloadIdentityIssuerDiscoveryIssuerMismatchReason = "DiscoveryIssuerMismatch"
+	// WorkloadIdentityIssuerKeySetFetchFailedReason: the key set could not be fetched or read. Ready stays True
+	// while the last key set is kept, and is False otherwise.
+	WorkloadIdentityIssuerKeySetFetchFailedReason = "KeySetFetchFailed"
+	// WorkloadIdentityIssuerKeySetStaleReason sets Ready=False: the last successful key fetch is older than the
+	// controller keeps a key set, so KeySet is cleared.
+	WorkloadIdentityIssuerKeySetStaleReason = "KeySetStale"
 	// WorkloadIdentityIssuerDisabledReason sets Ready=False and Disabled=True.
 	WorkloadIdentityIssuerDisabledReason = "Disabled"
 	// WorkloadIdentityIssuerEnabledReason sets Disabled=False.
@@ -178,6 +210,19 @@ const (
 	WorkloadIdentityIssuerDomainVerifiedReason = "DomainVerified"
 	// WorkloadIdentityIssuerNoVerifiedDomainReason sets DomainVerified=False.
 	WorkloadIdentityIssuerNoVerifiedDomainReason = "NoVerifiedDomain"
+	// WorkloadIdentityIssuerDomainsUnreadableReason marks a DomainVerified that was True as Unknown after repeated
+	// failures to list the project's Domains. Consumers relying on that earlier verification may keep relying on
+	// it for up to 24 hours from the condition's lastTransitionTime. A missing lastTransitionTime, or a False
+	// condition, gives no grace.
+	WorkloadIdentityIssuerDomainsUnreadableReason = "DomainsUnreadable"
+	// WorkloadIdentityIssuerNetworkRuleEnabledReason sets InUse=True.
+	WorkloadIdentityIssuerNetworkRuleEnabledReason = "NetworkRuleEnabled"
+	// WorkloadIdentityIssuerNoEnabledRuleReason sets InUse=False.
+	WorkloadIdentityIssuerNoEnabledRuleReason = "NoEnabledRule"
+	// WorkloadIdentityIssuerNotInUseReason sets Ready=False for an issuer whose keys come from its discovery
+	// document or a URL while nothing needs them: no enabled network rule names it, and its host is not a
+	// verified Domain. Its keys are not fetched, and KeySet is cleared.
+	WorkloadIdentityIssuerNotInUseReason = "NotInUse"
 )
 
 // +kubebuilder:object:root=true
