@@ -16,21 +16,49 @@ spec:
       kubeconfig: kubeconfig-user
   concurrent: false
   steps:
-  - name: setup-admin-contact
-    description: Create the contact for admin user
+  # A Contact must have the address of the User it names, and only one Contact can have an address. The suite creates
+  # its own Users, so its Contacts cannot collide with those of another suite. Nobody approves these Users, so Milo
+  # creates no Contact for them.
+  - name: setup-users
+    description: Create the two users of this suite
     try:
     - apply:
-        file: 01-admin-contact.yaml
+        file: 00-test-users.yaml
+    # Until the controller manager has seen a User, it removes the User from a Contact that names it
+    - wait:
+        apiVersion: iam.miloapis.com/v1alpha1
+        kind: User
+        name: contacts-filter-user
+        timeout: 60s
+        for:
+          condition:
+            name: Ready
+            value: 'True'
+    - wait:
+        apiVersion: iam.miloapis.com/v1alpha1
+        kind: User
+        name: contacts-filter-other
+        timeout: 60s
+        for:
+          condition:
+            name: Ready
+            value: 'True'
+
+  - name: setup-other-user-contact
+    description: Create the contact for the other user
+    try:
+    - apply:
+        file: 01-other-user-contact.yaml
     - assert:
         resource:
           apiVersion: notification.miloapis.com/v1alpha1
           kind: Contact
           metadata:
-            name: admin-contacts-test
+            name: other-contacts-test
             namespace: default
 
   - name: setup-test-user-contact
-    description: Create the contact for test-user
+    description: Create the contact for contacts-filter-user
     try:
     - apply:
         file: 02-test-user-contact.yaml
@@ -42,26 +70,24 @@ spec:
             name: testuser-contacts-test
             namespace: default
 
-  # test-user also has a Contact of its own, user-test-user, when its platform access is Approved. The checks below
-  # hold either way: every Contact test-user lists names test-user, and the one created here is among them.
   - name: verify-filter-only-shows-test-user-contact
-    description: Verify that test-user can only see their own contact
+    description: Verify that contacts-filter-user can only see their own contact
     try:
     - script:
         timeout: 30s
         content: |
           contacts=$(kubectl --kubeconfig=kubeconfig-user get contacts -A -o json)
-          others=$(echo "$contacts" | jq -r '.items[] | select(.spec.subject.name != "test-user") | .metadata.name')
+          others=$(echo "$contacts" | jq -r '.items[] | select(.spec.subject.name != "contacts-filter-user") | .metadata.name')
           if [ -n "$others" ]; then
-            echo "test-user can see contacts of other subjects: $others"
+            echo "contacts-filter-user can see contacts of other subjects: $others"
             exit 1
           fi
           if ! echo "$contacts" | jq -e '.items[] | select(.metadata.name == "testuser-contacts-test")' >/dev/null; then
-            echo "test-user cannot see its own contact testuser-contacts-test"
+            echo "contacts-filter-user cannot see its own contact testuser-contacts-test"
             echo "$contacts" | jq -r '.items[].metadata.name'
             exit 1
           fi
-          echo "Test-user can only see their own contacts as expected"
+          echo "contacts-filter-user can only see their own contacts as expected"
 
   - name: verify-field-selector-override
     description: Verify that attempting to spy on other users is blocked by filter override
@@ -69,17 +95,17 @@ spec:
     - script:
         timeout: 30s
         content: |
-          # Attempt to list contacts for admin - the filter should override this
-          contacts=$(kubectl --kubeconfig=kubeconfig-user get contacts -A --field-selector spec.subject.name=admin -o json)
-          others=$(echo "$contacts" | jq -r '.items[] | select(.spec.subject.name != "test-user") | .metadata.name')
+          # Attempt to list contacts for the other user - the filter should override this
+          contacts=$(kubectl --kubeconfig=kubeconfig-user get contacts -A --field-selector spec.subject.name=contacts-filter-other -o json)
+          others=$(echo "$contacts" | jq -r '.items[] | select(.spec.subject.name != "contacts-filter-user") | .metadata.name')
           if [ -n "$others" ]; then
-            echo "The field selector let test-user see contacts of other subjects: $others"
+            echo "The field selector let contacts-filter-user see contacts of other subjects: $others"
             exit 1
           fi
           if ! echo "$contacts" | jq -e '.items[] | select(.metadata.name == "testuser-contacts-test")' >/dev/null; then
-            echo "Expected the filter to override the selector and return test-user's contacts"
+            echo "Expected the filter to override the selector and return contacts-filter-user's contacts"
             echo "$contacts" | jq -r '.items[].metadata.name'
             exit 1
           fi
-          echo "Field selector override working correctly - test-user cannot spy on other users"
+          echo "Field selector override working correctly - contacts-filter-user cannot spy on other users"
           echo "Test completed successfully!"

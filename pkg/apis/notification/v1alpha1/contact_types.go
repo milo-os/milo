@@ -34,6 +34,10 @@ const (
 	ContactUpdatedReason = "UpdateSuccessful"
 )
 
+// ContactUserSyncedCondition is the condition Type that is True on the one Contact Milo linked to the User it names.
+// That Contact follows a change of the User's address. Any other Contact that names the User is not the User's own.
+const ContactUserSyncedCondition = "UserSynced"
+
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status

@@ -3,6 +3,7 @@ package iam
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -618,6 +619,7 @@ func newUserContactTestController(t *testing.T, objs ...client.Object) (*UserCon
 		WithStatusSubresource(&iamv1alpha1.User{}).
 		WithIndex(&notificationv1alpha1.Contact{}, contactEmailIndexKey, indexContactByEmail).
 		WithIndex(&notificationv1alpha1.Contact{}, contactSubjectNameIndexKey, indexContactBySubjectName).
+		WithIndex(&iamv1alpha1.User{}, userContactEmailIndexKey, indexUserByEmail).
 		Build()
 	return &UserContactController{Client: fakeClient, ContactNamespace: testContactNamespace}, fakeClient
 }
@@ -698,4 +700,355 @@ func TestUserContactController_DeleteContactOnRejection(t *testing.T) {
 	cond := meta.FindStatusCondition(got.Status.Conditions, UserContactSyncedCondition)
 	require.NotNil(t, cond)
 	assert.Equal(t, UserContactRemovedReason, cond.Reason)
+}
+
+func approvedUser(email string) *iamv1alpha1.User {
+	return &iamv1alpha1.User{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-user", UID: "test-user-uid"},
+		Spec:       iamv1alpha1.UserSpec{Email: email, GivenName: "Test", FamilyName: "User"},
+		Status:     iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
+	}
+}
+
+// contactNaming returns a Contact in namespace/name that names userName, or nobody when it is empty.
+func contactNaming(userName, namespace, name, email string) *notificationv1alpha1.Contact {
+	contact := &notificationv1alpha1.Contact{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Spec:       notificationv1alpha1.ContactSpec{Email: email, GivenName: "Some", FamilyName: "One"},
+	}
+	if userName != "" {
+		contact.Spec.SubjectRef = &notificationv1alpha1.SubjectReference{
+			APIGroup: iamv1alpha1.SchemeGroupVersion.Group, Kind: "User", Name: userName,
+		}
+	}
+	return contact
+}
+
+func withUserSynced(contact *notificationv1alpha1.Contact, status metav1.ConditionStatus) *notificationv1alpha1.Contact {
+	meta.SetStatusCondition(&contact.Status.Conditions, metav1.Condition{
+		Type: ContactUserSyncedCondition, Status: status, Reason: "Test",
+	})
+	return contact
+}
+
+func createdAt(contact *notificationv1alpha1.Contact, unix int64) *notificationv1alpha1.Contact {
+	contact.CreationTimestamp = metav1.NewTime(time.Unix(unix, 0))
+	return contact
+}
+
+func reconcileUserContact(t *testing.T, controller *UserContactController, user *iamv1alpha1.User) {
+	t.Helper()
+	_, err := controller.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(user)})
+	require.NoError(t, err)
+}
+
+func changeEmail(t *testing.T, c client.Client, user *iamv1alpha1.User, email string) {
+	t.Helper()
+	got := &iamv1alpha1.User{}
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(user), got))
+	got.Spec.Email = email
+	require.NoError(t, c.Update(context.Background(), got))
+}
+
+func readContact(t *testing.T, c client.Client, contact *notificationv1alpha1.Contact) *notificationv1alpha1.Contact {
+	t.Helper()
+	got := &notificationv1alpha1.Contact{}
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(contact), got))
+	return got
+}
+
+// requireLinked checks that want is the only Contact linked to the User and that it has the email.
+func requireLinked(t *testing.T, c client.Client, want client.ObjectKey, email string) {
+	t.Helper()
+	contacts := &notificationv1alpha1.ContactList{}
+	require.NoError(t, c.List(context.Background(), contacts))
+	var linked []client.ObjectKey
+	for i := range contacts.Items {
+		contact := &contacts.Items[i]
+		if meta.IsStatusConditionTrue(contact.Status.Conditions, ContactUserSyncedCondition) {
+			linked = append(linked, client.ObjectKeyFromObject(contact))
+			assert.Equal(t, email, contact.Spec.Email)
+		}
+	}
+	require.Equal(t, []client.ObjectKey{want}, linked)
+}
+
+// Every stray below names the User with someone else's email. It must never become the User's Contact, neither now nor
+// after the User's email changes, and its spec must stay as it is.
+func TestUserContactController_StrayContactIsNeverTaken(t *testing.T) {
+	const strayEmail = "stranger@example.com"
+	defaultKey := client.ObjectKey{Namespace: testContactNamespace, Name: "user-test-user"}
+	claimedKey := client.ObjectKey{Namespace: "elsewhere", Name: "claimed"}
+	real := func() *notificationv1alpha1.Contact {
+		return contactNaming("test-user", claimedKey.Namespace, claimedKey.Name, "test@example.com")
+	}
+
+	for name, tt := range map[string]struct {
+		stray *notificationv1alpha1.Contact
+		real  *notificationv1alpha1.Contact // nil when the User has none yet
+		want  client.ObjectKey
+	}{
+		"sorts first, no other Contact": {
+			stray: contactNaming("test-user", "a", "a", strayEmail), want: defaultKey,
+		},
+		"sorts first":  {stray: createdAt(contactNaming("test-user", "a", "a", strayEmail), 1), real: createdAt(real(), 2), want: claimedKey},
+		"sorts last":   {stray: createdAt(contactNaming("test-user", "z", "z", strayEmail), 2), real: createdAt(real(), 1), want: claimedKey},
+		"not linked":   {stray: withUserSynced(contactNaming("test-user", "a", "a", strayEmail), metav1.ConditionFalse), real: real(), want: claimedKey},
+		"default name": {stray: contactNaming("test-user", "a", "user-test-user", strayEmail), real: real(), want: claimedKey},
+		"default name, no other Contact": {
+			stray: contactNaming("test-user", "a", "user-test-user", strayEmail), want: defaultKey,
+		},
+		"linked by an older Milo": {
+			stray: createdAt(withUserSynced(contactNaming("test-user", "a", "a", strayEmail), metav1.ConditionTrue), 1),
+			real:  createdAt(real(), 2), want: claimedKey,
+		},
+		"default namespace and name": {
+			stray: contactNaming("test-user", testContactNamespace, "user-test-user", strayEmail), real: real(), want: claimedKey,
+		},
+		"holds the default name, no other Contact": {
+			stray: withUserSynced(contactNaming("test-user", testContactNamespace, "user-test-user", strayEmail), metav1.ConditionFalse),
+			want:  client.ObjectKey{Namespace: testContactNamespace, Name: "user-test-user-2"},
+		},
+		"holds the default name and names nobody": {
+			stray: contactNaming("", testContactNamespace, "user-test-user", strayEmail),
+			want:  client.ObjectKey{Namespace: testContactNamespace, Name: "user-test-user-2"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			user := approvedUser("test@example.com")
+			objs := []client.Object{user, tt.stray}
+			if tt.real != nil {
+				objs = append(objs, tt.real)
+			}
+			controller, c := newUserContactTestController(t, objs...)
+
+			reconcileUserContact(t, controller, user)
+			requireLinked(t, c, tt.want, "test@example.com")
+			require.Equal(t, tt.stray.Spec, readContact(t, c, tt.stray).Spec)
+
+			changeEmail(t, c, user, "moved@example.com")
+			reconcileUserContact(t, controller, user)
+			requireLinked(t, c, tt.want, "moved@example.com")
+			require.Equal(t, tt.stray.Spec, readContact(t, c, tt.stray).Spec)
+		})
+	}
+}
+
+func TestUserContactController_StrayWithoutConditionIsNotWritten(t *testing.T) {
+	user := approvedUser("test@example.com")
+	stray := contactNaming(user.Name, "a", "a", "stranger@example.com")
+	controller, c := newUserContactTestController(t, user, stray)
+	before := readContact(t, c, stray).ResourceVersion
+	reconcileUserContact(t, controller, user)
+	require.Equal(t, before, readContact(t, c, stray).ResourceVersion)
+}
+
+func TestUserContactController_EmailChangeMovesClaimedContact(t *testing.T) {
+	user := approvedUser("test@example.com")
+	newsletter := contactNaming("", "elsewhere", "newsletter", "Test@Example.com")
+	controller, c := newUserContactTestController(t, user, newsletter)
+	reconcileUserContact(t, controller, user)
+	requireLinked(t, c, client.ObjectKeyFromObject(newsletter), "test@example.com")
+	changeEmail(t, c, user, "moved@example.com")
+	reconcileUserContact(t, controller, user)
+	requireLinked(t, c, client.ObjectKeyFromObject(newsletter), "moved@example.com")
+}
+
+func TestUserContactController_ExactlyOneLinked(t *testing.T) {
+	linked := func(namespace, name, email string, created int64) *notificationv1alpha1.Contact {
+		return createdAt(withUserSynced(contactNaming("test-user", namespace, name, email), metav1.ConditionTrue), created)
+	}
+	for name, tt := range map[string]struct {
+		contacts []*notificationv1alpha1.Contact
+		want     client.ObjectKey
+	}{
+		"neither matches: the default Contact": {
+			contacts: []*notificationv1alpha1.Contact{linked("a", "a", "one@example.com", 1), linked(testContactNamespace, "user-test-user", "two@example.com", 2)},
+			want:     client.ObjectKey{Namespace: testContactNamespace, Name: "user-test-user"},
+		},
+		"neither matches: the oldest": {
+			contacts: []*notificationv1alpha1.Contact{linked("a", "a", "one@example.com", 2), linked("b", "b", "two@example.com", 1)},
+			want:     client.ObjectKey{Namespace: "b", Name: "b"},
+		},
+		"neither matches, same age: namespace and name": {
+			contacts: []*notificationv1alpha1.Contact{linked("a", "b", "one@example.com", 1), linked("a", "a", "two@example.com", 1)},
+			want:     client.ObjectKey{Namespace: "a", Name: "a"},
+		},
+		"both match: the linked one": {
+			contacts: []*notificationv1alpha1.Contact{
+				createdAt(contactNaming("test-user", "a", "a", "test@example.com"), 1), linked("b", "b", "Test@example.com", 2),
+			},
+			want: client.ObjectKey{Namespace: "b", Name: "b"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			user := approvedUser("test@example.com")
+			objs := []client.Object{user}
+			for _, contact := range tt.contacts {
+				objs = append(objs, contact)
+			}
+			controller, c := newUserContactTestController(t, objs...)
+			reconcileUserContact(t, controller, user)
+			requireLinked(t, c, tt.want, "test@example.com")
+			for _, contact := range tt.contacts {
+				got := readContact(t, c, contact)
+				if client.ObjectKeyFromObject(contact) == tt.want {
+					continue
+				}
+				require.Equal(t, contact.Spec, got.Spec)
+				if cond := meta.FindStatusCondition(got.Status.Conditions, ContactUserSyncedCondition); cond != nil {
+					require.Equal(t, ContactUserNotLinkedReason, cond.Reason)
+					require.NotContains(t, cond.Message, "@")
+				}
+			}
+		})
+	}
+}
+
+func TestUserContactController_NewsletterWithSameEmail(t *testing.T) {
+	t.Run("an ordinary reconcile deletes none", func(t *testing.T) {
+		user := approvedUser("test@example.com")
+		own := contactNaming(user.Name, testContactNamespace, "user-test-user", "test@example.com")
+		newsletter := contactNaming("", testContactNamespace, "newsletter", "Test@Example.com")
+		controller, c := newUserContactTestController(t, user, own, newsletter)
+		reconcileUserContact(t, controller, user)
+		readContact(t, c, newsletter)
+	})
+	t.Run("a move deletes one with the own Contact's name in another namespace", func(t *testing.T) {
+		user := approvedUser("test@example.com")
+		own := contactNaming(user.Name, testContactNamespace, "user-test-user", "old@example.com")
+		newsletter := contactNaming("", "elsewhere", "user-test-user", "Test@Example.com")
+		controller, c := newUserContactTestController(t, user, own, newsletter)
+		reconcileUserContact(t, controller, user)
+		require.True(t, apierrors.IsNotFound(c.Get(context.Background(), client.ObjectKeyFromObject(newsletter), &notificationv1alpha1.Contact{})))
+		requireLinked(t, c, client.ObjectKeyFromObject(own), "test@example.com")
+	})
+	t.Run("the oldest of several is claimed", func(t *testing.T) {
+		user := approvedUser("test@example.com")
+		younger := createdAt(contactNaming("", "a", "a", "test@example.com"), 2)
+		older := createdAt(contactNaming("", "b", "b", "TEST@example.com"), 1)
+		controller, c := newUserContactTestController(t, user, younger, older)
+		reconcileUserContact(t, controller, user)
+		requireLinked(t, c, client.ObjectKeyFromObject(older), "test@example.com")
+	})
+	t.Run("none is claimed when another subject holds the email", func(t *testing.T) {
+		user := approvedUser("test@example.com")
+		newsletter := createdAt(contactNaming("", "a", "a", "test@example.com"), 1)
+		held := createdAt(contactNaming("other-user", "b", "b", "TEST@example.com"), 2)
+		controller, c := newUserContactTestController(t, user, newsletter, held)
+		reconcileUserContact(t, controller, user)
+		require.Nil(t, readContact(t, c, newsletter).Spec.SubjectRef)
+		got := &iamv1alpha1.User{}
+		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(user), got))
+		require.Equal(t, UserContactEmailHeldReason, meta.FindStatusCondition(got.Status.Conditions, UserContactSyncedCondition).Reason)
+	})
+}
+
+func TestUserContactController_StatusWriteKeepsOtherConditions(t *testing.T) {
+	user := approvedUser("test@example.com")
+	contact := contactNaming(user.Name, testContactNamespace, "user-test-user", "test@example.com")
+	controller, c := newUserContactTestController(t, user, contact)
+	stale := readContact(t, c, contact)
+
+	// The email provider's controller writes its condition after this controller read the Contact.
+	provider := readContact(t, c, contact)
+	meta.SetStatusCondition(&provider.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Test"})
+	require.NoError(t, c.Status().Update(context.Background(), provider))
+
+	err := controller.setContactUserSynced(context.Background(), stale, metav1.ConditionTrue, ContactUserSyncedReason, "")
+	require.True(t, apierrors.IsConflict(err), "got %v", err)
+
+	reconcileUserContact(t, controller, user)
+	got := readContact(t, c, contact)
+	require.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, "Ready"))
+	require.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, ContactUserSyncedCondition))
+}
+
+func TestUserContactController_FindUsersWaitingForContact(t *testing.T) {
+	user := approvedUser("test@example.com")
+	for name, tt := range map[string]struct {
+		contact *notificationv1alpha1.Contact
+		want    int
+	}{
+		"names nobody":              {contactNaming("", "a", "a", " Test@example.com"), 1},
+		"names another User":        {contactNaming("other-user", "a", "a", "test@example.com"), 1},
+		"names the User, unlinked":  {contactNaming(user.Name, "a", "a", "test@example.com"), 1},
+		"names the User, linked":    {withUserSynced(contactNaming(user.Name, "a", "a", "test@example.com"), metav1.ConditionTrue), 0},
+		"another email, unlinked":   {contactNaming(user.Name, "a", "a", "stranger@example.com"), 0},
+		"names the User, now False": {withUserSynced(contactNaming(user.Name, "a", "a", "test@example.com"), metav1.ConditionFalse), 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			controller, _ := newUserContactTestController(t, user.DeepCopy())
+			require.Len(t, controller.findUsersWaitingForContact(context.Background(), tt.contact), tt.want)
+		})
+	}
+}
+
+var unapprovedStates = map[string]iamv1alpha1.PlatformAccessState{
+	"unset":     "",
+	"pending":   iamv1alpha1.PlatformAccessStatePending,
+	"suspended": iamv1alpha1.PlatformAccessStateSuspended,
+}
+
+func requireAwaitingApproval(t *testing.T, c client.Client, user *iamv1alpha1.User) {
+	t.Helper()
+	got := &iamv1alpha1.User{}
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(user), got))
+	cond := meta.FindStatusCondition(got.Status.Conditions, UserContactSyncedCondition)
+	require.NotNil(t, cond)
+	require.Equal(t, metav1.ConditionFalse, cond.Status)
+	require.Equal(t, UserContactAwaitingApprovalReason, cond.Reason)
+}
+
+// A Contact marked while the User waits is still the User's when the email changes before approval.
+func TestUserContactController_UnapprovedUserKeepsItsContact(t *testing.T) {
+	for name, state := range unapprovedStates {
+		t.Run(name, func(t *testing.T) {
+			user := approvedUser("test@example.com")
+			user.Status.PlatformAccess = state
+			own := contactNaming(user.Name, "elsewhere", "own", "Test@example.com")
+			stray := withUserSynced(contactNaming(user.Name, "a", "a", "stranger@example.com"), metav1.ConditionTrue)
+			controller, c := newUserContactTestController(t, user, own, stray)
+
+			reconcileUserContact(t, controller, user)
+			requireLinked(t, c, client.ObjectKeyFromObject(own), "Test@example.com")
+			require.Equal(t, own.Spec, readContact(t, c, own).Spec)
+			require.Equal(t, stray.Spec, readContact(t, c, stray).Spec)
+			requireAwaitingApproval(t, c, user)
+
+			changeEmail(t, c, user, "moved@example.com")
+			reconcileUserContact(t, controller, user)
+			require.Equal(t, own.Spec, readContact(t, c, own).Spec, "a Contact moves only once the User is approved")
+
+			got := &iamv1alpha1.User{}
+			require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(user), got))
+			got.Status.PlatformAccess = iamv1alpha1.PlatformAccessStateApproved
+			require.NoError(t, c.Status().Update(context.Background(), got))
+			reconcileUserContact(t, controller, user)
+			requireLinked(t, c, client.ObjectKeyFromObject(own), "moved@example.com")
+			contacts := &notificationv1alpha1.ContactList{}
+			require.NoError(t, c.List(context.Background(), contacts))
+			require.Len(t, contacts.Items, 2, "no further Contact")
+		})
+	}
+}
+
+func TestUserContactController_UnapprovedUserMismatchedContactUntouched(t *testing.T) {
+	for name, state := range unapprovedStates {
+		for contactName, namespace := range map[string]string{"a": "a", "user-test-user": testContactNamespace} {
+			t.Run(name+"/"+contactName, func(t *testing.T) {
+				user := approvedUser("test@example.com")
+				user.Status.PlatformAccess = state
+				stray := contactNaming(user.Name, namespace, contactName, "stranger@example.com")
+				controller, c := newUserContactTestController(t, user, stray)
+				before := readContact(t, c, stray)
+				reconcileUserContact(t, controller, user)
+				require.Equal(t, before, readContact(t, c, stray))
+				contacts := &notificationv1alpha1.ContactList{}
+				require.NoError(t, c.List(context.Background(), contacts))
+				require.Len(t, contacts.Items, 1)
+				requireAwaitingApproval(t, c, user)
+			})
+		}
+	}
 }

@@ -12,7 +12,7 @@ This test verifies:
 
 | # | Name | Bindings | Try | Catch | Finally | Cleanup |
 |:-:|---|:-:|:-:|:-:|:-:|:-:|
-| 1 | [setup-contact](#step-setup-contact) | 0 | 2 | 0 | 0 | 0 |
+| 1 | [setup-contact](#step-setup-contact) | 0 | 4 | 0 | 0 | 0 |
 | 2 | [create-first-public-group-and-verify-visible](#step-create-first-public-group-and-verify-visible) | 0 | 3 | 0 | 0 | 0 |
 | 3 | [create-second-public-group-and-verify-both-visible](#step-create-second-public-group-and-verify-both-visible) | 0 | 3 | 0 | 0 | 0 |
 | 4 | [create-private-groups-and-verify-not-visible](#step-create-private-groups-and-verify-not-visible) | 0 | 5 | 0 | 0 | 0 |
@@ -21,14 +21,16 @@ This test verifies:
 
 ### Step: `setup-contact`
 
-Create the contact associated with admin user
+Create a user of this suite and the contact associated with it
 
 #### Try
 
 | # | Operation | Bindings | Outputs | Description |
 |:-:|---|:-:|:-:|---|
 | 1 | `apply` | 0 | 0 | *No description* |
-| 2 | `assert` | 0 | 0 | *No description* |
+| 2 | `wait` | 0 | 0 | *No description* |
+| 3 | `apply` | 0 | 0 | *No description* |
+| 4 | `assert` | 0 | 0 | *No description* |
 
 ### Step: `create-first-public-group-and-verify-visible`
 

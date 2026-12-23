@@ -1,0 +1,8 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: User
+metadata:
+  name: visibility-test-user
+spec:
+  email: visibility-test@test.local
+  givenName: Test
+  familyName: Visibility
