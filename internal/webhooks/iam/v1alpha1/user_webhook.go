@@ -20,6 +20,10 @@ import (
 	identityv1alpha1 "go.miloapis.com/milo/pkg/apis/identity/v1alpha1"
 )
 
+// localIdentityProviderID is the provider ID zitadel-provider gives the identity it returns for a user who has linked
+// no external provider. It must match localIdentityProviderID in that repository.
+const localIdentityProviderID = "zitadel-local"
+
 // log is for logging in this package.
 var userlog = logf.Log.WithName("user-resource")
 
@@ -133,8 +137,13 @@ func (v *UserValidator) ValidateUpdate(ctx context.Context, oldUser, newUser *ia
 		return nil, errors.NewInternalError(fmt.Errorf("failed to list user identities: %w", err))
 	}
 
+	// The username of a local identity is the login name, not an address anyone verified
+	identities := slices.DeleteFunc(identityList.Items, func(identity identityv1alpha1.UserIdentity) bool {
+		return identity.Status.ProviderID == localIdentityProviderID
+	})
+
 	// If no identities are linked, reject the change
-	if len(identityList.Items) == 0 {
+	if len(identities) == 0 {
 		userlog.Info("User has no linked identities, rejecting email change", "user", newUser.Name)
 		return nil, errors.NewBadRequest(
 			"cannot change email: no verified identity providers linked to this account. " +
@@ -143,7 +152,7 @@ func (v *UserValidator) ValidateUpdate(ctx context.Context, oldUser, newUser *ia
 
 	// Validate that the new email exists in any of the linked identities
 	// The email is stored in the Username field of UserIdentity
-	for _, identity := range identityList.Items {
+	for _, identity := range identities {
 		if identity.Status.Username == newUser.Spec.Email {
 			userlog.Info("Email validated against identity provider",
 				"email", newUser.Spec.Email,
@@ -154,8 +163,8 @@ func (v *UserValidator) ValidateUpdate(ctx context.Context, oldUser, newUser *ia
 	}
 
 	// Build list of available emails for error message
-	availableEmails := make([]string, 0, len(identityList.Items))
-	for _, identity := range identityList.Items {
+	availableEmails := make([]string, 0, len(identities))
+	for _, identity := range identities {
 		if identity.Status.Username != "" {
 			availableEmails = append(availableEmails, identity.Status.Username)
 		}
