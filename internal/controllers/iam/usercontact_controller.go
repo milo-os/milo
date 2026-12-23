@@ -66,6 +66,10 @@ const (
 	// Approved. A Contact puts the user on marketing lists, so it waits for approval.
 	UserContactAwaitingApprovalReason = "AwaitingPlatformAccessApproval"
 
+	// UserContactAwaitingVerificationReason indicates the user is approved but its email is not verified yet. Until then
+	// the email may be someone else's, so the user gets no Contact with it.
+	UserContactAwaitingVerificationReason = "AwaitingEmailVerification"
+
 	// UserContactRemovedReason indicates the user's Contact was deleted because its platform access was Rejected.
 	UserContactRemovedReason = "PlatformAccessRejected"
 )
@@ -76,15 +80,20 @@ var errEmailHeld = errors.New("the Contact for this email belongs to another sub
 
 // UserContactController reconciles User objects and ensures corresponding Contacts exist.
 // A Contact puts the user on marketing lists, so the controller acts on the user's platform access state:
-//   - Approved: the user gets a Contact, as described below.
+//   - Approved, with a verified email: the user gets a Contact, as described below.
+//   - Approved, with an email that is not verified, or not known to be: as for Pending. The email may be someone else's,
+//     and so may a Contact with it.
 //   - Rejected: the Contacts that name the user are deleted.
 //   - Pending, Suspended, or not yet set: no Contact is created, claimed or changed. One that already names the user
-//     and has its email is only marked as linked, so it still follows the user if the email changes before approval.
+//     and has its email is only marked as linked, so it still follows the user if the email changes while it waits.
 //
-// When an approved User is created or updated, it searches for existing Contacts with the same email.
+// When such an approved User is created or updated, it searches for existing Contacts with the same email.
 // If no Contact is found, a new Contact referencing the User is created.
 // If a Contact exists, it updates the Contact to reference the User and syncs the names.
 // When the User's email changes, the Contact linked to the User moves to the new email.
+//
+// status.emailVerification describes the email the auth provider has, which can differ from spec.email once that has
+// changed. The User webhook covers a change by a user: it accepts only an email that a linked provider vouches for.
 //
 // Naming a User does not make a Contact the User's: older Contacts may name a User with someone else's email. Such a
 // Contact is left as it is, see chooseContact.
@@ -125,7 +134,13 @@ func (r *UserContactController) Reconcile(ctx context.Context, req ctrl.Request)
 
 	switch user.Status.PlatformAccess {
 	case iamv1alpha1.PlatformAccessStateApproved:
-		// Approved users get a Contact, below.
+		// No requeue: verifying the email changes the User, which reconciles it again
+		if !emailVerified(user) {
+			log.Info("User's email is not verified, not creating a Contact", "emailVerification", user.Status.EmailVerification)
+			return ctrl.Result{}, r.holdContact(ctx, user, UserContactAwaitingVerificationReason,
+				"The user gets a Contact once its email is verified")
+		}
+		// Approved users with a verified email get a Contact, below.
 	case iamv1alpha1.PlatformAccessStateRejected:
 		log.Info("User's platform access is rejected, removing its Contacts")
 		if err := r.deleteContactsForUser(ctx, user); err != nil {
@@ -136,11 +151,8 @@ func (r *UserContactController) Reconcile(ctx context.Context, req ctrl.Request)
 			"The user's platform access is Rejected, so it has no Contact")
 	default:
 		log.Info("User's platform access is not approved, not creating a Contact", "platformAccess", user.Status.PlatformAccess)
-		if err := r.setUserContactCondition(ctx, user, metav1.ConditionFalse, UserContactAwaitingApprovalReason,
-			"The user gets a Contact once its platform access is Approved"); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{}, r.markExistingContact(ctx, user)
+		return ctrl.Result{}, r.holdContact(ctx, user, UserContactAwaitingApprovalReason,
+			"The user gets a Contact once its platform access is Approved")
 	}
 
 	// Ensure a Contact exists for this User
@@ -366,8 +378,17 @@ func (r *UserContactController) ensureContactForUser(ctx context.Context, user *
 	return contact, nil
 }
 
+// holdContact reports why the User gets no Contact yet and marks the one it already has, if any.
+func (r *UserContactController) holdContact(ctx context.Context, user *iamv1alpha1.User, reason, message string) error {
+	if err := r.setUserContactCondition(ctx, user, metav1.ConditionFalse, reason, message); err != nil {
+		return err
+	}
+	return r.markExistingContact(ctx, user)
+}
+
 // markExistingContact marks the Contact that names the User and has its email as the linked one. It writes only the
-// status of Contacts: it serves Users that are not approved, which get no Contact and whose Contacts stay as they are.
+// status of Contacts: it serves Users that wait for approval or for verification of their email, which get no Contact
+// and whose Contacts stay as they are.
 func (r *UserContactController) markExistingContact(ctx context.Context, user *iamv1alpha1.User) error {
 	contacts, err := r.contactsWithSubjectName(ctx, user)
 	if err != nil {

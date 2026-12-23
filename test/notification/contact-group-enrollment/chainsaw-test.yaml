@@ -16,7 +16,7 @@ spec:
        ContactGroupMembership records.
     5. An existing Contact is enrolled retroactively when a new
        ContactGroupEnrollmentPolicy is applied (the policy watcher triggers re-evaluation).
-    6. Full pipeline: approving a User triggers UserContactController to create a Contact,
+    6. Full pipeline: approving a User with a verified email triggers UserContactController to create a Contact,
        which in turn triggers enrollment via ContactGroupEnrollmentPolicy.
 
   concurrent: false
@@ -73,7 +73,8 @@ spec:
           kind: User
           metadata:
             name: enrollment-existing-user
-    # Only an approved User gets a Contact: approve both once the UserController has seen them
+    # Only an approved User with a verified email gets a Contact: set both once the UserController
+    # has seen the Users. zitadel-provider, which sets emailVerification in production, does not run here
     - wait:
         apiVersion: iam.miloapis.com/v1alpha1
         kind: User
@@ -96,7 +97,11 @@ spec:
     # is garbage collected with its User
     - script:
         timeout: 30s
-        content: kubectl apply -f 00-test-users-access.yaml
+        content: |
+          set -e
+          kubectl patch user enrollment-test-user --subresource=status --type=merge -p '{"status":{"emailVerification":"Verified"}}'
+          kubectl patch user enrollment-existing-user --subresource=status --type=merge -p '{"status":{"emailVerification":"Verified"}}'
+          kubectl apply -f 00-test-users-access.yaml
     # Wait for UserContactController to create the Contacts
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1
@@ -248,7 +253,7 @@ spec:
             namespace: milo-system
     - apply:
         file: 10-opted-out-user.yaml
-    # Only an approved User gets a Contact
+    # Only an approved User with a verified email gets a Contact
     - wait:
         apiVersion: iam.miloapis.com/v1alpha1
         kind: User
@@ -262,7 +267,10 @@ spec:
     # is garbage collected with its User
     - script:
         timeout: 30s
-        content: kubectl apply -f 10-opted-out-user-access.yaml
+        content: |
+          set -e
+          kubectl patch user enrollment-opted-out-user --subresource=status --type=merge -p '{"status":{"emailVerification":"Verified"}}'
+          kubectl apply -f 10-opted-out-user-access.yaml
     # Wait for UserContactController to create the Contact before applying the removal
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1
@@ -438,7 +446,7 @@ spec:
     try:
     - apply:
         file: 09-signup-user.yaml
-    # Only an approved User gets a Contact
+    # Only an approved User with a verified email gets a Contact
     - wait:
         apiVersion: iam.miloapis.com/v1alpha1
         kind: User
@@ -452,7 +460,10 @@ spec:
     # is garbage collected with its User
     - script:
         timeout: 30s
-        content: kubectl apply -f 09-signup-user-access.yaml
+        content: |
+          set -e
+          kubectl patch user enrollment-signup-user --subresource=status --type=merge -p '{"status":{"emailVerification":"Verified"}}'
+          kubectl apply -f 09-signup-user-access.yaml
     # Wait for UserContactController to create the Contact
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1

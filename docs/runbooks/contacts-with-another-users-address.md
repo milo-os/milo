@@ -21,23 +21,25 @@ does when one of these is true:
 - The Contact has no `UserSynced` condition and is named `user-<user ID>` in
   the namespace where Milo creates Contacts (`milo-system` by default).
 
-**The User's own Contact.** When the User's platform access is Approved and no
-other Contact that names the User has the User's address, Milo **replaces the
-Contact's address with the User's** at the next sync. It also deletes any
-Contact that has the User's address and names nobody. The first sync comes
-right after an upgrade. When another Contact that names the User has the User's
-address, Milo uses that one and sets `UserSynced` to `False` on this one.
-When several count as the User's own and none has the address, Milo keeps one
-and sets `UserSynced` to `False` on the rest. The replacement fails, and Milo
-retries it, while a Contact that names another User has the address.
+**The User's own Contact.** When the User's platform access is Approved, the
+User's address is verified, and no other Contact that names the User has that
+address, Milo **replaces the Contact's address with the User's** at the next
+sync. It also deletes any Contact that has the User's address and names nobody.
+The first sync comes right after an upgrade. When another Contact that names
+the User has the User's address, Milo uses that one and sets `UserSynced` to
+`False` on this one. When several count as the User's own and none has the
+address, Milo keeps one and sets `UserSynced` to `False` on the rest. The
+replacement fails, and Milo retries it, while a Contact that names another User
+has the address.
 
 **Any other Contact.** Milo leaves its address, names, and subject as they are.
-An approved User gets another Contact, and email sent to this one reaches an
-address that is not the User's.
+An approved User with a verified address gets another Contact, and email sent
+to this one reaches an address that is not the User's.
 
-**While the User is not approved,** Milo changes no Contact's address, names, or
-subject, and creates none. It only sets `UserSynced`, when one of the Contacts
-that name the User has the User's address.
+**While the User is not approved, or `status.emailVerification` is not
+`Verified`,** Milo changes no Contact's address, names, or subject, and creates
+none. It only sets `UserSynced`, when one of the Contacts that name the User
+has the User's address.
 
 Milo never deletes a Contact because of the mismatch, but a listed Contact can
 still disappear:
