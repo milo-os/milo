@@ -138,6 +138,9 @@ var (
 	// AcceptInvitationRoleName is the name of the role that will be used to grant accept invitation permissions.
 	AcceptInvitationRoleName string
 
+	// VerifiedEmailProviderIDs lists the identity providers whose username is an email address they verified.
+	VerifiedEmailProviderIDs []string
+
 	// UserInvitationEmailTemplate is the template for the user invitation email.
 	UserInvitationEmailTemplate string
 
@@ -356,6 +359,7 @@ func NewCommand() *cobra.Command {
 	fs.StringVar(&ProjectOwnerRoleNamespace, "project-owner-role-namespace", "", "The namespace where the project owner role is located. Defaults to system-namespace if not specified. Set it to --assignable-roles-namespace so organization-scope callers can bind the project owner role.")
 	fs.StringVar(&GetInvitationRoleName, "get-invitation-role-name", "iam.miloapis.com-getinvitation", "The name of the role that will be used to grant get invitation permissions.")
 	fs.StringVar(&AcceptInvitationRoleName, "accept-invitation-role-name", "iam.miloapis.com-acceptinvitation", "The name of the role that will be used to grant accept invitation permissions.")
+	fs.StringSliceVar(&VerifiedEmailProviderIDs, "verified-email-provider-ids", nil, "Comma-separated IDs of the identity providers whose username is an email address they verified, such as Google. Users can change their own email only to an address from one of these providers. Leave out providers whose username is a login name, such as GitHub. If empty, users cannot change their own email.")
 	fs.StringVar(&UserInvitationEmailTemplate, "user-invitation-email-template", "emailtemplates.notification.miloapis.com-userinvitationemailtemplate", "The name of the template that will be used to send the user invitation email.")
 	fs.DurationVar(&UserInvitationEmailRecipientInterval, "user-invitation-email-recipient-interval", iamv1alpha1webhook.DefaultUserInvitationEmailRecipientInterval, "The shortest time between two invitation emails an organization sends to the same address. Creating a UserInvitation sooner is refused with 429 Too Many Requests. Set to 0 to disable.")
 	fs.IntVar(&UserInvitationEmailOrganizationLimit, "user-invitation-email-organization-limit", iamv1alpha1webhook.DefaultUserInvitationEmailOrganizationLimit, "The most invitation emails an organization can send within --user-invitation-email-organization-window. Creating a UserInvitation over the limit is refused with 429 Too Many Requests. Set to 0 to disable.")
