@@ -1,0 +1,29 @@
+apiVersion: quota.miloapis.com/v1alpha1
+kind: ResourceRegistration
+metadata:
+  name: workloadidentityissuers-per-project
+  labels:
+    app.kubernetes.io/name: milo
+    app.kubernetes.io/component: quota-system
+    services.miloapis.com/owner: iam.miloapis.com
+  annotations:
+    kubernetes.io/display-name: "Workload identity issuers"
+    kubernetes.io/description: "Maximum number of workload identity issuers that can be registered within a project"
+spec:
+  consumerType:
+    apiGroup: resourcemanager.miloapis.com
+    kind: Project
+
+  type: Entity
+
+  resourceType: iam.miloapis.com/workloadidentityissuers
+
+  description: "Maximum number of workload identity issuers that can be registered within a project"
+
+  baseUnit: issuer
+  displayUnit: issuers
+  unitConversionFactor: 1
+
+  claimingResources:
+    - apiGroup: iam.miloapis.com
+      kind: WorkloadIdentityIssuer
