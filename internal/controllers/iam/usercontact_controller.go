@@ -138,7 +138,7 @@ func (r *UserContactController) Reconcile(ctx context.Context, req ctrl.Request)
 		if !emailVerified(user) {
 			log.Info("User's email is not verified, not creating a Contact", "emailVerification", user.Status.EmailVerification)
 			return ctrl.Result{}, r.holdContact(ctx, user, UserContactAwaitingVerificationReason,
-				"The user gets a Contact once its email is verified")
+				"The user gets a Contact once the auth provider reports the email it holds as verified")
 		}
 		// Approved users with a verified email get a Contact, below.
 	case iamv1alpha1.PlatformAccessStateRejected:
