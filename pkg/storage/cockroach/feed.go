@@ -36,8 +36,9 @@ const (
 type feedHandler interface {
 	// reset starts over from a baseline, which holds every project's counter
 	// at one timestamp. Nothing between the old position and the new one is
-	// replayed.
-	reset(counters map[string]int64)
+	// replayed. Writes committed before replayedBefore replay the prefill
+	// rather than arrive late.
+	reset(counters map[string]int64, replayedBefore hlc)
 	// write handles a written row, with its value before the write, if any,
 	// and the write's commit timestamp. An error means the handler can't go on
 	// from here, and the feed starts again from a new baseline.
@@ -297,7 +298,7 @@ func (f *feed) loadBaseline(ctx context.Context, back time.Duration) (hlc, error
 		return hlc{}, err
 	}
 	f.startupTarget.CompareAndSwap(0, now.wallNanos)
-	f.handler.reset(counters)
+	f.handler.reset(counters, now)
 	return ts, nil
 }
 

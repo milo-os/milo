@@ -34,6 +34,7 @@ var (
 		&k8smetrics.HistogramOpts{
 			Name: "cockroachstorage_watch_delivery_seconds",
 			Help: "Time from a write's commit to the hub handing it to watchers: the watch delay storage adds. " +
+				"Writes a starting server replays from before its feed's baseline aren't counted. " +
 				"The commit time comes from the database's clock, which CockroachDB keeps within its maximum clock offset of this server's",
 			Buckets:        k8smetrics.ExponentialBuckets(0.001, 2, 14),
 			StabilityLevel: k8smetrics.ALPHA,
