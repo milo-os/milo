@@ -5,6 +5,7 @@ import (
 )
 
 // ProtectedResourceSpec defines the desired state of ProtectedResource
+// +kubebuilder:validation:XValidation:rule="!has(self.fieldPermissions) || self.fieldPermissions.all(f, f.permission in self.permissions)",message="every fieldPermissions permission must also be listed in permissions"
 type ProtectedResourceSpec struct {
 	// ServiceRef references the service definition this protected resource belongs to.
 	// +kubebuilder:validation:Required
@@ -45,6 +46,53 @@ type ProtectedResourceSpec struct {
 	// +listType=map
 	// +listMapKey=name
 	Subresources []SubresourceDefinition `json:"subresources,omitempty"`
+
+	// FieldPermissions lets a role change single fields of the resource without
+	// the patch permission on all of it. Each entry ties one of Permissions to a
+	// field. Someone without patch may send a JSON merge patch when a role
+	// grants them the permission of every field it changes. Someone with patch
+	// isn't affected.
+	//
+	// The API server doesn't check field permissions yet, so declaring one has no
+	// effect.
+	//
+	// Example - let a role change only an organization's company name:
+	//
+	//	permissions:
+	//	- get
+	//	- patch
+	//	- patch-contact-info-business-name
+	//	fieldPermissions:
+	//	- permission: patch-contact-info-business-name
+	//	  fieldPath: spec.contactInfo.businessName
+	//
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=8
+	// +listType=map
+	// +listMapKey=permission
+	FieldPermissions []FieldPermission `json:"fieldPermissions,omitempty"`
+}
+
+// FieldPermission ties a permission to the one field it allows changing.
+type FieldPermission struct {
+	// Permission is the name of the permission, such as
+	// patch-contact-info-email. It must also be listed in the resource's
+	// permissions. A role grants it as
+	// service/resource.patch-contact-info-email. The name must start with
+	// "patch-", because fields change only through patch: setting and clearing a
+	// field both need this permission.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^patch-[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Permission string `json:"permission"`
+
+	// FieldPath is the full path of the field, such as spec.contactInfo.email.
+	// The permission covers the field and everything below it. Only fields under
+	// spec are allowed, and a path can't select items of a list.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MaxLength=256
+	// +kubebuilder:validation:Pattern=`^spec(\.[a-zA-Z][a-zA-Z0-9]*)+$`
+	FieldPath string `json:"fieldPath"`
 }
 
 // SubresourceDefinition declares the verbs available on one resource subresource.

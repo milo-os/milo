@@ -50,6 +50,48 @@ spec:
           spec:
             description: ProtectedResourceSpec defines the desired state of ProtectedResource
             properties:
+              fieldPermissions:
+                description: "FieldPermissions lets a role change single fields of
+                  the resource without\nthe patch permission on all of it. Each entry
+                  ties one of Permissions to a\nfield. Someone without patch may send
+                  a JSON merge patch when a role\ngrants them the permission of every
+                  field it changes. Someone with patch\nisn't affected.\n\nThe API
+                  server doesn't check field permissions yet, so declaring one has
+                  no\neffect.\n\nExample - let a role change only an organization's
+                  company name:\n\n\tpermissions:\n\t- get\n\t- patch\n\t- patch-contact-info-business-name\n\tfieldPermissions:\n\t-
+                  permission: patch-contact-info-business-name\n\t  fieldPath: spec.contactInfo.businessName"
+                items:
+                  description: FieldPermission ties a permission to the one field
+                    it allows changing.
+                  properties:
+                    fieldPath:
+                      description: |-
+                        FieldPath is the full path of the field, such as spec.contactInfo.email.
+                        The permission covers the field and everything below it. Only fields under
+                        spec are allowed, and a path can't select items of a list.
+                      maxLength: 256
+                      pattern: ^spec(\.[a-zA-Z][a-zA-Z0-9]*)+$
+                      type: string
+                    permission:
+                      description: |-
+                        Permission is the name of the permission, such as
+                        patch-contact-info-email. It must also be listed in the resource's
+                        permissions. A role grants it as
+                        service/resource.patch-contact-info-email. The name must start with
+                        "patch-", because fields change only through patch: setting and clearing a
+                        field both need this permission.
+                      maxLength: 63
+                      pattern: ^patch-[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                  required:
+                  - fieldPath
+                  - permission
+                  type: object
+                maxItems: 8
+                type: array
+                x-kubernetes-list-map-keys:
+                - permission
+                x-kubernetes-list-type: map
               kind:
                 description: |-
                   The kind of the resource.
@@ -148,6 +190,10 @@ spec:
             - serviceRef
             - singular
             type: object
+            x-kubernetes-validations:
+            - message: every fieldPermissions permission must also be listed in permissions
+              rule: '!has(self.fieldPermissions) || self.fieldPermissions.all(f, f.permission
+                in self.permissions)'
           status:
             description: ProtectedResourceStatus defines the observed state of ProtectedResource
             properties:

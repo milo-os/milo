@@ -1,0 +1,74 @@
+# Let staff change an organization's company name and contact email, and nothing
+# else about it.
+#
+# The API server doesn't check field permissions yet. Once it does, a member of
+# staff-users can send this request without the organizations.patch permission:
+#
+#   PATCH /apis/resourcemanager.miloapis.com/v1alpha1/organizations/acme
+#   Content-Type: application/merge-patch+json
+#
+#   {"spec": {"contactInfo": {"businessName": "Acme Ltd"}}}
+#
+# It refuses the request if the body also changes a field the role doesn't
+# grant, such as spec.emailDomainJoining.
+
+# 1. Declare a permission for each field, and the field it covers.
+apiVersion: iam.miloapis.com/v1alpha1
+kind: ProtectedResource
+metadata:
+  name: resourcemanager.miloapis.com-organization
+spec:
+  serviceRef:
+    name: "resourcemanager.miloapis.com"
+  kind: Organization
+  plural: organizations
+  singular: organization
+  permissions:
+    - list
+    - get
+    - create
+    - update
+    - delete
+    - patch
+    - watch
+    - use
+    - patch-contact-info-business-name
+    - patch-contact-info-email
+  fieldPermissions:
+    - permission: patch-contact-info-business-name
+      fieldPath: spec.contactInfo.businessName
+    - permission: patch-contact-info-email
+      fieldPath: spec.contactInfo.email
+---
+# 2. Grant the permissions in a role. It doesn't include organizations.patch,
+# which would allow changing every field.
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: resourcemanager-organization-editor
+  namespace: milo-system
+spec:
+  launchStage: Beta
+  includedPermissions:
+    - resourcemanager.miloapis.com/organizations.get
+    - resourcemanager.miloapis.com/organizations.patch-contact-info-business-name
+    - resourcemanager.miloapis.com/organizations.patch-contact-info-email
+---
+# 3. Bind the role to staff for every organization.
+apiVersion: iam.miloapis.com/v1alpha1
+kind: PolicyBinding
+metadata:
+  name: staff-organization-editor
+  namespace: milo-system
+spec:
+  roleRef:
+    name: resourcemanager-organization-editor
+    namespace: milo-system
+  subjects:
+    - kind: Group
+      name: staff-users
+      namespace: milo-system
+  resourceSelector:
+    resourceKind:
+      apiGroup: resourcemanager.miloapis.com
+      kind: Organization
