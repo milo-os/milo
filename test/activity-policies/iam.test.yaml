@@ -1469,3 +1469,414 @@ tests:
     requestObject:
       status: {}
   exp_no_match: true
+- name: 'iam.miloapis.com-workloadidentityissuer: create names the object from the response'
+  audit:
+    verb: create
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 201
+    requestObject:
+      metadata:
+        name: build-cluster
+    responseObject:
+      metadata:
+        name: build-cluster
+  exp_rule: create
+  exp_summary: alice@example.com created workload identity issuer build-cluster
+  exp_change_source: human
+  exp_links:
+  - marker: build-cluster
+    apiGroup: iam.miloapis.com
+    kind: WorkloadIdentityIssuer
+    name: build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: create without a response body uses objectRef'
+  audit:
+    verb: create
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 201
+    responseObject: {}
+  exp_rule: create
+  exp_summary: alice@example.com created workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: a server-side apply that creates the issuer is a create'
+  audit:
+    verb: patch
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 201
+    requestObject:
+      apiVersion: iam.miloapis.com/v1alpha1
+      kind: WorkloadIdentityIssuer
+      metadata:
+        name: build-cluster
+      spec:
+        oidc:
+          issuerUri: https://oidc.example.com
+          jwks:
+            source: Discovery
+    responseObject:
+      metadata:
+        name: build-cluster
+  exp_rule: create
+  exp_summary: alice@example.com created workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: a rejected create is not an activity'
+  policy: iam.miloapis.com-workloadidentityissuer
+  audit:
+    verb: create
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 422
+    responseObject:
+      kind: Status
+      status: Failure
+      code: 422
+  exp_no_match: true
+- name: 'iam.miloapis.com-workloadidentityissuer: a dry-run create is not an activity'
+  policy: iam.miloapis.com-workloadidentityissuer
+  audit:
+    verb: create
+    requestURI: /apis/iam.miloapis.com/v1alpha1/workloadidentityissuers?dryRun=All
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 201
+  exp_no_match: true
+- name: 'iam.miloapis.com-workloadidentityissuer: delete'
+  audit:
+    verb: delete
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+  exp_rule: delete
+  exp_summary: alice@example.com deleted workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: disable'
+  audit:
+    verb: patch
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+    requestObject:
+      spec:
+        disabled: true
+  exp_rule: disable
+  exp_summary: alice@example.com disabled workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: enable by removing disabled, with a resource version'
+  audit:
+    verb: patch
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+    requestObject:
+      metadata:
+        resourceVersion: "42"
+      spec:
+        disabled: null
+  exp_rule: enable
+  exp_summary: alice@example.com enabled workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: enable by setting disabled to false'
+  audit:
+    verb: patch
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+    requestObject:
+      spec:
+        disabled: false
+  exp_rule: enable
+  exp_summary: alice@example.com enabled workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: replace pasted keys'
+  audit:
+    verb: patch
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+    requestObject:
+      metadata:
+        resourceVersion: "42"
+      spec:
+        oidc:
+          jwks:
+            inline: '{"keys":[]}'
+  exp_rule: change-keys
+  exp_summary: alice@example.com changed the keys of workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: switch to pasted keys'
+  audit:
+    verb: patch
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+    requestObject:
+      spec:
+        oidc:
+          jwks:
+            source: Inline
+            inline: '{"keys":[]}'
+            explicitUrl: null
+  exp_rule: change-keys
+  exp_summary: alice@example.com changed the keys of workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: change required claims'
+  audit:
+    verb: patch
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+    requestObject:
+      spec:
+        requiredClaims: null
+  exp_rule: change-required-claims
+  exp_summary: alice@example.com changed the required claims of workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: disabling with a key change is an update'
+  audit:
+    verb: patch
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+    requestObject:
+      spec:
+        disabled: true
+        oidc:
+          jwks:
+            inline: '{"keys":[]}'
+  exp_rule: update
+  exp_summary: alice@example.com updated workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: a server-side apply of the whole object is an update, not a key change'
+  audit:
+    verb: patch
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+    requestObject:
+      apiVersion: iam.miloapis.com/v1alpha1
+      kind: WorkloadIdentityIssuer
+      metadata:
+        name: build-cluster
+      spec:
+        oidc:
+          issuerUri: https://oidc.example.com
+          jwks:
+            source: Discovery
+  exp_rule: update
+  exp_summary: alice@example.com updated workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: a server-side apply naming only disabled is an update'
+  audit:
+    verb: patch
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+    requestObject:
+      apiVersion: iam.miloapis.com/v1alpha1
+      kind: WorkloadIdentityIssuer
+      metadata:
+        name: build-cluster
+      spec:
+        disabled: true
+  exp_rule: update
+  exp_summary: alice@example.com updated workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: a client-side apply that changes only the keys names them'
+  audit:
+    verb: patch
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+    requestObject:
+      metadata:
+        annotations:
+          kubectl.kubernetes.io/last-applied-configuration: '{}'
+      spec:
+        oidc:
+          jwks:
+            inline: '{"keys":[]}'
+  exp_rule: change-keys
+  exp_summary: alice@example.com changed the keys of workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: a JSON Patch of the keys is an update'
+  audit:
+    verb: patch
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+    requestObject:
+    - op: replace
+      path: /spec/oidc/jwks/inline
+      value: '{"keys":[]}'
+  exp_rule: update
+  exp_summary: alice@example.com updated workload identity issuer build-cluster
+- name: 'iam.miloapis.com-workloadidentityissuer: an update of the whole object is an update'
+  audit:
+    verb: update
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+    requestObject:
+      spec:
+        disabled: true
+  exp_rule: update
+  exp_summary: alice@example.com updated workload identity issuer build-cluster
+  exp_change_source: human
+- name: 'iam.miloapis.com-workloadidentityissuer: a dry-run change is not an activity'
+  policy: iam.miloapis.com-workloadidentityissuer
+  audit:
+    verb: patch
+    requestURI: /apis/iam.miloapis.com/v1alpha1/workloadidentityissuers/build-cluster?dryRun=All
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+    requestObject:
+      spec:
+        oidc:
+          jwks:
+            inline: '{"keys":[]}'
+  exp_no_match: true
+- name: 'iam.miloapis.com-workloadidentityissuer: a refused change is not an activity'
+  policy: iam.miloapis.com-workloadidentityissuer
+  audit:
+    verb: patch
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 403
+    requestObject:
+      spec:
+        oidc:
+          jwks:
+            inline: '{"keys":[]}'
+  exp_no_match: true
+- name: 'iam.miloapis.com-workloadidentityissuer: reading is not an activity'
+  policy: iam.miloapis.com-workloadidentityissuer
+  audit:
+    verb: get
+    user:
+      username: alice@example.com
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+  exp_no_match: true
+- name: 'iam.miloapis.com-workloadidentityissuer: a controller''s write is not an activity'
+  policy: iam.miloapis.com-workloadidentityissuer
+  audit:
+    verb: update
+    user:
+      username: system:serviceaccount:milo-system:controller-manager
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+    responseStatus:
+      code: 200
+  exp_no_match: true
+- name: 'iam.miloapis.com-workloadidentityissuer: the controller''s status update is not a user''s edit'
+  policy: iam.miloapis.com-workloadidentityissuer
+  audit:
+    verb: patch
+    user:
+      username: key-set-controller
+    objectRef:
+      apiGroup: iam.miloapis.com
+      resource: workloadidentityissuers
+      name: build-cluster
+      subresource: status
+    responseStatus:
+      code: 200
+    requestObject:
+      status: {}
+  exp_no_match: true
