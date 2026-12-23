@@ -8,7 +8,6 @@ spec:
       labelsFromPath:
         name: [metadata, name]
         namespace: [metadata, namespace]
-        email: [spec, email]
       metricNamePrefix: milo_users
       metrics:
         - name: "info"
@@ -17,7 +16,6 @@ spec:
             info:
               labelsFromPath:
                 "uid": [metadata, uid]
-                email: [spec, email]
                 state: [status, state]
         - name: "created_timestamp"
           each:
