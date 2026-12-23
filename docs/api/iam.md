@@ -1792,6 +1792,8 @@ ProtectedResource is the Schema for the protectedresources API
         <td>object</td>
         <td>
           ProtectedResourceSpec defines the desired state of ProtectedResource<br/>
+          <br/>
+            <i>Validations</i>:<li>!has(self.fieldPermissions) || self.fieldPermissions.all(f, f.permission in self.permissions): every fieldPermissions permission must also be listed in permissions</li>
         </td>
         <td>false</td>
       </tr><tr>
@@ -1860,6 +1862,30 @@ camelCase format.<br/>
         </td>
         <td>true</td>
       </tr><tr>
+        <td><b><a href="#protectedresourcespecfieldpermissionsindex">fieldPermissions</a></b></td>
+        <td>[]object</td>
+        <td>
+          FieldPermissions lets a role change single fields of the resource without
+the patch permission on all of it. Each entry ties one of Permissions to a
+field. Someone without patch may send a JSON merge patch when a role
+grants them the permission of every field it changes. Someone with patch
+isn't affected.
+
+The API server doesn't check field permissions yet, so declaring one has no
+effect.
+
+Example - let a role change only an organization's company name:
+
+	permissions:
+	- get
+	- patch
+	- patch-contact-info-business-name
+	fieldPermissions:
+	- permission: patch-contact-info-business-name
+	  fieldPath: spec.contactInfo.businessName<br/>
+        </td>
+        <td>false</td>
+      </tr><tr>
         <td><b><a href="#protectedresourcespecparentresourcesindex">parentResources</a></b></td>
         <td>[]object</td>
         <td>
@@ -1905,6 +1931,47 @@ ServiceRef references the service definition this protected resource belongs to.
         <td>string</td>
         <td>
           Name is the resource name of the service definition.<br/>
+        </td>
+        <td>true</td>
+      </tr></tbody>
+</table>
+
+
+### ProtectedResource.spec.fieldPermissions[index]
+<sup><sup>[↩ Parent](#protectedresourcespec)</sup></sup>
+
+
+
+FieldPermission ties a permission to the one field it allows changing.
+
+<table>
+    <thead>
+        <tr>
+            <th>Name</th>
+            <th>Type</th>
+            <th>Description</th>
+            <th>Required</th>
+        </tr>
+    </thead>
+    <tbody><tr>
+        <td><b>fieldPath</b></td>
+        <td>string</td>
+        <td>
+          FieldPath is the full path of the field, such as spec.contactInfo.email.
+The permission covers the field and everything below it. Only fields under
+spec are allowed, and a path can't select items of a list.<br/>
+        </td>
+        <td>true</td>
+      </tr><tr>
+        <td><b>permission</b></td>
+        <td>string</td>
+        <td>
+          Permission is the name of the permission, such as
+patch-contact-info-email. It must also be listed in the resource's
+permissions. A role grants it as
+service/resource.patch-contact-info-email. The name must start with
+"patch-", because fields change only through patch: setting and clearing a
+field both need this permission.<br/>
         </td>
         <td>true</td>
       </tr></tbody>
