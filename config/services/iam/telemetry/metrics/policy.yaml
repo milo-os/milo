@@ -421,3 +421,47 @@ spec:
                   value: "item.reason"
                 - name: status
                   value: "item.status"
+
+    # iam.miloapis.com: WorkloadIdentityIssuer
+    - name: iam-workload-identity-issuers-last-fetch
+      resource:
+        group: iam.miloapis.com
+        version: v1alpha1
+        resource: workloadidentityissuers
+      families:
+        - name: milo_workload_identity_issuers_last_fetch_timestamp
+          help: "When the issuer's keys were last fetched from its key set URL, or 0 when its keys aren't fetched"
+          type: gauge
+          metrics:
+            # Read from the issuer, not its controller, so the age keeps
+            # growing while the controller is down or can't write status.
+            - value: |
+                has(object.status) && has(object.status.jwksUri) && object.status.jwksUri != '' &&
+                  has(object.status.lastFetchTime) ?
+                  double(int(timestamp(object.status.lastFetchTime))) : 0.0
+              labels:
+                - name: name
+                  value: "object.metadata.name"
+
+    - name: iam-workload-identity-issuers-status-condition
+      resource:
+        group: iam.miloapis.com
+        version: v1alpha1
+        resource: workloadidentityissuers
+      families:
+        - name: milo_workload_identity_issuers_status_condition
+          help: "Status conditions for workload identity issuers"
+          type: gauge
+          metrics:
+            - forEach: |
+                has(object.status) && has(object.status.conditions) ? object.status.conditions : []
+              value: "item.status == 'True' ? 1.0 : 0.0"
+              labels:
+                - name: name
+                  value: "object.metadata.name"
+                - name: condition
+                  value: "item.type"
+                - name: reason
+                  value: "item.reason"
+                - name: status
+                  value: "item.status"
