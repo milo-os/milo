@@ -66,7 +66,8 @@ func TestValidateUpdate_EmailNeedsLinkedProvider(t *testing.T) {
 		current = "current@example.com"
 		wanted  = "wanted@example.com"
 	)
-	local := identity(localIdentityProviderID, "Email", wanted)
+	// Written out, not the constant: this is the value zitadel-provider sends, see localIdentityProviderID
+	local := identity("zitadel-local", "Email", wanted)
 
 	for name, tt := range map[string]struct {
 		identities []identityv1alpha1.UserIdentity

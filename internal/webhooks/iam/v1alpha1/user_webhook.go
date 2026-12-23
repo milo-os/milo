@@ -21,7 +21,8 @@ import (
 )
 
 // localIdentityProviderID is the provider ID zitadel-provider gives the identity it returns for a user who has linked
-// no external provider. It must match localIdentityProviderID in that repository.
+// no external provider. It is a copy: the source is localIdentityProviderID in pkg/zitadel/sdk_client.go of
+// github.com/milo-os/zitadel-provider. If they differ, the webhook accepts a login name as a verified email.
 const localIdentityProviderID = "zitadel-local"
 
 // log is for logging in this package.
