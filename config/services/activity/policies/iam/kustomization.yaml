@@ -18,6 +18,7 @@ resources:
   - groupmembership-policy.yaml
   - policybinding-policy.yaml
   - serviceaccount-policy.yaml
+  - workloadidentityissuer-policy.yaml
   - userinvitation-policy.yaml
   - platforminvitation-policy.yaml
   - platformaccessapproval-policy.yaml
