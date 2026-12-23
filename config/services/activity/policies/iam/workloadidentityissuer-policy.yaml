@@ -30,7 +30,7 @@ spec:
   # so controller reconciliation doesn't generate activity noise.
   auditRules:
     - name: create
-      match: "!audit.user.username.startsWith('system:') && has(audit.responseStatus.code) && ((audit.verb == 'create' && audit.responseStatus.code >= 200 && audit.responseStatus.code < 300) || (audit.verb == 'patch' && !has(audit.objectRef.subresource) && audit.responseStatus.code == 201)) && !(has(audit.requestURI) && audit.requestURI.contains('dryRun='))"
+      match: "!audit.user.username.startsWith('system:') && has(audit.responseStatus.code) && audit.responseStatus.code >= 200 && audit.responseStatus.code < 300 && (audit.verb == 'create' || (audit.verb == 'patch' && !has(audit.objectRef.subresource) && audit.responseStatus.code == 201)) && !(has(audit.requestURI) && audit.requestURI.contains('dryRun='))"
       summary: "{{ actor }} created workload identity issuer {{ has(audit.responseObject.metadata) && has(audit.responseObject.metadata.name) ? link(audit.responseObject.metadata.name, audit.objectRef) : has(audit.objectRef.name) ? link(audit.objectRef.name, audit.objectRef) : link('a workload identity issuer', audit.objectRef) }}"
 
     - name: delete
