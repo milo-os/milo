@@ -12,7 +12,7 @@ This test verifies the following scenarios:
    ContactGroupMembership records.
 5. An existing Contact is enrolled retroactively when a new
    ContactGroupEnrollmentPolicy is applied (the policy watcher triggers re-evaluation).
-6. Full pipeline: approving a User triggers UserContactController to create a Contact,
+6. Full pipeline: approving a User with a verified email triggers UserContactController to create a Contact,
    which in turn triggers enrollment via ContactGroupEnrollmentPolicy.
 
 

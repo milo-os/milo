@@ -41,7 +41,7 @@ func TestUserContactController_CreateContactForNewUser(t *testing.T) {
 			GivenName:  "Test",
 			FamilyName: "User",
 		},
-		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
+		Status: approvedAndVerified(),
 	}
 
 	fakeClient := fake.NewClientBuilder().
@@ -94,7 +94,7 @@ func TestUserContactController_UpdateExistingContactWithUserReference(t *testing
 			GivenName:  "Test",
 			FamilyName: "User",
 		},
-		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
+		Status: approvedAndVerified(),
 	}
 
 	// Pre-existing contact without SubjectRef
@@ -158,7 +158,7 @@ func TestUserContactController_ContactWithDifferentUserReferenceIsHeld(t *testin
 			GivenName:  "Test",
 			FamilyName: "User",
 		},
-		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
+		Status: approvedAndVerified(),
 	}
 
 	// Pre-existing contact with SubjectRef pointing to another user
@@ -284,7 +284,7 @@ func TestUserContactController_SyncEmailOnUserEmailChange(t *testing.T) {
 			GivenName:  "Updated",
 			FamilyName: "Name",
 		},
-		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
+		Status: approvedAndVerified(),
 	}
 
 	// Existing contact with OLD email but SubjectRef pointing to this user
@@ -351,7 +351,7 @@ func TestUserContactController_DeleteUnlinkedContactOnEmailChange(t *testing.T) 
 			GivenName:  "Test",
 			FamilyName: "User",
 		},
-		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
+		Status: approvedAndVerified(),
 	}
 
 	// Existing contact linked to the user with OLD email
@@ -456,7 +456,7 @@ func TestUserContactController_UpdateContactInDifferentNamespace(t *testing.T) {
 			GivenName:  "Test",
 			FamilyName: "User",
 		},
-		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
+		Status: approvedAndVerified(),
 	}
 
 	// Pre-existing contact in a DIFFERENT namespace
@@ -517,7 +517,7 @@ func TestUserContactController_ContactReconcileWithValidUser(t *testing.T) {
 		Spec: iamv1alpha1.UserSpec{
 			Email: "test@example.com",
 		},
-		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
+		Status: approvedAndVerified(),
 	}
 
 	contact := &notificationv1alpha1.Contact{
@@ -580,7 +580,7 @@ func TestUserContactController_SkipUserBeingDeleted(t *testing.T) {
 		Spec: iamv1alpha1.UserSpec{
 			Email: "test@example.com",
 		},
-		Status: iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
+		Status: approvedAndVerified(),
 	}
 
 	fakeClient := fake.NewClientBuilder().
@@ -702,11 +702,19 @@ func TestUserContactController_DeleteContactOnRejection(t *testing.T) {
 	assert.Equal(t, UserContactRemovedReason, cond.Reason)
 }
 
+// approvedAndVerified returns the status of a User that gets a Contact.
+func approvedAndVerified() iamv1alpha1.UserStatus {
+	return iamv1alpha1.UserStatus{
+		PlatformAccess:    iamv1alpha1.PlatformAccessStateApproved,
+		EmailVerification: iamv1alpha1.EmailVerificationStateVerified,
+	}
+}
+
 func approvedUser(email string) *iamv1alpha1.User {
 	return &iamv1alpha1.User{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-user", UID: "test-user-uid"},
 		Spec:       iamv1alpha1.UserSpec{Email: email, GivenName: "Test", FamilyName: "User"},
-		Status:     iamv1alpha1.UserStatus{PlatformAccess: iamv1alpha1.PlatformAccessStateApproved},
+		Status:     approvedAndVerified(),
 	}
 }
 
@@ -988,6 +996,131 @@ var unapprovedStates = map[string]iamv1alpha1.PlatformAccessState{
 	"unset":     "",
 	"pending":   iamv1alpha1.PlatformAccessStatePending,
 	"suspended": iamv1alpha1.PlatformAccessStateSuspended,
+}
+
+// unprovenStates are the values of status.emailVerification that do not prove the User's email. It is empty until
+// zitadel-provider first writes it.
+var unprovenStates = map[string]iamv1alpha1.EmailVerificationState{
+	"Unset":      "",
+	"Unverified": iamv1alpha1.EmailVerificationStateUnverified,
+}
+
+func setEmailVerification(t *testing.T, c client.Client, user *iamv1alpha1.User, state iamv1alpha1.EmailVerificationState) {
+	t.Helper()
+	got := &iamv1alpha1.User{}
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(user), got))
+	got.Status.EmailVerification = state
+	require.NoError(t, c.Status().Update(context.Background(), got))
+}
+
+func requireReason(t *testing.T, c client.Client, user *iamv1alpha1.User, reason string) {
+	t.Helper()
+	got := &iamv1alpha1.User{}
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(user), got))
+	cond := meta.FindStatusCondition(got.Status.Conditions, UserContactSyncedCondition)
+	require.NotNil(t, cond)
+	require.Equal(t, reason, cond.Reason)
+}
+
+func TestUserContactController_UnverifiedUserGetsNoContact(t *testing.T) {
+	for name, state := range unprovenStates {
+		t.Run(name, func(t *testing.T) {
+			user := approvedUser("test@example.com")
+			user.Status.EmailVerification = state
+			controller, c := newUserContactTestController(t, user)
+
+			reconcileUserContact(t, controller, user)
+			requireReason(t, c, user, UserContactAwaitingVerificationReason)
+			contacts := &notificationv1alpha1.ContactList{}
+			require.NoError(t, c.List(context.Background(), contacts))
+			require.Empty(t, contacts.Items)
+
+			setEmailVerification(t, c, user, iamv1alpha1.EmailVerificationStateVerified)
+			reconcileUserContact(t, controller, user)
+			requireReason(t, c, user, UserContactSyncedReason)
+			requireLinked(t, c, client.ObjectKey{Namespace: testContactNamespace, Name: "user-test-user"}, "test@example.com")
+		})
+	}
+}
+
+func TestUserContactController_UnverifiedUserClaimsNoContact(t *testing.T) {
+	for name, state := range unprovenStates {
+		t.Run(name, func(t *testing.T) {
+			user := approvedUser("test@example.com")
+			user.Status.EmailVerification = state
+			newsletter := contactNaming("", "elsewhere", "newsletter", "test@example.com")
+			controller, c := newUserContactTestController(t, user, newsletter)
+			before := readContact(t, c, newsletter)
+
+			reconcileUserContact(t, controller, user)
+			requireReason(t, c, user, UserContactAwaitingVerificationReason)
+			require.Equal(t, before, readContact(t, c, newsletter))
+
+			setEmailVerification(t, c, user, iamv1alpha1.EmailVerificationStateVerified)
+			reconcileUserContact(t, controller, user)
+			requireLinked(t, c, client.ObjectKeyFromObject(newsletter), "test@example.com")
+		})
+	}
+}
+
+// The User's Contact stays where it was, and the one that already has the new email is not deleted, until the email is
+// verified.
+func TestUserContactController_EmailChangeWaitsForVerification(t *testing.T) {
+	for name, state := range unprovenStates {
+		t.Run(name, func(t *testing.T) {
+			user := approvedUser("test@example.com")
+			newsletter := contactNaming("", "elsewhere", "newsletter", "moved@example.com")
+			controller, c := newUserContactTestController(t, user, newsletter)
+			reconcileUserContact(t, controller, user)
+			own := client.ObjectKey{Namespace: testContactNamespace, Name: "user-test-user"}
+			requireLinked(t, c, own, "test@example.com")
+
+			setEmailVerification(t, c, user, state)
+			changeEmail(t, c, user, "moved@example.com")
+			reconcileUserContact(t, controller, user)
+			requireReason(t, c, user, UserContactAwaitingVerificationReason)
+			requireLinked(t, c, own, "test@example.com")
+			require.Equal(t, newsletter.Spec, readContact(t, c, newsletter).Spec)
+
+			setEmailVerification(t, c, user, iamv1alpha1.EmailVerificationStateVerified)
+			reconcileUserContact(t, controller, user)
+			requireLinked(t, c, own, "moved@example.com")
+			err := c.Get(context.Background(), client.ObjectKeyFromObject(newsletter), &notificationv1alpha1.Contact{})
+			require.True(t, apierrors.IsNotFound(err), "got %v", err)
+		})
+	}
+}
+
+func TestUserContactController_UnverifiedUserKeepsItsContact(t *testing.T) {
+	for name, state := range unprovenStates {
+		t.Run(name, func(t *testing.T) {
+			user := approvedUser("test@example.com")
+			user.Status.EmailVerification = state
+			own := contactNaming(user.Name, "elsewhere", "own", "test@example.com")
+			controller, c := newUserContactTestController(t, user, own)
+
+			reconcileUserContact(t, controller, user)
+			requireReason(t, c, user, UserContactAwaitingVerificationReason)
+			requireLinked(t, c, client.ObjectKeyFromObject(own), "test@example.com")
+			require.Equal(t, own.Spec, readContact(t, c, own).Spec, "the names are not synced either")
+		})
+	}
+}
+
+func TestUserContactController_RejectionDeletesContactOfUnverifiedUser(t *testing.T) {
+	for name, state := range unprovenStates {
+		t.Run(name, func(t *testing.T) {
+			user := approvedUser("test@example.com")
+			user.Status.PlatformAccess = iamv1alpha1.PlatformAccessStateRejected
+			user.Status.EmailVerification = state
+			own := contactNaming(user.Name, "elsewhere", "own", "test@example.com")
+			controller, c := newUserContactTestController(t, user, own)
+			reconcileUserContact(t, controller, user)
+			requireReason(t, c, user, UserContactRemovedReason)
+			err := c.Get(context.Background(), client.ObjectKeyFromObject(own), &notificationv1alpha1.Contact{})
+			require.True(t, apierrors.IsNotFound(err), "got %v", err)
+		})
+	}
 }
 
 func requireAwaitingApproval(t *testing.T, c client.Client, user *iamv1alpha1.User) {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -116,6 +117,7 @@ func TestUserContactWithWebhook(t *testing.T) {
 			Spec:       iamv1alpha1.UserSpec{Email: "pending@example.com", GivenName: "Test", FamilyName: "User"},
 		}
 		require.NoError(t, env.client.Create(env.ctx, user))
+		env.setVerification(t, user, iamv1alpha1.EmailVerificationStateVerified)
 		env.setAccess(t, user, iamv1alpha1.PlatformAccessStatePending)
 		env.waitReason(t, user, UserContactAwaitingApprovalReason)
 		contacts := &notificationv1alpha1.ContactList{}
@@ -126,6 +128,31 @@ func TestUserContactWithWebhook(t *testing.T) {
 		env.setAccess(t, user, iamv1alpha1.PlatformAccessStateApproved)
 		env.waitReason(t, user, UserContactSyncedReason)
 		env.contactOf(t, user)
+	})
+
+	t.Run("an approved User gets a Contact once the email is verified, without another change", func(t *testing.T) {
+		for name, state := range unprovenStates {
+			t.Run(name, func(t *testing.T) {
+				email := strings.ToLower(name) + "-email@example.com"
+				newsletter := env.newsletterContact(t, email)
+				user := &iamv1alpha1.User{
+					ObjectMeta: metav1.ObjectMeta{Name: strings.ToLower(name) + "-email-user"},
+					Spec:       iamv1alpha1.UserSpec{Email: email, GivenName: "Test", FamilyName: "User"},
+				}
+				require.NoError(t, env.client.Create(env.ctx, user))
+				if state != "" {
+					env.setVerification(t, user, state)
+				}
+				env.setAccess(t, user, iamv1alpha1.PlatformAccessStateApproved)
+				env.waitReason(t, user, UserContactAwaitingVerificationReason)
+				env.requireQuiet(t)
+				require.Empty(t, env.subjectOf(t, newsletter))
+
+				env.setVerification(t, user, iamv1alpha1.EmailVerificationStateVerified)
+				env.waitSubject(t, newsletter, user.Name)
+				env.waitReason(t, user, UserContactSyncedReason)
+			})
+		}
 	})
 
 	t.Run("a rejected User's Contact is deleted", func(t *testing.T) {
@@ -144,6 +171,7 @@ func TestUserContactWithWebhook(t *testing.T) {
 			Spec:       iamv1alpha1.UserSpec{Email: "together@example.com", GivenName: "Test", FamilyName: "User"},
 		}
 		require.NoError(t, env.client.Create(env.ctx, user))
+		env.setVerification(t, user, iamv1alpha1.EmailVerificationStateVerified)
 		contact := contactNaming(user.Name, testContactNamespace, "together", "Together@example.com")
 		require.NoError(t, env.client.Create(env.ctx, contact), "admission reads the User live")
 		env.setAccess(t, user, iamv1alpha1.PlatformAccessStateApproved)
@@ -159,6 +187,7 @@ func TestUserContactWithWebhook(t *testing.T) {
 			Spec:       iamv1alpha1.UserSpec{Email: "waiting-1@example.com", GivenName: "Test", FamilyName: "User"},
 		}
 		require.NoError(t, env.client.Create(env.ctx, user))
+		env.setVerification(t, user, iamv1alpha1.EmailVerificationStateVerified)
 		env.setAccess(t, user, iamv1alpha1.PlatformAccessStatePending)
 		contact := contactNaming(user.Name, testContactNamespace, "waiting", "waiting-1@example.com")
 		require.NoError(t, env.client.Create(env.ctx, contact))
@@ -377,9 +406,11 @@ func (e *contactEnv) user(t *testing.T, name, email string) *iamv1alpha1.User {
 		Spec:       iamv1alpha1.UserSpec{Email: email, GivenName: "Test", FamilyName: "User"},
 	}
 	require.NoError(t, e.client.Create(e.ctx, user))
-	// Only an approved user gets a Contact. The UserController, which sets this state in production, does not run here.
+	// Only an approved user with a verified email gets a Contact. The UserController and zitadel-provider, which set
+	// these in production, do not run here.
 	before := user.DeepCopy()
 	user.Status.PlatformAccess = iamv1alpha1.PlatformAccessStateApproved
+	user.Status.EmailVerification = iamv1alpha1.EmailVerificationStateVerified
 	require.NoError(t, e.client.Status().Patch(e.ctx, user, client.MergeFrom(before)))
 	e.waitAccess(t, user, iamv1alpha1.PlatformAccessStateApproved)
 	return user
@@ -394,6 +425,16 @@ func (e *contactEnv) setAccess(t *testing.T, user *iamv1alpha1.User, state iamv1
 	got.Status.PlatformAccess = state
 	require.NoError(t, e.client.Status().Patch(e.ctx, got, client.MergeFrom(before)))
 	e.waitAccess(t, user, state)
+}
+
+// setVerification sets whether the user's email is verified, as zitadel-provider does.
+func (e *contactEnv) setVerification(t *testing.T, user *iamv1alpha1.User, state iamv1alpha1.EmailVerificationState) {
+	t.Helper()
+	got := &iamv1alpha1.User{}
+	require.NoError(t, e.server.Get(e.ctx, client.ObjectKeyFromObject(user), got))
+	before := got.DeepCopy()
+	got.Status.EmailVerification = state
+	require.NoError(t, e.client.Status().Patch(e.ctx, got, client.MergeFrom(before)))
 }
 
 // waitAccess waits until the manager's cache holds the user with the given platform access state, so a direct

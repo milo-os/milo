@@ -3,12 +3,13 @@
 End-to-end tests for the UserContactController.
 
 This test verifies the following scenarios:
-1. Approving a new User creates a corresponding Contact with SubjectRef
+1. Approving a new User with a verified email creates a corresponding Contact with SubjectRef
 2. Approving a User with an existing newsletter Contact (same email) links them together
 3. When a User changes email, their linked Contact is updated
 4. When a User changes email to match an unlinked Contact, the unlinked Contact is deleted
 5. When a User is deleted, the Contact's SubjectRef is cleaned up
-6. A User whose platform access is Pending gets no Contact until it is Approved
+6. A User whose platform access is Pending gets no Contact until it is Approved and its
+   email is verified
 7. When an approved User is Rejected, its Contact is deleted
 
 
@@ -24,9 +25,10 @@ This test verifies the following scenarios:
 | 6 | [update-user-email-deletes-unlinked-contact](#step-update-user-email-deletes-unlinked-contact) | 0 | 3 | 0 | 0 | 0 |
 | 7 | [delete-user-cleans-contact-subjectref](#step-delete-user-cleans-contact-subjectref) | 0 | 3 | 0 | 0 | 0 |
 | 8 | [pending-user-gets-no-contact](#step-pending-user-gets-no-contact) | 0 | 4 | 0 | 0 | 0 |
-| 9 | [approved-user-gets-contact](#step-approved-user-gets-contact) | 0 | 2 | 0 | 0 | 0 |
-| 10 | [rejected-user-contact-is-deleted](#step-rejected-user-contact-is-deleted) | 0 | 3 | 0 | 0 | 0 |
-| 11 | [cleanup](#step-cleanup) | 0 | 3 | 0 | 0 | 0 |
+| 9 | [approved-unverified-user-gets-no-contact](#step-approved-unverified-user-gets-no-contact) | 0 | 3 | 0 | 0 | 0 |
+| 10 | [approved-verified-user-gets-contact](#step-approved-verified-user-gets-contact) | 0 | 2 | 0 | 0 | 0 |
+| 11 | [rejected-user-contact-is-deleted](#step-rejected-user-contact-is-deleted) | 0 | 3 | 0 | 0 | 0 |
+| 12 | [cleanup](#step-cleanup) | 0 | 3 | 0 | 0 | 0 |
 
 ### Step: `create-new-user-creates-contact`
 
@@ -127,9 +129,21 @@ Create a User without an approved PlatformAccess and verify no Contact is create
 | 3 | `assert` | 0 | 0 | *No description* |
 | 4 | `error` | 0 | 0 | *No description* |
 
-### Step: `approved-user-gets-contact`
+### Step: `approved-unverified-user-gets-no-contact`
 
-Approve the pending User and verify its Contact is created
+Approve the pending User before its email is verified and verify no Contact is created
+
+#### Try
+
+| # | Operation | Bindings | Outputs | Description |
+|:-:|---|:-:|:-:|---|
+| 1 | `script` | 0 | 0 | *No description* |
+| 2 | `assert` | 0 | 0 | *No description* |
+| 3 | `error` | 0 | 0 | *No description* |
+
+### Step: `approved-verified-user-gets-contact`
+
+Mark the approved User's email as verified and verify its Contact is created
 
 #### Try
 

@@ -7,12 +7,13 @@ spec:
     End-to-end tests for the UserContactController.
 
     This test verifies the following scenarios:
-    1. Approving a new User creates a corresponding Contact with SubjectRef
+    1. Approving a new User with a verified email creates a corresponding Contact with SubjectRef
     2. Approving a User with an existing newsletter Contact (same email) links them together
     3. When a User changes email, their linked Contact is updated
     4. When a User changes email to match an unlinked Contact, the unlinked Contact is deleted
     5. When a User is deleted, the Contact's SubjectRef is cleaned up
-    6. A User whose platform access is Pending gets no Contact until it is Approved
+    6. A User whose platform access is Pending gets no Contact until it is Approved and its
+       email is verified
     7. When an approved User is Rejected, its Contact is deleted
 
   concurrent: false
@@ -32,12 +33,16 @@ spec:
           condition:
             name: Ready
             value: 'True'
-    # Only an approved User gets a Contact
+    # Only an approved User with a verified email gets a Contact. zitadel-provider, which sets
+    # emailVerification in production, does not run here
     # A PlatformAccess cannot be deleted, so it is applied outside chainsaw's cleanup and
     # is garbage collected with its User
     - script:
         timeout: 30s
-        content: kubectl apply -f 01-new-user-access.yaml
+        content: |
+          set -e
+          kubectl patch user test-contact-user --subresource=status --type=merge -p '{"status":{"emailVerification":"Verified"}}'
+          kubectl apply -f 01-new-user-access.yaml
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1
         kind: Contact
@@ -94,12 +99,16 @@ spec:
           condition:
             name: Ready
             value: 'True'
-    # Only an approved User gets a Contact
+    # Only an approved User with a verified email gets a Contact. zitadel-provider, which sets
+    # emailVerification in production, does not run here
     # A PlatformAccess cannot be deleted, so it is applied outside chainsaw's cleanup and
     # is garbage collected with its User
     - script:
         timeout: 30s
-        content: kubectl apply -f 03-newsletter-user-access.yaml
+        content: |
+          set -e
+          kubectl patch user newsletter-user --subresource=status --type=merge -p '{"status":{"emailVerification":"Verified"}}'
+          kubectl apply -f 03-newsletter-user-access.yaml
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1
         kind: Contact
@@ -225,7 +234,7 @@ spec:
           echo "SubjectRef was not cleaned up in time"
           exit 1
 
-  # Scenario 6: A pending User gets no Contact until it is approved
+  # Scenario 6: A pending User gets no Contact until it is approved and its email is verified
   - name: pending-user-gets-no-contact
     description: Create a User without an approved PlatformAccess and verify no Contact is created
     try:
@@ -258,14 +267,40 @@ spec:
             name: user-pending-contact-user
             namespace: milo-system
 
-  - name: approved-user-gets-contact
-    description: Approve the pending User and verify its Contact is created
+  - name: approved-unverified-user-gets-no-contact
+    description: Approve the pending User before its email is verified and verify no Contact is created
     try:
     # A PlatformAccess cannot be deleted, so it is applied outside chainsaw's cleanup and
     # is garbage collected with its User
     - script:
         timeout: 30s
         content: kubectl apply -f 08-pending-user-approved.yaml
+    - assert:
+        timeout: 30s
+        resource:
+          apiVersion: iam.miloapis.com/v1alpha1
+          kind: User
+          metadata:
+            name: pending-contact-user
+          status:
+            platformAccess: Approved
+            (conditions[?type == 'ContactSynced']):
+            - reason: AwaitingEmailVerification
+    - error:
+        resource:
+          apiVersion: notification.miloapis.com/v1alpha1
+          kind: Contact
+          metadata:
+            name: user-pending-contact-user
+            namespace: milo-system
+
+  - name: approved-verified-user-gets-contact
+    description: Mark the approved User's email as verified and verify its Contact is created
+    try:
+    - script:
+        timeout: 30s
+        content: |
+          kubectl patch user pending-contact-user --subresource=status --type=merge -p '{"status":{"emailVerification":"Verified"}}'
     - wait:
         apiVersion: notification.miloapis.com/v1alpha1
         kind: Contact
