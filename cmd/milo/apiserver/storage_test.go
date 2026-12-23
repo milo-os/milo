@@ -2,12 +2,15 @@ package app
 
 import (
 	"errors"
+	"math"
+	"runtime/debug"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apiserver/pkg/server/options"
 	"k8s.io/apiserver/pkg/storage/storagebackend"
 
@@ -81,6 +84,74 @@ func TestStorageValidationPreservesUnrelatedErrors(t *testing.T) {
 				want = append(slices.Clone(missingEtcd), other)
 			}
 			require.Equal(t, want, got)
+		})
+	}
+}
+
+// A size the operator gives is used as given, once it's a valid size.
+func TestObjectCacheSizeFlag(t *testing.T) {
+	parse := func(t *testing.T, args ...string) storageOptions {
+		o := newStorageOptions()
+		flags := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+		o.addFlags(flags)
+		require.NoError(t, flags.Parse(args))
+		return o
+	}
+	for in, want := range map[string]int64{"512Mi": 512 << 20, "1.5Gi": 3 << 29, "2000000": 2000000, "0": 0, "1Gi": 1 << 30} {
+		o := parse(t, "--cockroachdb-object-cache-size="+in)
+		require.NoError(t, o.validateObjectCache(), in)
+		require.Equal(t, want, o.objectCacheLimits().Size, in)
+	}
+	for _, in := range []string{"512m", "1.5", "-1Mi", "512Ki"} {
+		o := parse(t, "--cockroachdb-object-cache-size="+in)
+		require.ErrorContains(t, o.validateObjectCache(), "--cockroachdb-object-cache-size", in)
+	}
+	o := newStorageOptions()
+	flags := pflag.NewFlagSet(t.Name(), pflag.ContinueOnError)
+	o.addFlags(flags)
+	require.Error(t, flags.Parse([]string{"--cockroachdb-object-cache-size=lots"}))
+
+	// Without the flag, the default is capped by the memory limit.
+	require.Equal(t, cappedObjectCacheSize(defaultObjectCacheSize, debug.SetMemoryLimit(-1)), parse(t).objectCacheLimits().Size)
+}
+
+func TestCappedObjectCacheSize(t *testing.T) {
+	for name, tc := range map[string]struct{ size, limit, want int64 }{
+		"no memory limit":      {size: defaultObjectCacheSize, limit: math.MaxInt64, want: defaultObjectCacheSize},
+		"a large limit":        {size: defaultObjectCacheSize, limit: 8 << 30, want: defaultObjectCacheSize},
+		"a 1Gi limit":          {size: defaultObjectCacheSize, limit: 1 << 30, want: (1 << 30) / 20},
+		"a 512Mi limit":        {size: defaultObjectCacheSize, limit: 512 << 20, want: (512 << 20) / 20},
+		"a tiny limit":         {size: defaultObjectCacheSize, limit: 16 << 20, want: 0},
+		"the cache turned off": {size: 0, limit: 8 << 30, want: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, tc.want, cappedObjectCacheSize(tc.size, tc.limit))
+		})
+	}
+}
+
+func TestValidateObjectCache(t *testing.T) {
+	for name, tc := range map[string]struct {
+		set     func(*storageOptions)
+		badFlag string // the flag the error names; empty when valid
+	}{
+		"defaults":          {set: func(*storageOptions) {}},
+		"off":               {set: func(o *storageOptions) { o.objectCacheSize.Quantity = resource.MustParse("0") }},
+		"a tiny size":       {set: func(o *storageOptions) { o.objectCacheSize.Quantity = resource.MustParse("512Ki") }, badFlag: "--cockroachdb-object-cache-size"},
+		"no entries":        {set: func(o *storageOptions) { o.objectCache.Entries = 0 }, badFlag: "--cockroachdb-object-cache-entries"},
+		"few entries":       {set: func(o *storageOptions) { o.objectCache.Entries = 50 }, badFlag: "--cockroachdb-object-cache-entries"},
+		"no idle timeout":   {set: func(o *storageOptions) { o.objectCache.IdleTimeout = 0 }, badFlag: "--cockroachdb-object-cache-idle-timeout"},
+		"tiny idle timeout": {set: func(o *storageOptions) { o.objectCache.IdleTimeout = time.Millisecond }, badFlag: "--cockroachdb-object-cache-idle-timeout"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := newStorageOptions()
+			tc.set(&o)
+			err := o.validateObjectCache()
+			if tc.badFlag == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.badFlag)
+			}
 		})
 	}
 }

@@ -33,6 +33,7 @@ type store struct {
 	newFunc        func() runtime.Object
 	transformer    value.Transformer
 	unsafeDeletion bool
+	cache          *storeCache // nil without an object cache
 	// alive ends when the store is destroyed. A store outlives the request
 	// that built it, so it is not derived from one.
 	alive   context.Context
@@ -98,6 +99,10 @@ func newStore(b *Backend, c Config) (*store, error) {
 		unsafeDeletion: c.AllowUnsafeMalformedObjectDeletion,
 	}
 	s.alive, s.destroy = context.WithCancel(context.Background())
+	if b.cache != nil {
+		s.cache = newStoreCache(b.cache, c.GroupResource)
+		context.AfterFunc(s.alive, s.cache.drop)
+	}
 	s.lister = newLister(s.readList, b.hub, c.Project)
 	return s, nil
 }
@@ -156,12 +161,7 @@ func (s *store) Get(ctx context.Context, key string, opts storage.GetOptions, ou
 		}
 		return storage.NewKeyNotFoundError(preparedKey, 0)
 	}
-	data, _, err := s.transformer.TransformFromStorage(ctx, live.value, s.authData(preparedKey))
-	if err == nil {
-		err = s.decoder.Decode(data, out, live.rev)
-	} else if !s.corrupt(err) {
-		err = storage.NewInternalError(err)
-	}
+	err = s.decodeStored(ctx, preparedKey, live.rev, live.value, out)
 	if c, ok := errors.AsType[*corruptObjectError](err); ok && s.unsafeDeletion {
 		// The registry offers the unsafe delete for this error.
 		return storage.NewCorruptObjError(preparedKey, c)
