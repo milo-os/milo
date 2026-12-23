@@ -137,6 +137,12 @@ func (v *UserValidator) ValidateUpdate(ctx context.Context, oldUser, newUser *ia
 			fmt.Errorf("cannot update email address of another user. Email updates are restricted to self-service only"))
 	}
 
+	if v.verifiedEmailProviderIDs.Len() == 0 {
+		userlog.Error(nil, "Rejecting email change because --verified-email-provider-ids is empty", "user", newUser.Name)
+		return nil, errors.NewBadRequest("cannot change email: email changes are not available, " +
+			"because no identity provider is set up to verify email addresses")
+	}
+
 	// Get UserIdentities for the requesting user using impersonated client
 	// UserIdentity is a dynamic REST API that requires proper user context
 	impersonatedClient, err := v.createImpersonatedClient(req.UserInfo)

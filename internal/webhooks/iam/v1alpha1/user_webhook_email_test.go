@@ -67,6 +67,7 @@ func TestValidateUpdate_EmailNeedsKnownProvider(t *testing.T) {
 		wanted   = "wanted@example.com"
 		googleID = "1"
 		noneLeft = "no verified identity providers"
+		noList   = "email changes are not available"
 	)
 	known := []string{googleID}
 	// What zitadel-provider returns for a user with no linked provider: the username is the login name
@@ -115,10 +116,13 @@ func TestValidateUpdate_EmailNeedsKnownProvider(t *testing.T) {
 			providerIDs: known, identities: []identityv1alpha1.UserIdentity{identity("", "Google", wanted)}, refused: noneLeft,
 		},
 		"an empty provider ID and blank entries in the list": {
-			providerIDs: []string{"", " "}, identities: []identityv1alpha1.UserIdentity{identity("", "Google", wanted)}, refused: noneLeft,
+			providerIDs: []string{"", " ", googleID}, identities: []identityv1alpha1.UserIdentity{identity("", "Google", wanted)}, refused: noneLeft,
+		},
+		"only blank entries in the list": {
+			providerIDs: []string{"", " "}, identities: []identityv1alpha1.UserIdentity{identity("", "Google", wanted)}, refused: noList,
 		},
 		"no list": {
-			identities: []identityv1alpha1.UserIdentity{identity(googleID, "Google", wanted), identity("", "", wanted)}, refused: noneLeft,
+			identities: []identityv1alpha1.UserIdentity{identity(googleID, "Google", wanted), identity("", "", wanted)}, refused: noList,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
