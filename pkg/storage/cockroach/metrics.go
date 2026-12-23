@@ -12,6 +12,10 @@ import (
 	"k8s.io/component-base/metrics/legacyregistry"
 )
 
+// storageBackend is the backend label of the API server's storage list
+// metrics.
+const storageBackend = "cockroachdb"
+
 // The watch hub's metrics. Sinkless changefeeds export none of their own, so
 // these are the only view of the feed. None has a project label, because a
 // series per project would cost more than it tells.

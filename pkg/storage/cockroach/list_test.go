@@ -3,6 +3,7 @@ package cockroach
 import (
 	"context"
 	"fmt"
+	storagemetrics "k8s.io/apiserver/pkg/storage/metrics"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -14,8 +15,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apiserver/pkg/apis/example"
 	"k8s.io/apiserver/pkg/storage"
+	"k8s.io/component-base/metrics/legacyregistry"
 )
 
 // memoryRows is a rowSource over rows in key order. It records the size of
@@ -102,6 +105,21 @@ func TestCollect(t *testing.T) {
 			require.Len(t, src.sizes, tc.pages)
 		})
 	}
+}
+
+// A list counts the rows it read and the rows it decoded, for the API
+// server's storage list metrics.
+func TestCollectCountsRows(t *testing.T) {
+	s, err := newStore(&Backend{}, testConfig("project"))
+	require.NoError(t, err)
+	src := &memoryRows{rows: podRows(t, s, "a", "b", "c", "d", "e")}
+	evenOnly := storage.SelectionPredicate{Label: mustSelector(t, "even=true"), GetAttrs: storage.DefaultClusterScopedAttr, Limit: 2}
+	q := listQuery{prefix: "/pods/", recursive: true, pred: evenOnly, newItem: func() runtime.Object { return &example.Pod{} }}
+	var res listResult
+	require.NoError(t, s.collect(t.Context(), src, q, &res))
+	require.Equal(t, 5, res.fetched)
+	require.Equal(t, 3, res.evaluated, "the limit stops before d")
+	require.Len(t, res.items, 2)
 }
 
 // A filter that matches little grows its pages only up to maxPageSize.
@@ -209,4 +227,36 @@ func TestListsPastTheCapWaitWhileGetsRead(t *testing.T) {
 	list := &example.PodList{}
 	require.NoError(t, s.GetList(ctx, "/pods/", storage.ListOptions{Predicate: storage.Everything, Recursive: true}, list))
 	require.Len(t, list.Items, 1)
+}
+
+// Every list counts in the storage list metrics, failed ones included.
+func TestGetListRecordsFailedLists(t *testing.T) {
+	storagemetrics.Register()
+	_, s := testSetup(t)
+	before := listCount(t, s.groupResource)
+	list := &example.PodList{}
+	err := s.GetList(t.Context(), "/pods/", storage.ListOptions{Recursive: true, Predicate: storage.Everything, ResourceVersion: "999999999999", ResourceVersionMatch: metav1.ResourceVersionMatchExact}, list)
+	require.Error(t, err)
+	require.Equal(t, before+1, listCount(t, s.groupResource))
+}
+
+func listCount(t *testing.T, gr schema.GroupResource) float64 {
+	t.Helper()
+	families, err := legacyregistry.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	for _, f := range families {
+		if f.GetName() != "apiserver_storage_list_total" {
+			continue
+		}
+		for _, m := range f.GetMetric() {
+			labels := map[string]string{}
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+			}
+			if labels["group"] == gr.Group && labels["resource"] == gr.Resource && labels["storage"] == storageBackend {
+				return m.GetCounter().GetValue()
+			}
+		}
+	}
+	return 0
 }

@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/conversion"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/storage"
+	storagemetrics "k8s.io/apiserver/pkg/storage/metrics"
 )
 
 const (
@@ -60,8 +61,11 @@ type listResult struct {
 	lastKey    string
 	itemsCount int64
 	hasMore    bool
-	expired    bool // the snapshot for the requested revision is not known here
-	tooLarge   bool
+	// fetched and evaluated count the rows read, and the rows decoded and
+	// tested against the predicate.
+	fetched, evaluated int
+	expired            bool // the snapshot for the requested revision is not known here
+	tooLarge           bool
 }
 
 // lister reads one page of a list. A store's reads are a stack of listers,
@@ -164,6 +168,10 @@ func (s *store) GetList(ctx context.Context, key string, opts storage.ListOption
 		pred:        opts.Predicate,
 		newItem:     getNewItemFunc(listObj, v),
 	})
+	// As etcd3 does, every list counts, including those that fail.
+	defer func() {
+		storagemetrics.RecordStorageListMetrics(s.groupResource, storageBackend, "", res.fetched, res.evaluated, v.Len())
+	}()
 	if err != nil {
 		// As with etcd, the items decoded before the failure stay in the list.
 		setItems(v, res.items)
@@ -332,6 +340,7 @@ func (s *store) collect(ctx context.Context, src rowSource, q listQuery, res *li
 		if err != nil {
 			return err
 		}
+		res.fetched += len(p.rows)
 		for _, r := range p.rows {
 			if limit > 0 && int64(len(res.items)) >= limit {
 				res.hasMore = true
@@ -345,6 +354,7 @@ func (s *store) collect(ctx context.Context, src rowSource, q listQuery, res *li
 				}
 				continue
 			}
+			res.evaluated++
 			if matched, err := q.pred.Matches(obj); err == nil && matched {
 				res.items = append(res.items, obj)
 			}
