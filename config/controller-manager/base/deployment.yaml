@@ -65,6 +65,7 @@ spec:
           # Enable unified organizations: FEATURE_GATES=UnifiedOrganizations=true
           # Enable the agreements controllers (TermsAccepted): FEATURE_GATES=Agreements=true
           - --feature-gates=$(FEATURE_GATES)
+          - --verified-email-provider-ids=$(VERIFIED_EMAIL_PROVIDER_IDS)
           - --project-suspension-retention-window-days=$(PROJECT_SUSPENSION_RETENTION_WINDOW_DAYS)
           - --project-suspension-notification-days=$(PROJECT_SUSPENSION_NOTIFICATION_DAYS)
           - --project-suspension-deletion-warning-email-template=$(PROJECT_SUSPENSION_DELETION_WARNING_EMAIL_TEMPLATE)
@@ -112,6 +113,12 @@ spec:
             value: /etc/kubernetes/pki/webhook/ca.crt
           - name: CONTROL_PLANE_SCOPE
             value: "core"
+          # Comma-separated IDs of the identity providers whose username is an
+          # email address they verified, such as Google. The auth provider
+          # generates the IDs, so each environment sets its own. While empty,
+          # users cannot change their own email.
+          - name: VERIFIED_EMAIL_PROVIDER_IDS
+            value: ""
           # How many days a project may remain suspended before it is
           # automatically deleted.
           - name: PROJECT_SUSPENSION_RETENTION_WINDOW_DAYS

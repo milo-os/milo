@@ -61,37 +61,77 @@ func serveIdentities(t *testing.T, identities []identityv1alpha1.UserIdentity) *
 	return &rest.Config{Host: server.URL}
 }
 
-func TestValidateUpdate_EmailNeedsLinkedProvider(t *testing.T) {
+func TestValidateUpdate_EmailNeedsKnownProvider(t *testing.T) {
 	const (
-		current = "current@example.com"
-		wanted  = "wanted@example.com"
+		current  = "current@example.com"
+		wanted   = "wanted@example.com"
+		googleID = "1"
+		noneLeft = "no verified identity providers"
+		noList   = "email changes are not available"
 	)
-	// Written out, not the constant: this is the value zitadel-provider sends, see localIdentityProviderID
+	known := []string{googleID}
+	// What zitadel-provider returns for a user with no linked provider: the username is the login name
 	local := identity("zitadel-local", "Email", wanted)
 
 	for name, tt := range map[string]struct {
-		identities []identityv1alpha1.UserIdentity
-		refused    string // part of the message, empty when the change is accepted
+		providerIDs []string
+		identities  []identityv1alpha1.UserIdentity
+		refused     string // part of the message, empty when the change is accepted
 	}{
-		"no identity": {refused: "no verified identity providers"},
-		"only the local identity": {
-			identities: []identityv1alpha1.UserIdentity{local}, refused: "no verified identity providers",
+		"no identity": {providerIDs: known, refused: noneLeft},
+		"a known provider": {
+			providerIDs: known, identities: []identityv1alpha1.UserIdentity{identity(googleID, "Google", wanted)},
 		},
-		"the local identity beside a provider with another email": {
-			identities: []identityv1alpha1.UserIdentity{local, identity("1", "Google", "other@example.com")},
-			refused:    "Available verified emails: [other@example.com]",
+		"a known provider under another name": {
+			providerIDs: known, identities: []identityv1alpha1.UserIdentity{identity(googleID, googleID, wanted)},
 		},
-		"a linked provider": {
-			identities: []identityv1alpha1.UserIdentity{identity("1", "Google", wanted)},
+		"a known provider beside the local identity": {
+			providerIDs: known, identities: []identityv1alpha1.UserIdentity{local, identity(googleID, "Google", wanted)},
 		},
-		"the local identity beside a linked provider": {
-			identities: []identityv1alpha1.UserIdentity{local, identity("1", "Google", wanted)},
+		"a known provider, listed with spaces": {
+			providerIDs: []string{"2", " " + googleID + " "},
+			identities:  []identityv1alpha1.UserIdentity{identity(googleID, "Google", wanted)},
+		},
+		"a known provider with another email beside the local identity": {
+			providerIDs: known,
+			identities:  []identityv1alpha1.UserIdentity{local, identity(googleID, "Google", "other@example.com")},
+			refused:     "Available verified emails: [other@example.com]",
+		},
+		"the local identity": {
+			providerIDs: known, identities: []identityv1alpha1.UserIdentity{local}, refused: noneLeft,
+		},
+		"the local identity under another ID": {
+			providerIDs: known, identities: []identityv1alpha1.UserIdentity{identity("local", "Email", wanted)}, refused: noneLeft,
+		},
+		"the local identity named like a known provider": {
+			providerIDs: known, identities: []identityv1alpha1.UserIdentity{identity("zitadel-local", "Google", wanted)}, refused: noneLeft,
+		},
+		"an unknown provider": {
+			providerIDs: known, identities: []identityv1alpha1.UserIdentity{identity("2", "GitHub", wanted)}, refused: noneLeft,
+		},
+		"an unknown provider named like a known one": {
+			providerIDs: known, identities: []identityv1alpha1.UserIdentity{identity("2", "Google", wanted)}, refused: noneLeft,
+		},
+		"an empty provider ID": {
+			providerIDs: known, identities: []identityv1alpha1.UserIdentity{identity("", "Google", wanted)}, refused: noneLeft,
+		},
+		"an empty provider ID and blank entries in the list": {
+			providerIDs: []string{"", " ", googleID}, identities: []identityv1alpha1.UserIdentity{identity("", "Google", wanted)}, refused: noneLeft,
+		},
+		"only blank entries in the list": {
+			providerIDs: []string{"", " "}, identities: []identityv1alpha1.UserIdentity{identity("", "Google", wanted)}, refused: noList,
+		},
+		"no list": {
+			identities: []identityv1alpha1.UserIdentity{identity(googleID, "Google", wanted), identity("", "", wanted)}, refused: noList,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			scheme := runtime.NewScheme()
 			require.NoError(t, identityv1alpha1.AddToScheme(scheme))
-			validator := &UserValidator{scheme: scheme, restConfig: serveIdentities(t, tt.identities)}
+			validator := &UserValidator{
+				scheme: scheme, restConfig: serveIdentities(t, tt.identities),
+				verifiedEmailProviderIDs: providerIDSet(tt.providerIDs),
+			}
 			before := &iamv1alpha1.User{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-user"},
 				Spec:       iamv1alpha1.UserSpec{Email: current},

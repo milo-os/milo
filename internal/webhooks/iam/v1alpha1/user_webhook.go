@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -20,29 +22,38 @@ import (
 	identityv1alpha1 "go.miloapis.com/milo/pkg/apis/identity/v1alpha1"
 )
 
-// localIdentityProviderID is the provider ID zitadel-provider gives the identity it returns for a user who has linked
-// no external provider. It is a copy: the source is localIdentityProviderID in pkg/zitadel/sdk_client.go of
-// github.com/milo-os/zitadel-provider. If they differ, the webhook accepts a login name as a verified email.
-const localIdentityProviderID = "zitadel-local"
-
 // log is for logging in this package.
 var userlog = logf.Log.WithName("user-resource")
 
 // +kubebuilder:webhook:path=/validate-iam-miloapis-com-v1alpha1-user,mutating=false,failurePolicy=fail,sideEffects=NoneOnDryRun,groups=iam.miloapis.com,resources=users,verbs=create;update,versions=v1alpha1,name=vuser.iam.miloapis.com,admissionReviewVersions={v1,v1beta1},serviceName=milo-controller-manager,servicePort=9443,serviceNamespace=milo-system
 
-// SetupWebhooksWithManager sets up all iam.miloapis.com webhooks
-func SetupUserWebhooksWithManager(mgr ctrl.Manager, systemNamespace string, userSelfManageRoleName string) error {
-	userlog.Info("Setting up iam.miloapis.com user webhooks")
+// SetupUserWebhooksWithManager sets up the User webhook. verifiedEmailProviderIDs lists the identity providers whose
+// username is an email address they verified. With an empty list, users cannot change their own email.
+func SetupUserWebhooksWithManager(mgr ctrl.Manager, systemNamespace string, userSelfManageRoleName string, verifiedEmailProviderIDs []string) error {
+	providerIDs := providerIDSet(verifiedEmailProviderIDs)
+	userlog.Info("Setting up iam.miloapis.com user webhooks", "verifiedEmailProviderIDs", sets.List(providerIDs))
 
 	return ctrl.NewWebhookManagedBy(mgr, &iamv1alpha1.User{}).
 		WithValidator(&UserValidator{
-			client:                 mgr.GetClient(),
-			restConfig:             mgr.GetConfig(),
-			scheme:                 mgr.GetScheme(),
-			systemNamespace:        systemNamespace,
-			userSelfManageRoleName: userSelfManageRoleName,
+			client:                   mgr.GetClient(),
+			restConfig:               mgr.GetConfig(),
+			scheme:                   mgr.GetScheme(),
+			systemNamespace:          systemNamespace,
+			userSelfManageRoleName:   userSelfManageRoleName,
+			verifiedEmailProviderIDs: providerIDs,
 		}).
 		Complete()
+}
+
+// providerIDSet drops blank entries, so that an identity without a provider ID never matches.
+func providerIDSet(ids []string) sets.Set[string] {
+	set := sets.New[string]()
+	for _, id := range ids {
+		if id = strings.TrimSpace(id); id != "" {
+			set.Insert(id)
+		}
+	}
+	return set
 }
 
 // UserValidator validates Users
@@ -53,6 +64,8 @@ type UserValidator struct {
 	decoder                admission.Decoder
 	systemNamespace        string
 	userSelfManageRoleName string
+	// verifiedEmailProviderIDs holds the providers whose username counts as a verified email
+	verifiedEmailProviderIDs sets.Set[string]
 }
 
 func (v *UserValidator) ValidateCreate(ctx context.Context, user *iamv1alpha1.User) (admission.Warnings, error) {
@@ -124,6 +137,12 @@ func (v *UserValidator) ValidateUpdate(ctx context.Context, oldUser, newUser *ia
 			fmt.Errorf("cannot update email address of another user. Email updates are restricted to self-service only"))
 	}
 
+	if v.verifiedEmailProviderIDs.Len() == 0 {
+		userlog.Error(nil, "Rejecting email change because --verified-email-provider-ids is empty", "user", newUser.Name)
+		return nil, errors.NewBadRequest("cannot change email: email changes are not available, " +
+			"because no identity provider is set up to verify email addresses")
+	}
+
 	// Get UserIdentities for the requesting user using impersonated client
 	// UserIdentity is a dynamic REST API that requires proper user context
 	impersonatedClient, err := v.createImpersonatedClient(req.UserInfo)
@@ -138,17 +157,16 @@ func (v *UserValidator) ValidateUpdate(ctx context.Context, oldUser, newUser *ia
 		return nil, errors.NewInternalError(fmt.Errorf("failed to list user identities: %w", err))
 	}
 
-	// The username of a local identity is the login name, not an address anyone verified
+	// Other providers may report a login name as the username. Match on the ID, because a provider's name can be edited.
 	identities := slices.DeleteFunc(identityList.Items, func(identity identityv1alpha1.UserIdentity) bool {
-		return identity.Status.ProviderID == localIdentityProviderID
+		return !v.verifiedEmailProviderIDs.Has(identity.Status.ProviderID)
 	})
 
-	// If no identities are linked, reject the change
 	if len(identities) == 0 {
-		userlog.Info("User has no linked identities, rejecting email change", "user", newUser.Name)
+		userlog.Info("User has no identity from a provider that verifies emails, rejecting email change", "user", newUser.Name)
 		return nil, errors.NewBadRequest(
 			"cannot change email: no verified identity providers linked to this account. " +
-				"Please link an identity provider (GitHub, Google, etc.) first")
+				"Please link an identity provider that verifies your email address, such as Google, first")
 	}
 
 	// Validate that the new email exists in any of the linked identities
