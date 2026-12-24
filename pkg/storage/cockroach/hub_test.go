@@ -76,13 +76,31 @@ func TestHubBoundsHeldBackWrites(t *testing.T) {
 	require.Equal(t, 8, h.heldBackBytes)
 	require.ErrorIs(t, held(5), errHeldBack)
 
-	h.reset(nil)
+	h.reset(nil, hlc{})
 	require.Zero(t, h.heldBackBytes, "a new baseline holds nothing back")
 	require.NoError(t, held(3))
 	require.NoError(t, held(4))
 	require.NoError(t, h.write(&feedRow{Project: "project", RV: 4}, nil, hlc{}))
 	require.NoError(t, held(2))
 	require.Zero(t, h.heldBackBytes, "released writes leave the bound")
+}
+
+// Writes a baseline replays from before its time don't count as delivered
+// late.
+func TestHubDeliveryTimeSkipsReplayedWrites(t *testing.T) {
+	baseline := hlc{wallNanos: time.Now().UnixNano()}
+	h := memoryHub()
+	h.reset(nil, baseline)
+	release := func(rev int64, committed hlc) {
+		t.Helper()
+		require.NoError(t, h.write(&feedRow{Project: "project", Key: fmt.Sprintf("/pods/%d", rev), RV: rev}, nil, committed))
+		require.NoError(t, h.write(&feedRow{Project: "project", RV: rev}, nil, committed))
+	}
+	before := histogramCount(t, "cockroachstorage_watch_delivery_seconds")
+	release(2, hlc{wallNanos: baseline.wallNanos - time.Minute.Nanoseconds()})
+	require.Equal(t, before, histogramCount(t, "cockroachstorage_watch_delivery_seconds"), "a replayed write was counted")
+	release(3, baseline)
+	require.Equal(t, before+1, histogramCount(t, "cockroachstorage_watch_delivery_seconds"))
 }
 
 func TestEventRing(t *testing.T) {
@@ -153,7 +171,7 @@ func memoryHubAt(config hubConfig, floor int64) *hub { return memoryHubFrozenAt(
 // stopped there.
 func memoryHubFrozenAt(config hubConfig, frozen, floor int64) *hub {
 	h := newHub(revisionTimestamps{c: cache.NewExpiring(), window: time.Minute}, config, frozen, floor)
-	h.reset(nil)
+	h.reset(nil, hlc{})
 	return h
 }
 
@@ -322,7 +340,7 @@ func TestHubContinuesWatchesFromTheFreeze(t *testing.T) {
 func TestHubResetEndsWatches(t *testing.T) {
 	h := memoryHub()
 	_, sub := subscribe(t, h, everything, initialRevision)
-	h.reset(map[string]int64{"project": 9})
+	h.reset(map[string]int64{"project": 9}, hlc{})
 	_, err := sub.next(t.Context())
 	require.True(t, apierrors.IsResourceExpired(err), "%v", err)
 	require.Equal(t, int64(9), h.releasedRevision("project"))
@@ -350,7 +368,7 @@ func TestHubResetWakesWaiters(t *testing.T) {
 		}()
 		synctest.Wait()
 		require.Empty(t, done)
-		h.reset(map[string]int64{"project": 5})
+		h.reset(map[string]int64{"project": 5}, hlc{})
 		synctest.Wait()
 		require.Len(t, done, 1)
 		require.NoError(t, <-done)
@@ -506,21 +524,21 @@ func TestHubFindsLostRevisions(t *testing.T) {
 	}
 
 	h := memoryHub()
-	h.reset(map[string]int64{"project": 5})
+	h.reset(map[string]int64{"project": 5}, hlc{})
 	write(h, "/pods/b", 7, 20)
 	require.NoError(t, h.resolved(ts(19)), "revision 6 may still arrive")
 	require.ErrorIs(t, h.resolved(ts(20)), errLost, "revision 6 committed before 7")
 
-	h.reset(map[string]int64{"project": 5})
+	h.reset(map[string]int64{"project": 5}, hlc{})
 	write(h, "", 7, 20)
 	require.ErrorIs(t, h.resolved(ts(20)), errLost, "the counter passed revisions that never came")
 
-	h.reset(map[string]int64{"project": 5})
+	h.reset(map[string]int64{"project": 5}, hlc{})
 	write(h, "/pods/a", 6, 10)
 	write(h, "", 6, 10)
 	require.NoError(t, h.resolved(ts(30)), "everything arrived")
 
-	h.reset(map[string]int64{"project": 5, "other": 5})
+	h.reset(map[string]int64{"project": 5, "other": 5}, hlc{})
 	write(h, "/pods/a", 6, 10)
 	write(h, "", 6, 10)
 	require.NoError(t, h.write(&feedRow{Project: "other", Key: "/pods/b", RV: 7}, nil, ts(20)))

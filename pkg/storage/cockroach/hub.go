@@ -53,6 +53,9 @@ type hub struct {
 	readyOnce     sync.Once
 	projects      map[string]*projectStream
 	heldBackBytes int
+	// replayedBefore is the last baseline's cluster time. Writes committed
+	// before it are a replay, so their delay isn't the hub's.
+	replayedBefore hlc
 }
 
 // maxHeldBackBytes bounds the values the hub holds back for revisions that
@@ -141,7 +144,7 @@ func newHub(revTS revisionTimestamps, config hubConfig, frozen, floor int64) *hu
 
 // reset implements feedHandler. Open watches end with 410 Gone, because the
 // feed replays nothing from before the new baseline.
-func (h *hub) reset(counters map[string]int64) {
+func (h *hub) reset(counters map[string]int64, replayedBefore hlc) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	gone := apierrors.NewResourceExpired("the watch feed restarted; list again")
@@ -154,6 +157,7 @@ func (h *hub) reset(counters map[string]int64) {
 	}
 	h.projects = map[string]*projectStream{}
 	h.heldBackBytes = 0
+	h.replayedBefore = replayedBefore
 	for project, rev := range counters {
 		h.projects[project] = h.newProjectStream(rev)
 	}
@@ -183,7 +187,7 @@ func (h *hub) write(after, before *feedRow, committed hlc) error {
 	for _, e := range r.released {
 		h.revTS.put(after.Project, e.rev, e.committed)
 	}
-	t.publish(r.released, now)
+	t.publish(r.released, now, h.replayedBefore)
 	h.heldBackBytes += r.heldDelta
 	if h.heldBackBytes > h.config.maxHeldBackBytes {
 		return errHeldBack
@@ -231,11 +235,12 @@ func (h *hub) projectLocked(project string) *projectStream {
 }
 
 // publish sends released events to the watches they match, closing any
-// watch too far behind to take one.
-func (t *projectStream) publish(released []*feedEvent, now time.Time) {
+// watch too far behind to take one. Delivery time leaves out events
+// committed before replayedBefore.
+func (t *projectStream) publish(released []*feedEvent, now time.Time, replayedBefore hlc) {
 	for _, e := range released {
 		watchEvents.Inc()
-		if !e.committed.isZero() {
+		if !e.committed.isZero() && !e.committed.before(replayedBefore) {
 			delivery.Observe(now.Sub(e.committed.time()).Seconds())
 		}
 		for sub := range t.watchers {

@@ -363,7 +363,7 @@ func TestWatchSurvivesFeedRestart(t *testing.T) {
 // failingHandler fails every write the feed hands it.
 type failingHandler struct{}
 
-func (failingHandler) reset(map[string]int64) {}
+func (failingHandler) reset(map[string]int64, hlc) {}
 
 func (failingHandler) write(*feedRow, *feedRow, hlc) error { return errors.New("handler failed") }
 
@@ -411,7 +411,7 @@ type lostOnceHandler struct {
 	reported atomic.Bool
 }
 
-func (h *lostOnceHandler) reset(map[string]int64) { h.resets.Add(1) }
+func (h *lostOnceHandler) reset(map[string]int64, hlc) { h.resets.Add(1) }
 
 func (*lostOnceHandler) write(*feedRow, *feedRow, hlc) error { return nil }
 
