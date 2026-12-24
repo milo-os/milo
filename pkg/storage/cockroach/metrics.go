@@ -12,6 +12,44 @@ import (
 	"k8s.io/component-base/metrics/legacyregistry"
 )
 
+// storageBackend is the backend label of the API server's storage list
+// metrics.
+const storageBackend = "cockroachdb"
+
+// The object cache's metrics.
+var (
+	objectCacheLookups = k8smetrics.NewCounterVec(
+		&k8smetrics.CounterOpts{
+			Name:           "cockroachstorage_object_cache_lookups_total",
+			Help:           "Custom resource reads that looked for their object in the object cache, by result: hit, or miss, which decodes the object",
+			StabilityLevel: k8smetrics.ALPHA,
+		},
+		[]string{"group", "resource", "result"},
+	)
+	objectCacheEvictions = k8smetrics.NewCounterVec(
+		&k8smetrics.CounterOpts{
+			Name:           "cockroachstorage_object_cache_evictions_total",
+			Help:           "Objects that left the object cache, by reason: full, idle, replaced by a later revision, or store gone",
+			StabilityLevel: k8smetrics.ALPHA,
+		},
+		[]string{"reason"},
+	)
+	objectCacheBytes = k8smetrics.NewGauge(
+		&k8smetrics.GaugeOpts{
+			Name:           "cockroachstorage_object_cache_bytes",
+			Help:           "Estimated heap of the objects in the object cache",
+			StabilityLevel: k8smetrics.ALPHA,
+		},
+	)
+	objectCacheObjects = k8smetrics.NewGauge(
+		&k8smetrics.GaugeOpts{
+			Name:           "cockroachstorage_object_cache_objects",
+			Help:           "Objects in the object cache",
+			StabilityLevel: k8smetrics.ALPHA,
+		},
+	)
+)
+
 // The watch hub's metrics. Sinkless changefeeds export none of their own, so
 // these are the only view of the feed. None has a project label, because a
 // series per project would cost more than it tells.
@@ -205,7 +243,7 @@ var (
 )
 
 func init() {
-	legacyregistry.MustRegister(feedLag, kafkaBehind, delivery, batchSize, batchWait, expiredObjects, purgedTombstones, queuedTombstones, droppedTombstones, writeAdmissions, listAdmissions, listAdmissionWait, feedRestarts, watchEvents, pendingEvents, recentEvents,
+	legacyregistry.MustRegister(objectCacheLookups, objectCacheEvictions, objectCacheBytes, objectCacheObjects, feedLag, kafkaBehind, delivery, batchSize, batchWait, expiredObjects, purgedTombstones, queuedTombstones, droppedTombstones, writeAdmissions, listAdmissions, listAdmissionWait, feedRestarts, watchEvents, pendingEvents, recentEvents,
 		recentEventBytes, dbOperations, dbErrors, retries, openWatchers, closedWatchers, bookmarks, feedWaits)
 	legacyregistry.CustomMustRegister(poolMetrics)
 }

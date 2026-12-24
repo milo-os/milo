@@ -183,7 +183,7 @@ func (w *watcher) run(from int64, initialEvents, endBookmark bool) {
 
 // list reads the current state for the initial events.
 func (w *watcher) list() (listResult, error) {
-	return w.s.lister.list(w.ctx, listQuery{prefix: w.target.key, recursive: w.target.recursive, pred: w.pred, newItem: w.s.newFunc})
+	return w.s.lister.list(w.ctx, listQuery{prefix: w.target.key, recursive: w.target.recursive, pred: w.pred, newItem: w.s.newFunc, itemVersion: objectVersion(w.s.newFunc())})
 }
 
 // process sends e if it passes the watch's filter, and reports whether the
@@ -223,7 +223,7 @@ func (w *watcher) transform(e *feedEvent) (watch.Event, error) {
 	needOld := e.op == watch.Deleted || e.op == watch.Modified && !w.matchesAll
 	if needOld && e.prevValue != nil {
 		// The old object carries the revision of the write that replaced it.
-		if old, err = w.decode(e.key, e.prevValue, e.rev); err != nil {
+		if old, err = w.decodeOld(e.key, e.prevValue, e.rev); err != nil {
 			if e.op == watch.Deleted && w.s.corrupt(err) {
 				// An unsafe delete of an object that cannot be read, as etcd3
 				// reports it.
@@ -277,18 +277,15 @@ func (w *watcher) filter(obj runtime.Object) bool {
 }
 
 func (w *watcher) decode(key string, value []byte, rev int64) (runtime.Object, error) {
-	data, _, err := w.s.transformer.TransformFromStorage(w.ctx, value, w.s.authData(key))
-	if err != nil {
-		if w.s.corrupt(err) {
-			return nil, err
-		}
-		return nil, storage.NewInternalError(err)
-	}
 	obj := w.s.newFunc()
-	if err := w.s.decoder.Decode(data, obj, rev); err != nil {
-		return nil, err
-	}
-	return obj, nil
+	return obj, w.s.decodeStored(w.ctx, key, rev, value, obj)
+}
+
+// decodeOld decodes the object a write replaced. It carries the write's
+// revision rather than its own, so it never comes from the object cache.
+func (w *watcher) decodeOld(key string, value []byte, rev int64) (runtime.Object, error) {
+	obj := w.s.newFunc()
+	return obj, w.s.decodeValue(w.ctx, key, rev, value, obj)
 }
 
 // send delivers ev unless the watch has ended, and reports whether the watch

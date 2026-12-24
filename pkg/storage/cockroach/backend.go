@@ -36,6 +36,7 @@ type Backend struct {
 	sweeper      *sweeper
 	lagReadiness time.Duration
 	lists        listSlots
+	cache        *objectCache // nil without an object cache
 	stops        []func()
 }
 
@@ -47,6 +48,7 @@ type options struct {
 	groupCommit                 bool
 	projectWrites, transactions int
 	lists                       int
+	objectCache                 ObjectCacheLimits
 	admissionWait               time.Duration
 	lagReadiness                time.Duration
 	hub                         hubConfig
@@ -119,6 +121,13 @@ func MaxListsInFlight(n int) Option {
 	return func(o *options) { o.lists = n }
 }
 
+// ObjectCache keeps the custom resources reads decode within limits, so another
+// read of an unchanged object copies it instead of decoding it again. Every
+// store in the process shares the cache.
+func ObjectCache(l ObjectCacheLimits) Option {
+	return func(o *options) { o.objectCache = l }
+}
+
 // AdmissionWait sets how long a write past either cap waits for a slot before
 // it gets 429 Too Many Requests. Zero keeps the default of 1s.
 func AdmissionWait(d time.Duration) Option {
@@ -166,7 +175,7 @@ func (o options) validate() error {
 	if o.admissionWait < 0 || o.hub.replay.window < 0 || o.hub.replay.events < 0 {
 		return errors.New("cockroach storage: the admission wait and the watch replay window and events cannot be negative")
 	}
-	return nil
+	return o.objectCache.validate()
 }
 
 // Open connects to the database at dsn and starts the background work. The
@@ -234,6 +243,12 @@ func Open(ctx context.Context, dsn string, opts ...Option) (*Backend, error) {
 		revTS:        revisionTimestamps{c: cache.NewExpiring(), window: o.hub.replay.window},
 		lagReadiness: o.lagReadiness,
 		lists:        make(listSlots, max(1, cmp.Or(o.lists, int(cfg.MaxConns)/2))),
+	}
+	if o.objectCache.Size > 0 {
+		b.cache = newObjectCache(o.objectCache)
+		stop := make(chan struct{})
+		go b.cache.sweepEvery(b.cache.limits.IdleTimeout/4, stop)
+		b.onClose(func() { close(stop) })
 	}
 	b.onClose(pool.Close)
 	poolMetrics.watch(pool)

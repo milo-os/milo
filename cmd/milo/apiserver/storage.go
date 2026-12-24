@@ -4,9 +4,12 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"time"
+
+	"k8s.io/apimachinery/pkg/api/resource"
 
 	"github.com/spf13/pflag"
 	"go.etcd.io/etcd/client/pkg/v3/transport"
@@ -45,28 +48,35 @@ type storageOptions struct {
 	projectWrites int
 	transactions  int
 	lists         int
-	admissionWait time.Duration
-	replayWindow  time.Duration
-	replayEvents  int
-	lagReadiness  time.Duration
-	migrate       bool
-	sink          cockroach.Sink
-	sinkConfig    string
-	watchFeed     string
-	kafka         kafkaOptions
+	objectCache   cockroach.ObjectCacheLimits
+	// objectCacheSize is --cockroachdb-object-cache-size, and
+	// objectCacheSizeFlag says whether the operator gave it.
+	objectCacheSize     resource.QuantityValue
+	objectCacheSizeFlag *pflag.Flag
+	admissionWait       time.Duration
+	replayWindow        time.Duration
+	replayEvents        int
+	lagReadiness        time.Duration
+	migrate             bool
+	sink                cockroach.Sink
+	sinkConfig          string
+	watchFeed           string
+	kafka               kafkaOptions
 }
 
 func newStorageOptions() storageOptions {
 	return storageOptions{
-		engine:        storageEngineEtcd,
-		infraCluster:  infracluster.Options{KubeconfigFile: "-"},
-		maxConns:      64,
-		groupCommit:   true,
-		admissionWait: time.Second,
-		replayWindow:  5 * time.Minute,
-		replayEvents:  1024,
-		watchFeed:     watchFeedChangefeed,
-		kafka:         kafkaOptions{topic: "objects"},
+		engine:          storageEngineEtcd,
+		infraCluster:    infracluster.Options{KubeconfigFile: "-"},
+		maxConns:        64,
+		groupCommit:     true,
+		admissionWait:   time.Second,
+		replayWindow:    5 * time.Minute,
+		replayEvents:    1024,
+		watchFeed:       watchFeedChangefeed,
+		kafka:           kafkaOptions{topic: "objects"},
+		objectCache:     cockroach.ObjectCacheLimits{Entries: 100_000, IdleTimeout: 10 * time.Minute},
+		objectCacheSize: resource.QuantityValue{Quantity: *resource.NewQuantity(defaultObjectCacheSize, resource.BinarySI)},
 	}
 }
 
@@ -84,6 +94,10 @@ func (o *storageOptions) addFlags(fs *pflag.FlagSet) {
 
 	fs.BoolVar(&o.groupCommit, "cockroachdb-group-commit", o.groupCommit, "Commit concurrent writes to the same project in one transaction, which raises how fast a busy project can write. A write with nothing to batch commits right away. Turn this off to rule batching out while debugging.")
 	fs.IntVar(&o.projectWrites, "cockroachdb-max-project-writes-in-flight", o.projectWrites, "Maximum number of writes to one project in progress at a time. Further writes wait up to --cockroachdb-write-admission-wait, then fail with 429 Too Many Requests. If unset, the limit is 256.")
+	fs.Var(&o.objectCacheSize, "cockroachdb-object-cache-size", "Maximum memory for decoded custom resources kept between reads. A repeated read of an unchanged object copies it instead of decoding it again. Defaults to 5% of GOMEMLIMIT or 256Mi, whichever is smaller. 0, or a default under 1Mi, disables the cache.")
+	o.objectCacheSizeFlag = fs.Lookup("cockroachdb-object-cache-size")
+	fs.IntVar(&o.objectCache.Entries, "cockroachdb-object-cache-entries", o.objectCache.Entries, "Maximum number of objects in the object cache.")
+	fs.DurationVar(&o.objectCache.IdleTimeout, "cockroachdb-object-cache-idle-timeout", o.objectCache.IdleTimeout, "Duration after which an object no read has used is evicted from the object cache.")
 	fs.IntVar(&o.lists, "cockroachdb-max-lists-in-flight", o.lists, "Maximum number of lists reading from CockroachDB at a time on this server, each holding a connection while it decodes its rows. Further lists wait for their turn for as long as their request lasts, while gets and writes still find a connection. Defaults to half of --cockroachdb-max-conns, 32 with the default pool of 64.")
 	fs.IntVar(&o.transactions, "cockroachdb-max-transactions-in-flight", o.transactions, "Maximum number of write transactions in progress at a time on this server. With group commit, one transaction can carry many writes. Further transactions wait up to --cockroachdb-write-admission-wait, then fail with 429 Too Many Requests. Defaults to three quarters of --cockroachdb-max-conns, 48 with the default pool of 64.")
 	fs.DurationVar(&o.admissionWait, "cockroachdb-write-admission-wait", o.admissionWait, "How long a write waits for a free slot under either in-flight limit before it fails with 429 Too Many Requests.")
@@ -111,6 +125,9 @@ func (o storageOptions) validate() error {
 		}
 		if o.projectWrites < 0 || o.transactions < 0 || o.lists < 0 {
 			return fmt.Errorf("CockroachDB write and list limits cannot be negative")
+		}
+		if err := o.validateObjectCache(); err != nil {
+			return err
 		}
 		if o.watchFeed != watchFeedChangefeed && o.watchFeed != watchFeedKafka {
 			return fmt.Errorf("--cockroachdb-watch-feed must be %s or %s, got %q", watchFeedChangefeed, watchFeedKafka, o.watchFeed)
@@ -224,6 +241,7 @@ func (o storageOptions) open(ctx context.Context, guard *storagemode.Guard) (gen
 		cockroach.MaxProjectWritesInFlight(o.projectWrites),
 		cockroach.MaxTransactionsInFlight(o.transactions),
 		cockroach.MaxListsInFlight(o.lists),
+		cockroach.ObjectCache(o.objectCacheLimits()),
 		cockroach.AdmissionWait(o.admissionWait),
 		cockroach.WatchReplay(o.replayWindow, o.replayEvents),
 		cockroach.WatchLagReadiness(o.lagReadiness),
@@ -296,4 +314,46 @@ func reportEtcdIdentity(ctx context.Context, guard *storagemode.Guard, t storage
 	}
 	guard.SetStorageIdentity(id, 0)
 	return nil
+}
+
+func (o storageOptions) validateObjectCache() error {
+	l, size := o.objectCache, o.objectCacheSize.Quantity
+	switch {
+	case size.Sign() < 0 || size.MilliValue()%1000 != 0:
+		return fmt.Errorf("--cockroachdb-object-cache-size must be a whole number of bytes, such as 512Mi, got %s", size.String())
+	case !size.IsZero() && size.Value() < cockroach.MinObjectCacheSize:
+		return fmt.Errorf("--cockroachdb-object-cache-size must be 0 or at least 1Mi, got %s", size.String())
+	case l.Entries < cockroach.MinObjectCacheEntries:
+		return fmt.Errorf("--cockroachdb-object-cache-entries must be at least %d, got %d", cockroach.MinObjectCacheEntries, l.Entries)
+	case l.IdleTimeout < cockroach.MinObjectCacheIdleTimeout:
+		return fmt.Errorf("--cockroachdb-object-cache-idle-timeout must be at least %s, got %s", cockroach.MinObjectCacheIdleTimeout, l.IdleTimeout)
+	}
+	return nil
+}
+
+// defaultObjectCacheSize is --cockroachdb-object-cache-size's default, before
+// the cap at a share of the memory limit.
+const defaultObjectCacheSize = 256 << 20
+
+// objectCacheLimits returns the object cache's limits. Unless the operator set
+// the size, it is the default or 5% of GOMEMLIMIT, whichever is less, so a
+// burst of reads can't take much of a small server's memory.
+func (o storageOptions) objectCacheLimits() cockroach.ObjectCacheLimits {
+	l := o.objectCache
+	l.Size = o.objectCacheSize.Value()
+	if o.objectCacheSizeFlag == nil || !o.objectCacheSizeFlag.Changed {
+		l.Size = cappedObjectCacheSize(l.Size, debug.SetMemoryLimit(-1))
+		klog.InfoS("Sized the CockroachDB object cache", "size", resource.NewQuantity(l.Size, resource.BinarySI))
+	}
+	return l
+}
+
+// cappedObjectCacheSize caps size at 5% of memLimit, which is math.MaxInt64
+// when no limit is set. A cap under 1Mi turns the cache off.
+func cappedObjectCacheSize(size, memLimit int64) int64 {
+	size = min(size, memLimit/20)
+	if size < cockroach.MinObjectCacheSize {
+		return 0
+	}
+	return size
 }

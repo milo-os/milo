@@ -37,7 +37,7 @@ func (s *store) Create(ctx context.Context, key string, obj, out runtime.Object,
 	case !res.written:
 		return storage.NewKeyExistsError(preparedKey, 0)
 	case out != nil:
-		return s.decoder.Decode(data, out, res.rev)
+		return s.decodeData(preparedKey, res.rev, data, out)
 	}
 	return nil
 }
@@ -81,7 +81,7 @@ func (s *store) getState(ctx context.Context, live *row, key string, v reflect.V
 		return state, nil
 	}
 	state.data, state.stale = data, stale
-	if err := s.decoder.Decode(data, state.obj, state.rev); err != nil {
+	if err := s.decodeData(key, state.rev, data, state.obj); err != nil {
 		if !expectCorrupt {
 			return nil, err
 		}
@@ -271,7 +271,7 @@ func (s *store) GuaranteedUpdate(ctx context.Context, key string, destination ru
 				}
 			}
 			if !origState.stale {
-				return s.decoder.Decode(origState.data, destination, origState.rev)
+				return s.decodeData(preparedKey, origState.rev, origState.data, destination)
 			}
 		}
 
@@ -290,7 +290,7 @@ func (s *store) GuaranteedUpdate(ctx context.Context, key string, destination ru
 			origStateIsCurrent = true
 			continue
 		}
-		return s.decoder.Decode(data, destination, res.rev)
+		return s.decodeData(preparedKey, res.rev, data, destination)
 	}
 }
 

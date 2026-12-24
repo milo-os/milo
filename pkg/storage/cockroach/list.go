@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/conversion"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/storage"
+	storagemetrics "k8s.io/apiserver/pkg/storage/metrics"
 )
 
 const (
@@ -36,6 +37,9 @@ type listQuery struct {
 	recursive   bool
 	pred        storage.SelectionPredicate
 	newItem     func() runtime.Object
+	// itemVersion is the apiVersion an unstructured list asks its items in,
+	// or "" for typed lists.
+	itemVersion string
 }
 
 // keyRange returns the keys the page reads.
@@ -60,8 +64,11 @@ type listResult struct {
 	lastKey    string
 	itemsCount int64
 	hasMore    bool
-	expired    bool // the snapshot for the requested revision is not known here
-	tooLarge   bool
+	// fetched and evaluated count the rows read, and the rows decoded and
+	// tested against the predicate.
+	fetched, evaluated int
+	expired            bool // the snapshot for the requested revision is not known here
+	tooLarge           bool
 }
 
 // lister reads one page of a list. A store's reads are a stack of listers,
@@ -163,7 +170,12 @@ func (s *store) GetList(ctx context.Context, key string, opts storage.ListOption
 		recursive:   opts.Recursive,
 		pred:        opts.Predicate,
 		newItem:     getNewItemFunc(listObj, v),
+		itemVersion: itemVersion(listObj),
 	})
+	// As etcd3 does, every list counts, including those that fail.
+	defer func() {
+		storagemetrics.RecordStorageListMetrics(s.groupResource, storageBackend, "", res.fetched, res.evaluated, v.Len())
+	}()
 	if err != nil {
 		// As with etcd, the items decoded before the failure stay in the list.
 		setItems(v, res.items)
@@ -332,20 +344,27 @@ func (s *store) collect(ctx context.Context, src rowSource, q listQuery, res *li
 		if err != nil {
 			return err
 		}
+		res.fetched += len(p.rows)
 		for _, r := range p.rows {
 			if limit > 0 && int64(len(res.items)) >= limit {
 				res.hasMore = true
 				return errs.err(s.groupResource)
 			}
 			res.lastKey = r.key
-			obj, err := s.decodeListItem(ctx, r, q.newItem)
+			obj, shared, err := s.decodeShared(r.key, r.rev, q.itemVersion, q.newItem, func(into runtime.Object) error {
+				return s.decodeListItem(ctx, r, into)
+			})
 			if err != nil {
 				if errs.add(r.key, err) {
 					return errs.err(s.groupResource)
 				}
 				continue
 			}
+			res.evaluated++
 			if matched, err := q.pred.Matches(obj); err == nil && matched {
+				if shared {
+					obj = obj.DeepCopyObject()
+				}
 				res.items = append(res.items, obj)
 			}
 		}
@@ -364,15 +383,16 @@ func (s *store) collect(ctx context.Context, src rowSource, q listQuery, res *li
 	}
 }
 
-func (s *store) decodeListItem(ctx context.Context, r row, newItemFunc func() runtime.Object) (runtime.Object, error) {
+func (s *store) decodeListItem(ctx context.Context, r row, into runtime.Object) error {
 	data, _, err := s.transformer.TransformFromStorage(ctx, r.value, s.authData(r.key))
 	if err != nil {
 		if s.corrupt(err) {
-			return nil, err
+			return err
 		}
-		return nil, storage.NewInternalError(fmt.Errorf("unable to transform key %q: %w", r.key, err))
+		return storage.NewInternalError(fmt.Errorf("unable to transform key %q: %w", r.key, err))
 	}
-	return s.decoder.DecodeListItem(ctx, data, uint64(r.rev), newItemFunc)
+	_, err = s.decoder.DecodeListItem(ctx, data, uint64(r.rev), func() runtime.Object { return into })
+	return err
 }
 
 // snapshot is a read-only transaction open on a connection. Reads through the
@@ -606,17 +626,23 @@ func setItems(v reflect.Value, items []runtime.Object) {
 }
 
 func getNewItemFunc(listObj runtime.Object, v reflect.Value) func() runtime.Object {
-	if unstructuredList, isUnstructured := listObj.(*unstructured.UnstructuredList); isUnstructured {
-		if apiVersion := unstructuredList.GetAPIVersion(); len(apiVersion) > 0 {
-			return func() runtime.Object {
-				return &unstructured.Unstructured{Object: map[string]any{"apiVersion": apiVersion}}
-			}
+	if apiVersion := itemVersion(listObj); apiVersion != "" {
+		return func() runtime.Object {
+			return &unstructured.Unstructured{Object: map[string]any{"apiVersion": apiVersion}}
 		}
 	}
 	elem := v.Type().Elem()
 	return func() runtime.Object {
 		return reflect.New(elem).Interface().(runtime.Object)
 	}
+}
+
+// itemVersion returns the apiVersion an unstructured list asks its items in.
+func itemVersion(listObj runtime.Object) string {
+	if l, ok := listObj.(*unstructured.UnstructuredList); ok {
+		return l.GetAPIVersion()
+	}
+	return ""
 }
 
 // expiredContinue returns the error for a continue token whose snapshot is
