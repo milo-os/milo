@@ -20,8 +20,8 @@ spec:
           expr: |
             clamp_min(
               clamp_max(
-                max by (email) (milo_users_status_condition_last_transition_time{type="Ready"})
-                - on(email) max by (email) (milo_users_created_timestamp),
+                max by (name, resource_name) (milo_users_status_condition_last_transition_time{type="Ready"})
+                - on(name, resource_name) max by (name, resource_name) (milo_users_created_timestamp),
                 86400
               ),
               0
