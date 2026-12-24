@@ -71,11 +71,12 @@ const (
 
 // objectCache keeps the custom resources reads decoded, so another read of the
 // same revision copies the object instead of decoding it. Every store shares
-// it. An object is never stale: a store's key at a revision only ever holds
-// one object, so objects only leave the cache to keep it within its limits.
+// it. An object never falls behind storage: a store's key at a revision only
+// ever holds one object, so objects only leave the cache to keep it within its
+// limits.
 //
-// A hit skips the storage transformer, as the upstream watch cache does, so a
-// cached object stays readable after the key that encrypted it is removed.
+// A hit skips the storage transformer and conversion, consistent with the
+// upstream watch cache.
 type objectCache struct {
 	limits    ObjectCacheLimits
 	stores    atomic.Uint64
