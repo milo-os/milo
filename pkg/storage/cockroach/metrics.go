@@ -245,7 +245,7 @@ var (
 func init() {
 	legacyregistry.MustRegister(objectCacheLookups, objectCacheEvictions, objectCacheBytes, objectCacheObjects, feedLag, kafkaBehind, delivery, batchSize, batchWait, expiredObjects, purgedTombstones, queuedTombstones, droppedTombstones, writeAdmissions, listAdmissions, listAdmissionWait, feedRestarts, watchEvents, pendingEvents, recentEvents,
 		recentEventBytes, dbOperations, dbErrors, retries, openWatchers, closedWatchers, bookmarks, feedWaits)
-	legacyregistry.CustomMustRegister(poolMetrics)
+	legacyregistry.CustomMustRegister(poolMetrics, committedRevision)
 }
 
 // poolMetrics reports the connection pool's state at each scrape. A process
@@ -294,6 +294,39 @@ func (c *poolCollector) CollectWithStability(ch chan<- k8smetrics.Metric) {
 	ch <- k8smetrics.NewLazyConstMetric(poolAcquires, k8smetrics.CounterValue, float64(s.AcquireCount()), "all")
 	ch <- k8smetrics.NewLazyConstMetric(poolAcquires, k8smetrics.CounterValue, float64(s.EmptyAcquireCount()), "empty")
 	ch <- k8smetrics.NewLazyConstMetric(poolAcquireSeconds, k8smetrics.CounterValue, s.AcquireDuration().Seconds())
+}
+
+// committedRevision reports the highest revision the process's backend has
+// committed or tried to commit, or the revision floor if that is higher.
+var committedRevision = &revisionCollector{}
+
+// revisionCollector reports the highest revision noted to it at each scrape.
+type revisionCollector struct {
+	k8smetrics.BaseStableCollector
+	highest atomic.Int64
+}
+
+const committedRevisionHelp = "Highest revision this server has committed or tried to commit in any project, or the revision floor if that is higher"
+
+var committedRevisionDesc = k8smetrics.NewDesc("cockroachstorage_committed_revision", committedRevisionHelp, nil, nil, k8smetrics.ALPHA, "")
+
+// note raises the reported revision to rev.
+func (c *revisionCollector) note(rev int64) {
+	for cur := c.highest.Load(); rev > cur; cur = c.highest.Load() {
+		if c.highest.CompareAndSwap(cur, rev) {
+			return
+		}
+	}
+}
+
+func (c *revisionCollector) DescribeWithStability(ch chan<- *k8smetrics.Desc) {
+	ch <- committedRevisionDesc
+}
+
+func (c *revisionCollector) CollectWithStability(ch chan<- k8smetrics.Metric) {
+	if rev := c.highest.Load(); rev > 0 {
+		ch <- k8smetrics.NewLazyConstMetric(committedRevisionDesc, k8smetrics.GaugeValue, float64(rev))
+	}
 }
 
 // observeOperation records a storage operation's time in the database, and its

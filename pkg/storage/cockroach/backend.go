@@ -37,6 +37,7 @@ type Backend struct {
 	lagReadiness time.Duration
 	lists        listSlots
 	cache        *objectCache // nil without an object cache
+	committed    *revisionCollector
 	stops        []func()
 }
 
@@ -243,7 +244,9 @@ func Open(ctx context.Context, dsn string, opts ...Option) (*Backend, error) {
 		revTS:        revisionTimestamps{c: cache.NewExpiring(), window: o.hub.replay.window},
 		lagReadiness: o.lagReadiness,
 		lists:        make(listSlots, max(1, cmp.Or(o.lists, int(cfg.MaxConns)/2))),
+		committed:    committedRevision,
 	}
+	b.committed.note(floor)
 	if o.objectCache.Size > 0 {
 		b.cache = newObjectCache(o.objectCache)
 		stop := make(chan struct{})

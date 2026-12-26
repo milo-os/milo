@@ -361,11 +361,16 @@ func (b *Backend) tryCommitBatch(ctx context.Context, project string, batch writ
 	if len(rows.keys) == 0 {
 		return results, nil
 	}
+	// The batch's last revision is noted before the COMMIT, which may commit
+	// even when its answer is lost.
+	last := counter + int64(len(rows.keys))
+	b.committed.note(last)
+
 	// Commit timestamps come from the feed. Selecting cluster_logical_timestamp()
 	// here would fix the transaction's timestamp, so CockroachDB could no longer
 	// refresh it past concurrent reads and would abort it instead.
 	var commit pgx.Batch
-	commit.Queue(upsertSQL, project, rows.keys, rows.revs, rows.deleted, rows.values, counter+int64(len(rows.keys)))
+	commit.Queue(upsertSQL, project, rows.keys, rows.revs, rows.deleted, rows.values, last)
 	if len(expiring.keys) > 0 {
 		commit.Queue(expirationsSQL, project, expiring.keys, expiring.revs, expiring.ttls)
 	}
