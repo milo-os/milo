@@ -209,6 +209,57 @@ func TestGroupCommitExactListInsideBatch(t *testing.T) {
 	require.Equal(t, "[b=]", names(list(revs[0], 1, page.Continue)))
 }
 
+// A page at a revision inside a batch skips the keys the batch creates later
+// and continues after its last item.
+func TestGroupCommitExactListPagesSkipLaterCreates(t *testing.T) {
+	// listAtFirst commits a batch that updates b and creates created, and
+	// returns a list at the batch's first revision, which has only b and d.
+	listAtFirst := func(t *testing.T, created ...string) func(limit int64, continueToken string) *example.PodList {
+		ctx, s := testSetup(t)
+		b := createPod(ctx, t, s, "b")
+		createPod(ctx, t, s, "d")
+		b.Annotations = map[string]string{"v": "new"}
+		writes := []podWrite{{pod: b}}
+		for _, name := range created {
+			writes = append(writes, podWrite{pod: newPod(name)})
+		}
+		revs := commitPodBatch(ctx, t, s, writes...)
+		first, _ := s.b.revTS.get(s.project, parseRV(t, revs[0]))
+		last, _ := s.b.revTS.get(s.project, parseRV(t, revs[len(revs)-1]))
+		require.Equal(t, first, last, "revisions %v did not commit in one batch", revs)
+		return func(limit int64, continueToken string) *example.PodList {
+			t.Helper()
+			opts := storage.ListOptions{Predicate: storage.Everything, Recursive: true}
+			opts.Predicate.Limit, opts.Predicate.Continue = limit, continueToken
+			if continueToken == "" {
+				opts.ResourceVersion, opts.ResourceVersionMatch = revs[0], metav1.ResourceVersionMatchExact
+			}
+			out := &example.PodList{}
+			require.NoError(t, s.GetList(ctx, "/pods/", opts, out))
+			return out
+		}
+	}
+	names := func(l *example.PodList) []string {
+		var out []string
+		for _, p := range l.Items {
+			out = append(out, p.Name)
+		}
+		return out
+	}
+
+	t.Run("continues after the last item", func(t *testing.T) {
+		list := listAtFirst(t, "a", "c")
+		page := list(1, "")
+		require.Equal(t, []string{"b"}, names(page))
+		start, _, err := storage.DecodeContinue(page.Continue, "/pods/")
+		require.NoError(t, err)
+		require.Equal(t, "/pods/test-ns/b\x00", start)
+		page = list(1, page.Continue)
+		require.Equal(t, []string{"d"}, names(page))
+		require.Empty(t, page.Continue)
+	})
+}
+
 // Exact lists inside a batch use one connection each, so more of them at once
 // than the pool has connections still finish.
 func TestGroupCommitInteriorListsShareTheirConnection(t *testing.T) {

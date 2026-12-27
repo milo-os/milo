@@ -368,15 +368,17 @@ func (s *store) collect(ctx context.Context, src rowSource, q listQuery, res *li
 				res.items = append(res.items, obj)
 			}
 		}
-		if p.scannedTo != "" {
-			res.lastKey = p.scannedTo
-		}
 		if !p.hasMore {
 			return errs.err(s.groupResource)
 		}
 		if limit > 0 && int64(len(res.items)) >= limit {
 			res.hasMore = true
 			return errs.err(s.groupResource)
+		}
+		// The next page starts past every row this one read, including rows a
+		// batch's page leaves out.
+		if p.scannedTo != "" {
+			res.lastKey = p.scannedTo
 		}
 		start = res.lastKey + "\x00"
 		size = min(size*2, maxPageSize)
