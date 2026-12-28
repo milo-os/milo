@@ -1,0 +1,43 @@
+# A minimal stand-in for the network-services-operator Domain, which the test
+# environment does not install. Only the fields Milo reads are here. It has no
+# status subresource, so the test can set the Verified condition when it
+# creates the Domain. Milo serves CRDs installed at the root in every project.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: domains.networking.datumapis.com
+  annotations:
+    discovery.miloapis.com/parent-contexts: "Project"
+spec:
+  group: networking.datumapis.com
+  scope: Namespaced
+  names:
+    kind: Domain
+    listKind: DomainList
+    plural: domains
+    singular: domain
+  versions:
+    - name: v1alpha
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                domainName:
+                  type: string
+            status:
+              type: object
+              properties:
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string

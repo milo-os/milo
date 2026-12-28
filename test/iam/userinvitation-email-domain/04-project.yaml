@@ -1,0 +1,10 @@
+apiVersion: resourcemanager.miloapis.com/v1alpha1
+kind: Project
+metadata:
+  name: ui-ed-test-project
+  labels:
+    test.miloapis.com/scenario: "userinvitation-email-domain"
+spec:
+  ownerRef:
+    kind: Organization
+    name: ui-ed-test-org

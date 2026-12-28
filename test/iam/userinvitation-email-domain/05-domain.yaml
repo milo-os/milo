@@ -1,0 +1,11 @@
+apiVersion: networking.datumapis.com/v1alpha
+kind: Domain
+metadata:
+  name: ui-ed-test
+  namespace: default
+spec:
+  domainName: ui-ed-test.example.com
+status:
+  conditions:
+    - type: Verified
+      status: "True"

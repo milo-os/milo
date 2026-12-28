@@ -1,0 +1,346 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: userinvitation-email-domain
+spec:
+  description: |
+    End-to-end tests for email domain offers, which are the UserInvitations Milo
+    creates for people at an organization's verified email domain. They cover
+    GitHub issue #1142, where an expired invitation stopped someone from being
+    offered membership.
+
+    This test verifies:
+    - Someone with no invitation, or only an expired one, is offered membership
+    - Someone with a live invitation, or who declined one, is not
+    - Resending an expired invitation replaces the domain offer, and accepting
+      it grants the role the inviter chose
+    - A second direct invitation is still rejected as a duplicate
+    - Turning email domain joining off deletes pending offers only
+
+    The test environment has no network-services-operator, so the test installs a
+    minimal Domain CRD and creates a Domain that is already Verified. Proving
+    ownership of a domain is not covered here.
+
+    The controller manager must run with the EmailDomainJoining feature gate,
+    which the test environment turns on.
+
+  clusters:
+    org:
+      kubeconfig: kubeconfig-org
+    project:
+      kubeconfig: kubeconfig-project
+
+  steps:
+  - name: setup-organization-and-users
+    description: Create the organization and four users at its email domain
+    try:
+    - apply:
+        file: 01-domain-crd.yaml
+    - wait:
+        apiVersion: apiextensions.k8s.io/v1
+        kind: CustomResourceDefinition
+        name: domains.networking.datumapis.com
+        timeout: 30s
+        for:
+          condition:
+            name: Established
+            value: 'True'
+    - apply:
+        file: 02-organization.yaml
+    - wait:
+        apiVersion: v1
+        kind: Namespace
+        name: organization-ui-ed-test-org
+        timeout: 30s
+        for:
+          jsonPath:
+            path: '{.status.phase}'
+            value: Active
+    - apply:
+        file: 09-inviter-role.yaml
+    - apply:
+        file: 03-users.yaml
+    - wait:
+        apiVersion: iam.miloapis.com/v1alpha1
+        kind: User
+        selector: test.miloapis.com/scenario=userinvitation-email-domain
+        timeout: 60s
+        for:
+          condition:
+            name: Ready
+            value: 'True'
+
+  - name: create-project
+    description: Create the project that holds the organization's Domain
+    cluster: org
+    try:
+    - apply:
+        file: 04-project.yaml
+    - wait:
+        apiVersion: resourcemanager.miloapis.com/v1alpha1
+        kind: Project
+        name: ui-ed-test-project
+        timeout: 60s
+        for:
+          condition:
+            name: Ready
+            value: 'True'
+
+  - name: create-verified-domain
+    description: Create a Domain in the project that is already Verified
+    cluster: project
+    try:
+    - apply:
+        file: 05-domain.yaml
+
+  - name: create-earlier-invitations
+    description: |
+      Invite three of the users before email domain joining is turned on, leaving
+      one invitation live, one expired, and one declined and past its expiration
+      date. The fourth user has no invitation.
+    try:
+    - apply:
+        file: 06-live-invitation.yaml
+    - description: Create two invitations that expire shortly, and decline one of them
+      script:
+        timeout: 30s
+        content: |
+          set -eu
+          NS="organization-ui-ed-test-org"
+          # The webhook rejects an expirationDate in the past, so both
+          # invitations start live and expire during the test.
+          EXP_EPOCH=$(( $(date +%s) + 15 ))
+          if date -u -d "@$EXP_EPOCH" +%Y-%m-%dT%H:%M:%SZ >/dev/null 2>&1; then
+            EXPIRATION=$(date -u -d "@$EXP_EPOCH" +%Y-%m-%dT%H:%M:%SZ)
+          else
+            EXPIRATION=$(date -u -r "$EXP_EPOCH" +%Y-%m-%dT%H:%M:%SZ)
+          fi
+          for PERSON in expired declined; do
+            cat <<EOF | kubectl apply -f -
+          apiVersion: iam.miloapis.com/v1alpha1
+          kind: UserInvitation
+          metadata:
+            name: ui-ed-$PERSON-invite
+            namespace: $NS
+          spec:
+            organizationRef:
+              name: ui-ed-test-org
+            email: $PERSON@ui-ed-test.example.com
+            givenName: Invitee
+            familyName: User
+            roles:
+            - name: resourcemanager.miloapis.com-organization-viewer
+              namespace: milo-system
+            state: Pending
+            expirationDate: "$EXPIRATION"
+          EOF
+          done
+          kubectl patch userinvitation ui-ed-declined-invite -n "$NS" --type=merge \
+            -p '{"spec":{"state":"Declined"}}'
+    # Both invitations share an expiration date, so once this one is flagged
+    # Expired the declined one is past its date too.
+    - wait:
+        apiVersion: iam.miloapis.com/v1alpha1
+        kind: UserInvitation
+        name: ui-ed-expired-invite
+        namespace: organization-ui-ed-test-org
+        timeout: 60s
+        for:
+          condition:
+            name: Expired
+            value: 'True'
+
+  - name: turn-on-email-domain-joining
+    description: Turn on email domain joining with the viewer role
+    try:
+    - script:
+        timeout: 60s
+        content: |
+          set -eu
+          PATCH='{"spec":{"emailDomainJoining":{"domains":["ui-ed-test.example.com"],"roles":[{"name":"resourcemanager.miloapis.com-organization-viewer","namespace":"milo-system"}]}}}'
+          # The webhook reads projects from a cache, which can briefly lag
+          # behind the project becoming Ready.
+          for _ in $(seq 1 15); do
+            if OUT=$(kubectl patch organization ui-ed-test-org --type=merge -p "$PATCH" 2>&1); then
+              echo "$OUT"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "FAIL: could not turn on email domain joining: $OUT"
+          exit 1
+    - assert:
+        timeout: 60s
+        resource:
+          apiVersion: resourcemanager.miloapis.com/v1alpha1
+          kind: Organization
+          metadata:
+            name: ui-ed-test-org
+          status:
+            (conditions[?type == 'EmailDomainsVerified']):
+            - status: 'True'
+
+  - name: offers-reach-only-the-right-people
+    description: |
+      The user with no invitation and the user whose only invitation expired are
+      offered membership. The users with a live or declined invitation are not.
+    try:
+    - assert:
+        timeout: 60s
+        resource:
+          apiVersion: iam.miloapis.com/v1alpha1
+          kind: UserInvitation
+          metadata:
+            name: email-domain-ui-ed-new
+            namespace: organization-ui-ed-test-org
+            labels:
+              iam.miloapis.com/join-method: EmailDomain
+          spec:
+            email: new@ui-ed-test.example.com
+            state: Pending
+    - assert:
+        timeout: 60s
+        resource:
+          apiVersion: iam.miloapis.com/v1alpha1
+          kind: UserInvitation
+          metadata:
+            name: email-domain-ui-ed-expired
+            namespace: organization-ui-ed-test-org
+            labels:
+              iam.miloapis.com/join-method: EmailDomain
+          spec:
+            email: expired@ui-ed-test.example.com
+            state: Pending
+            roles:
+            - name: resourcemanager.miloapis.com-organization-viewer
+              namespace: milo-system
+    - description: Nobody else was offered membership, and earlier invitations are kept
+      script:
+        timeout: 30s
+        content: |
+          set -eu
+          # One reconcile creates every offer. Give it time to finish, so a
+          # wrong offer created last is not missed.
+          sleep 5
+          GOT=$(kubectl get userinvitations -n organization-ui-ed-test-org \
+            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort)
+          WANT=$(printf '%s\n' email-domain-ui-ed-expired email-domain-ui-ed-new \
+            ui-ed-declined-invite ui-ed-expired-invite ui-ed-live-invite | sort)
+          if [ "$GOT" != "$WANT" ]; then
+            printf 'FAIL: invitations are:\n%s\nwant:\n%s\n' "$GOT" "$WANT"
+            exit 1
+          fi
+          echo "PASS: only the new and expired users were offered membership"
+
+  - name: resent-invitation-replaces-offer
+    description: |
+      Resend the expired invitation the way clients do, by deleting it and
+      creating a new one. The new invitation is admitted despite the pending
+      offer, and the offer is deleted.
+    try:
+    - delete:
+        ref:
+          apiVersion: iam.miloapis.com/v1alpha1
+          kind: UserInvitation
+          name: ui-ed-expired-invite
+          namespace: organization-ui-ed-test-org
+    - apply:
+        file: 07-resent-invitation.yaml
+    - error:
+        timeout: 60s
+        resource:
+          apiVersion: iam.miloapis.com/v1alpha1
+          kind: UserInvitation
+          metadata:
+            name: email-domain-ui-ed-expired
+            namespace: organization-ui-ed-test-org
+    - wait:
+        apiVersion: iam.miloapis.com/v1alpha1
+        kind: UserInvitation
+        name: ui-ed-expired-resend
+        namespace: organization-ui-ed-test-org
+        timeout: 60s
+        for:
+          condition:
+            name: Pending
+            value: 'True'
+    - description: Another user's offer is not affected
+      assert:
+        resource:
+          apiVersion: iam.miloapis.com/v1alpha1
+          kind: UserInvitation
+          metadata:
+            name: email-domain-ui-ed-new
+            namespace: organization-ui-ed-test-org
+    - description: A second direct invitation is still a duplicate
+      apply:
+        file: 08-duplicate-invitation.yaml
+        expect:
+        - check:
+            ($error != null): true
+            (contains($error, 'Duplicate value')): true
+
+  - name: accepting-grants-the-chosen-role
+    description: |
+      Accepting the resent invitation grants the role the inviter chose,
+      not the viewer role from the domain offer.
+    try:
+    - script:
+        timeout: 30s
+        content: |
+          set -eu
+          kubectl patch userinvitation ui-ed-expired-resend -n organization-ui-ed-test-org \
+            --type=merge -p '{"spec":{"state":"Accepted"}}'
+    - assert:
+        timeout: 60s
+        resource:
+          apiVersion: resourcemanager.miloapis.com/v1alpha1
+          kind: OrganizationMembership
+          metadata:
+            name: member-ui-ed-expired
+            namespace: organization-ui-ed-test-org
+          spec:
+            userRef:
+              name: ui-ed-expired
+            (length(roles)): 1
+            roles:
+            - name: ui-ed-inviter-role
+              namespace: organization-ui-ed-test-org
+
+  - name: turning-off-deletes-pending-offers
+    description: |
+      Turning email domain joining off deletes the remaining pending offer and
+      leaves direct invitations alone.
+    try:
+    - script:
+        timeout: 30s
+        content: |
+          set -eu
+          kubectl patch organization ui-ed-test-org --type=merge \
+            -p '{"spec":{"emailDomainJoining":null}}'
+    - error:
+        timeout: 60s
+        resource:
+          apiVersion: iam.miloapis.com/v1alpha1
+          kind: UserInvitation
+          metadata:
+            name: email-domain-ui-ed-new
+            namespace: organization-ui-ed-test-org
+    - assert:
+        resource:
+          apiVersion: iam.miloapis.com/v1alpha1
+          kind: UserInvitation
+          metadata:
+            name: ui-ed-live-invite
+            namespace: organization-ui-ed-test-org
+          spec:
+            state: Pending
+    - assert:
+        resource:
+          apiVersion: iam.miloapis.com/v1alpha1
+          kind: UserInvitation
+          metadata:
+            name: ui-ed-declined-invite
+            namespace: organization-ui-ed-test-org
+          spec:
+            state: Declined

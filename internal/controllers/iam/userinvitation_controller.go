@@ -3,6 +3,7 @@ package iam
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -168,6 +169,18 @@ func (r *UserInvitationController) Reconcile(ctx context.Context, req ctrl.Reque
 	if err := r.updateUserInvitationInviteeStatus(ctx, ui); err != nil {
 		log.Error(err, "Failed to update UserInvitation invitee status")
 		return ctrl.Result{}, fmt.Errorf("failed to update UserInvitation invitee status: %w", err)
+	}
+
+	// Runs before acceptance is handled, so that an invitation accepted right
+	// away still removes the offer it replaces.
+	replaced, err := r.deleteReplacedEmailDomainOffers(ctx, ui)
+	if err != nil {
+		log.Error(err, "Failed to delete replaced email domain offers")
+		return ctrl.Result{}, fmt.Errorf("failed to delete replaced email domain offers: %w", err)
+	}
+	if replaced {
+		log.Info("Email domain offer was replaced by a direct invitation, stopping reconciliation")
+		return ctrl.Result{}, nil
 	}
 
 	// Honor an accepted invitation, but only while it is still live. The
@@ -341,6 +354,48 @@ func (r *UserInvitationController) Reconcile(ctx context.Context, req ctrl.Reque
 	log.Info("UserInvitation reconciled", "userInvitation", ui.GetName())
 
 	return requeueAtExpiry(ui), nil
+}
+
+// deleteReplacedEmailDomainOffers deletes the pending email domain offers that a
+// live direct invitation to the same person and organization replaces, so the
+// person is left with the roles the inviter chose. It reports whether ui was
+// one of those offers.
+//
+// It runs for offers as well as direct invitations because the two can be
+// created at the same moment, in either order.
+func (r *UserInvitationController) deleteReplacedEmailDomainOffers(ctx context.Context, ui *iamv1alpha1.UserInvitation) (bool, error) {
+	var invitations iamv1alpha1.UserInvitationList
+	if err := r.Client.List(ctx, &invitations,
+		client.InNamespace(ui.Namespace),
+		client.MatchingFields{userEmailIndexKey: strings.ToLower(ui.Spec.Email)},
+	); err != nil {
+		return false, fmt.Errorf("failed to list UserInvitations by email: %w", err)
+	}
+
+	if !slices.ContainsFunc(invitations.Items, func(other iamv1alpha1.UserInvitation) bool {
+		return !isEmailDomainOffer(&other) && other.DeletionTimestamp == nil &&
+			!isUserInvitationDeclined(&other) && !isUserInvitationExpired(&other)
+	}) {
+		return false, nil
+	}
+
+	replaced := false
+	for i := range invitations.Items {
+		offer := &invitations.Items[i]
+		if !isEmailDomainOffer(offer) || offer.DeletionTimestamp != nil || offer.Spec.State != iamv1alpha1.UserInvitationStatePending {
+			continue
+		}
+		// The precondition keeps an offer that was accepted since it was read.
+		if err := r.Client.Delete(ctx, offer, client.Preconditions{
+			UID:             &offer.UID,
+			ResourceVersion: &offer.ResourceVersion,
+		}); err != nil && !errors.IsNotFound(err) {
+			return false, fmt.Errorf("failed to delete email domain offer %q: %w", offer.Name, err)
+		}
+		logf.FromContext(ctx).Info("Deleted email domain offer replaced by a direct invitation", "userInvitation", offer.Name)
+		replaced = replaced || offer.Name == ui.Name
+	}
+	return replaced, nil
 }
 
 // requeueAtExpiry brings an open invitation back to the controller just after

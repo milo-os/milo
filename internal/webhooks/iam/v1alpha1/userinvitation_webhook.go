@@ -181,6 +181,8 @@ func (v *UserInvitationValidator) ValidateCreate(ctx context.Context, ui *iamv1a
 	// Ensure there is no live, pending UserInvitation for the same email and organization.
 	// Terminal invitations (declined, expired, or accepted-but-stale) do not block a
 	// fresh invite: re-inviting someone whose invitation lapsed is ordinary onboarding.
+	// Neither does a pending email domain offer block a direct invitation, which
+	// replaces the offer: the UserInvitation controller deletes it.
 	var existing iamv1alpha1.UserInvitationList
 	if err := v.client.List(ctx, &existing,
 		client.MatchingFields{userInvitationCompositeKey: buildUserInvitationCompositeKey(*ui)}); err != nil {
@@ -188,6 +190,9 @@ func (v *UserInvitationValidator) ValidateCreate(ctx context.Context, ui *iamv1a
 		return nil, errors.NewInternalError(fmt.Errorf("failed to list existing UserInvitations: %w", err))
 	}
 	for i := range existing.Items {
+		if isEmailDomainOffer(&existing.Items[i]) && !isEmailDomainOffer(ui) {
+			continue
+		}
 		if existing.Items[i].Spec.State == iamv1alpha1.UserInvitationStatePending && !existing.Items[i].IsExpired() {
 			errs = append(errs, field.Duplicate(
 				field.NewPath("spec").Child("organizationRef"),

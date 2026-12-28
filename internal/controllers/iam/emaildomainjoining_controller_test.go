@@ -200,6 +200,93 @@ func TestEmailDomainJoiningController_OffersVerifiedDomain(t *testing.T) {
 	}
 }
 
+func TestEmailDomainJoiningController_ExistingInvitation(t *testing.T) {
+	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.EmailDomainJoining, true)
+
+	past := &metav1.Time{Time: time.Now().Add(-time.Hour)}
+	future := &metav1.Time{Time: time.Now().Add(time.Hour)}
+	invitation := func(name string, state iamv1alpha1.UserInvitationStateType, expiry *metav1.Time) *iamv1alpha1.UserInvitation {
+		return &iamv1alpha1.UserInvitation{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: domainJoiningOrgNamespace},
+			Spec: iamv1alpha1.UserInvitationSpec{
+				OrganizationRef: resourcemanagerv1alpha1.OrganizationReference{Name: "acme"},
+				Email:           "Jane@example.com",
+				State:           state,
+				ExpirationDate:  expiry,
+			},
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		invitations []*iamv1alpha1.UserInvitation
+		wantOffer   bool
+	}{
+		"expired pending": {
+			invitations: []*iamv1alpha1.UserInvitation{invitation("a", iamv1alpha1.UserInvitationStatePending, past)},
+			wantOffer:   true,
+		},
+		"accepted after expiring, without a membership": {
+			invitations: []*iamv1alpha1.UserInvitation{invitation("a", iamv1alpha1.UserInvitationStateAccepted, past)},
+			wantOffer:   true,
+		},
+		"live pending": {
+			invitations: []*iamv1alpha1.UserInvitation{invitation("a", iamv1alpha1.UserInvitationStatePending, future)},
+		},
+		"pending without an expiration date": {
+			invitations: []*iamv1alpha1.UserInvitation{invitation("a", iamv1alpha1.UserInvitationStatePending, nil)},
+		},
+		"accepted and not yet processed": {
+			invitations: []*iamv1alpha1.UserInvitation{invitation("a", iamv1alpha1.UserInvitationStateAccepted, future)},
+		},
+		"declined": {
+			invitations: []*iamv1alpha1.UserInvitation{invitation("a", iamv1alpha1.UserInvitationStateDeclined, future)},
+		},
+		"declined, past its expiration date": {
+			invitations: []*iamv1alpha1.UserInvitation{invitation("a", iamv1alpha1.UserInvitationStateDeclined, past)},
+		},
+		"expired and live pending": {
+			invitations: []*iamv1alpha1.UserInvitation{
+				invitation("a", iamv1alpha1.UserInvitationStatePending, future),
+				invitation("b", iamv1alpha1.UserInvitationStatePending, past),
+			},
+		},
+		"declined and expired": {
+			invitations: []*iamv1alpha1.UserInvitation{
+				invitation("a", iamv1alpha1.UserInvitationStateDeclined, past),
+				invitation("b", iamv1alpha1.UserInvitationStatePending, past),
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			objs := []client.Object{
+				domainJoiningOrg("example.com"),
+				domainJoiningProject(),
+				domainJoiningUser("jane", "jane@example.com"),
+			}
+			for _, ui := range tc.invitations {
+				objs = append(objs, ui)
+			}
+			r, c := newDomainJoiningTestController(t, []string{"example.com"}, nil, objs...)
+
+			// The second reconcile must not change the outcome of the first.
+			for range 2 {
+				if _, err := reconcileDomainJoining(t, r); err != nil {
+					t.Fatalf("reconcile: %v", err)
+				}
+				invitations := listOffers(t, c)
+				if _, got := invitations["email-domain-jane"]; got != tc.wantOffer {
+					t.Fatalf("offered = %v, want %v", got, tc.wantOffer)
+				}
+				for _, ui := range tc.invitations {
+					if _, ok := invitations[ui.Name]; !ok {
+						t.Errorf("existing invitation %q was deleted", ui.Name)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestEmailDomainJoiningController_UnverifiedDomain(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.EmailDomainJoining, true)
 
