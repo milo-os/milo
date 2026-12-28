@@ -209,55 +209,63 @@ func TestGroupCommitExactListInsideBatch(t *testing.T) {
 	require.Equal(t, "[b=]", names(list(revs[0], 1, page.Continue)))
 }
 
-// A page at a revision inside a batch skips the keys the batch creates later
-// and continues after its last item.
+// Pages at a revision inside a batch skip the keys the batch creates later and
+// continue after their last item.
 func TestGroupCommitExactListPagesSkipLaterCreates(t *testing.T) {
-	// listAtFirst commits a batch that updates b and creates created, and
-	// returns a list at the batch's first revision, which has only b and d.
-	listAtFirst := func(t *testing.T, created ...string) func(limit int64, continueToken string) *example.PodList {
-		ctx, s := testSetup(t)
-		b := createPod(ctx, t, s, "b")
-		createPod(ctx, t, s, "d")
-		b.Annotations = map[string]string{"v": "new"}
-		writes := []podWrite{{pod: b}}
-		for _, name := range created {
-			writes = append(writes, podWrite{pod: newPod(name)})
-		}
-		revs := commitPodBatch(ctx, t, s, writes...)
-		first, _ := s.b.revTS.get(s.project, parseRV(t, revs[0]))
-		last, _ := s.b.revTS.get(s.project, parseRV(t, revs[len(revs)-1]))
-		require.Equal(t, first, last, "revisions %v did not commit in one batch", revs)
-		return func(limit int64, continueToken string) *example.PodList {
-			t.Helper()
-			opts := storage.ListOptions{Predicate: storage.Everything, Recursive: true}
-			opts.Predicate.Limit, opts.Predicate.Continue = limit, continueToken
-			if continueToken == "" {
-				opts.ResourceVersion, opts.ResourceVersionMatch = revs[0], metav1.ResourceVersionMatchExact
+	type page struct {
+		items []string
+		// continuesAfter is the key the page's continue token starts after,
+		// or empty for the last page.
+		continuesAfter string
+		remaining      int64
+	}
+	for _, c := range []struct {
+		name string
+		// The list is at the batch's first revision, which updates b. The
+		// batch then creates these pods. b and d exist at that revision.
+		created []string
+		limit   int64
+		pages   []page
+	}{
+		{name: "created between", created: []string{"a", "c"}, limit: 1, pages: []page{{[]string{"b"}, "b", 1}, {items: []string{"d"}}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, s := testSetup(t)
+			b := createPod(ctx, t, s, "b")
+			createPod(ctx, t, s, "d")
+			b.Annotations = map[string]string{"v": "new"}
+			writes := []podWrite{{pod: b}}
+			for _, name := range c.created {
+				writes = append(writes, podWrite{pod: newPod(name)})
 			}
-			out := &example.PodList{}
-			require.NoError(t, s.GetList(ctx, "/pods/", opts, out))
-			return out
-		}
-	}
-	names := func(l *example.PodList) []string {
-		var out []string
-		for _, p := range l.Items {
-			out = append(out, p.Name)
-		}
-		return out
-	}
+			revs := commitPodBatch(ctx, t, s, writes...)
+			firstTS, _ := s.b.revTS.get(s.project, parseRV(t, revs[0]))
+			lastTS, _ := s.b.revTS.get(s.project, parseRV(t, revs[len(revs)-1]))
+			require.Equal(t, firstTS, lastTS, "revisions %v did not commit in one batch", revs)
 
-	t.Run("continues after the last item", func(t *testing.T) {
-		list := listAtFirst(t, "a", "c")
-		page := list(1, "")
-		require.Equal(t, []string{"b"}, names(page))
-		start, _, err := storage.DecodeContinue(page.Continue, "/pods/")
-		require.NoError(t, err)
-		require.Equal(t, "/pods/test-ns/b\x00", start)
-		page = list(1, page.Continue)
-		require.Equal(t, []string{"d"}, names(page))
-		require.Empty(t, page.Continue)
-	})
+			opts := storage.ListOptions{Predicate: storage.Everything, Recursive: true, ResourceVersion: revs[0], ResourceVersionMatch: metav1.ResourceVersionMatchExact}
+			opts.Predicate.Limit = c.limit
+			for i, want := range c.pages {
+				out := &example.PodList{}
+				require.NoError(t, s.GetList(ctx, "/pods/", opts, out))
+				var items []string
+				for _, p := range out.Items {
+					items = append(items, p.Name)
+				}
+				require.Equal(t, want.items, items, "page %d", i+1)
+				if want.continuesAfter == "" {
+					require.Empty(t, out.Continue, "page %d is the last", i+1)
+					require.Nil(t, out.RemainingItemCount, "page %d", i+1)
+					continue
+				}
+				start, _, err := storage.DecodeContinue(out.Continue, "/pods/")
+				require.NoError(t, err, "page %d", i+1)
+				require.Equal(t, "/pods/test-ns/"+want.continuesAfter+"\x00", start, "page %d", i+1)
+				require.Equal(t, want.remaining, *out.RemainingItemCount, "page %d", i+1)
+				opts.ResourceVersion, opts.ResourceVersionMatch, opts.Predicate.Continue = "", "", out.Continue
+			}
+		})
+	}
 }
 
 // Exact lists inside a batch use one connection each, so more of them at once
