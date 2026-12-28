@@ -1,0 +1,12 @@
+# The role an inviter chooses in a direct invitation. It differs from the role
+# in the domain offer, so the test can tell which one a member was granted. The
+# test environment installs only the organization viewer role.
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: ui-ed-inviter-role
+  namespace: organization-ui-ed-test-org
+  labels:
+    test.miloapis.com/scenario: "userinvitation-email-domain"
+spec:
+  launchStage: Stable

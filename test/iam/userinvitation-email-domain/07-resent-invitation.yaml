@@ -1,0 +1,19 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: UserInvitation
+metadata:
+  name: ui-ed-expired-resend
+  namespace: organization-ui-ed-test-org
+  labels:
+    test.miloapis.com/scenario: "userinvitation-email-domain"
+  annotations:
+    iam.miloapis.com/resent-from: ui-ed-expired-invite
+spec:
+  organizationRef:
+    name: ui-ed-test-org
+  email: expired@ui-ed-test.example.com
+  givenName: Invitee
+  familyName: User
+  roles:
+    - name: ui-ed-inviter-role
+      namespace: organization-ui-ed-test-org
+  state: Pending

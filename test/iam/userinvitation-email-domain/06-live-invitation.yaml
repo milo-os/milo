@@ -1,0 +1,17 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: UserInvitation
+metadata:
+  name: ui-ed-live-invite
+  namespace: organization-ui-ed-test-org
+  labels:
+    test.miloapis.com/scenario: "userinvitation-email-domain"
+spec:
+  organizationRef:
+    name: ui-ed-test-org
+  email: live@ui-ed-test.example.com
+  givenName: Invitee
+  familyName: User
+  roles:
+    - name: resourcemanager.miloapis.com-organization-viewer
+      namespace: milo-system
+  state: Pending

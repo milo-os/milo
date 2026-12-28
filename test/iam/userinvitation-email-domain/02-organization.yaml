@@ -1,0 +1,10 @@
+apiVersion: resourcemanager.miloapis.com/v1alpha1
+kind: Organization
+metadata:
+  name: ui-ed-test-org
+  labels:
+    test.miloapis.com/scenario: "userinvitation-email-domain"
+  annotations:
+    kubernetes.io/display-name: "Email Domain Offer Test Organization"
+spec:
+  type: Standard

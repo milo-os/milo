@@ -1,0 +1,43 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: User
+metadata:
+  name: ui-ed-new
+  labels:
+    test.miloapis.com/scenario: "userinvitation-email-domain"
+spec:
+  email: new@ui-ed-test.example.com
+  givenName: Invitee
+  familyName: User
+---
+apiVersion: iam.miloapis.com/v1alpha1
+kind: User
+metadata:
+  name: ui-ed-expired
+  labels:
+    test.miloapis.com/scenario: "userinvitation-email-domain"
+spec:
+  email: expired@ui-ed-test.example.com
+  givenName: Invitee
+  familyName: User
+---
+apiVersion: iam.miloapis.com/v1alpha1
+kind: User
+metadata:
+  name: ui-ed-declined
+  labels:
+    test.miloapis.com/scenario: "userinvitation-email-domain"
+spec:
+  email: declined@ui-ed-test.example.com
+  givenName: Invitee
+  familyName: User
+---
+apiVersion: iam.miloapis.com/v1alpha1
+kind: User
+metadata:
+  name: ui-ed-live
+  labels:
+    test.miloapis.com/scenario: "userinvitation-email-domain"
+spec:
+  email: live@ui-ed-test.example.com
+  givenName: Invitee
+  familyName: User
