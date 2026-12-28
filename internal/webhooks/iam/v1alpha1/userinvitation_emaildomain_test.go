@@ -122,6 +122,74 @@ func TestUserInvitationValidator_EmailDomainOfferCreate(t *testing.T) {
 	}
 }
 
+func TestUserInvitationValidator_EmailDomainOfferDuplicates(t *testing.T) {
+	scheme := runtime.NewScheme()
+	_ = iamv1alpha1.AddToScheme(scheme)
+	_ = resourcemanagerv1alpha1.AddToScheme(scheme)
+
+	offer := func(name string) *iamv1alpha1.UserInvitation {
+		ui := emailDomainOffer(iamv1alpha1.UserInvitationStatePending)
+		ui.Name = name
+		return ui
+	}
+	direct := func(name string) *iamv1alpha1.UserInvitation {
+		ui := offer(name)
+		ui.Labels = nil
+		return ui
+	}
+
+	for name, tc := range map[string]struct {
+		existing      []client.Object
+		invitation    *iamv1alpha1.UserInvitation
+		wantDuplicate bool
+	}{
+		"a direct invitation replaces a pending offer": {
+			existing:   []client.Object{offer("offer")},
+			invitation: direct("new"),
+		},
+		"a direct invitation still can't duplicate another": {
+			existing:      []client.Object{offer("offer"), direct("direct")},
+			invitation:    direct("new"),
+			wantDuplicate: true,
+		},
+		"an offer can't duplicate a direct invitation": {
+			existing:      []client.Object{direct("direct")},
+			invitation:    offer("new"),
+			wantDuplicate: true,
+		},
+		"an offer can't duplicate another offer": {
+			existing:      []client.Object{offer("offer")},
+			invitation:    offer("new"),
+			wantDuplicate: true,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(tc.existing...).
+				WithIndex(&iamv1alpha1.UserInvitation{}, userInvitationCompositeKey, func(raw client.Object) []string {
+					return []string{buildUserInvitationCompositeKey(*raw.(*iamv1alpha1.UserInvitation))}
+				}).
+				WithIndex(&iamv1alpha1.User{}, userEmailKey, func(raw client.Object) []string {
+					return []string{raw.(*iamv1alpha1.User).Spec.Email}
+				}).
+				Build()
+			ctx := admission.NewContextWithRequest(context.Background(), admission.Request{
+				AdmissionRequest: admissionv1.AdmissionRequest{
+					Namespace: "organization-acme",
+					UserInfo:  authenticationv1.UserInfo{Username: "requester", Groups: []string{systemMastersGroup}},
+				},
+			})
+
+			_, err := (&UserInvitationValidator{client: c}).ValidateCreate(ctx, tc.invitation)
+			if tc.wantDuplicate {
+				assert.ErrorContains(t, err, "Duplicate value")
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestUserInvitationValidator_EmailDomainOfferUpdate(t *testing.T) {
 	stripped := emailDomainOffer(iamv1alpha1.UserInvitationStateAccepted)
 	stripped.Labels = nil
