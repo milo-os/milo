@@ -15,6 +15,8 @@ import (
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apiserver/pkg/apis/example"
 	"k8s.io/apiserver/pkg/storage"
@@ -210,7 +212,8 @@ func TestGroupCommitExactListInsideBatch(t *testing.T) {
 }
 
 // Pages at a revision inside a batch skip the keys the batch creates later and
-// continue after their last item.
+// keep the ones it changes later: each continues after its last item, and only
+// while keys remain at its revision, whether or not they match the filter.
 func TestGroupCommitExactListPagesSkipLaterCreates(t *testing.T) {
 	type page struct {
 		items []string
@@ -221,22 +224,54 @@ func TestGroupCommitExactListPagesSkipLaterCreates(t *testing.T) {
 	}
 	for _, c := range []struct {
 		name string
-		// The list is at the batch's first revision, which updates b. The
-		// batch then creates these pods. b and d exist at that revision.
-		created []string
-		limit   int64
-		pages   []page
+		// The list is at the batch's first revision, which updates atRev, or
+		// b. The batch then creates, updates and deletes the other pods. b, d,
+		// atRev and the updated and deleted pods exist at that revision; the
+		// gone pods are deleted before the batch.
+		atRev                           string
+		gone, created, updated, deleted []string
+		limit                           int64
+		// rejected is a pod the list's filter leaves out. A filtered list's
+		// pages carry no remaining count.
+		rejected string
+		pages    []page
 	}{
 		{name: "created between", created: []string{"a", "c"}, limit: 1, pages: []page{{[]string{"b"}, "b", 1}, {items: []string{"d"}}}},
+		{name: "created after", created: []string{"e", "f"}, limit: 1, pages: []page{{[]string{"b"}, "b", 1}, {items: []string{"d"}}}},
+		{name: "created after, one page", created: []string{"e", "f"}, limit: 2, pages: []page{{items: []string{"b", "d"}}}},
+		// d exists at the revision but doesn't match, so the first page
+		// continues anyway, as etcd's does.
+		{name: "created after, filtered", created: []string{"e", "f"}, limit: 1, rejected: "d", pages: []page{{items: []string{"b"}, continuesAfter: "b"}, {}}},
+		{name: "deleted before", gone: []string{"g"}, created: []string{"e"}, limit: 2, pages: []page{{items: []string{"b", "d"}}}},
+		{name: "written at the revision after the page", atRev: "f", created: []string{"e"}, limit: 2, pages: []page{{[]string{"b", "d"}, "d", 1}, {items: []string{"f"}}}},
+		{name: "updated after", updated: []string{"f"}, limit: 2, pages: []page{{[]string{"b", "d"}, "d", 1}, {items: []string{"f"}}}},
+		{name: "updated at the end of the page", updated: []string{"f"}, created: []string{"g"}, limit: 3, pages: []page{{items: []string{"b", "d", "f"}}}},
+		{name: "deleted after", deleted: []string{"f"}, limit: 2, pages: []page{{[]string{"b", "d"}, "d", 1}, {items: []string{"f"}}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			ctx, s := testSetup(t)
 			b := createPod(ctx, t, s, "b")
 			createPod(ctx, t, s, "d")
-			b.Annotations = map[string]string{"v": "new"}
-			writes := []podWrite{{pod: b}}
+			for _, name := range c.gone {
+				gone := createPod(ctx, t, s, name)
+				require.NoError(t, s.Delete(ctx, "/pods/test-ns/"+name, &example.Pod{}, nil, storage.ValidateAllObjectFunc, gone, storage.DeleteOptions{}))
+			}
+			first := b
+			if c.atRev != "" {
+				first = createPod(ctx, t, s, c.atRev)
+			}
+			first.Annotations = map[string]string{"v": "new"}
+			writes := []podWrite{{pod: first}}
 			for _, name := range c.created {
 				writes = append(writes, podWrite{pod: newPod(name)})
+			}
+			for _, name := range c.updated {
+				pod := createPod(ctx, t, s, name)
+				pod.Annotations = map[string]string{"v": "new"}
+				writes = append(writes, podWrite{pod: pod})
+			}
+			for _, name := range c.deleted {
+				writes = append(writes, podWrite{pod: createPod(ctx, t, s, name), deleted: true})
 			}
 			revs := commitPodBatch(ctx, t, s, writes...)
 			firstTS, _ := s.b.revTS.get(s.project, parseRV(t, revs[0]))
@@ -244,6 +279,9 @@ func TestGroupCommitExactListPagesSkipLaterCreates(t *testing.T) {
 			require.Equal(t, firstTS, lastTS, "revisions %v did not commit in one batch", revs)
 
 			opts := storage.ListOptions{Predicate: storage.Everything, Recursive: true, ResourceVersion: revs[0], ResourceVersionMatch: metav1.ResourceVersionMatchExact}
+			if c.rejected != "" {
+				opts.Predicate = storage.SelectionPredicate{Label: labels.Everything(), Field: fields.OneTermNotEqualSelector("metadata.name", c.rejected), GetAttrs: storage.DefaultNamespaceScopedAttr}
+			}
 			opts.Predicate.Limit = c.limit
 			for i, want := range c.pages {
 				out := &example.PodList{}
@@ -261,7 +299,11 @@ func TestGroupCommitExactListPagesSkipLaterCreates(t *testing.T) {
 				start, _, err := storage.DecodeContinue(out.Continue, "/pods/")
 				require.NoError(t, err, "page %d", i+1)
 				require.Equal(t, "/pods/test-ns/"+want.continuesAfter+"\x00", start, "page %d", i+1)
-				require.Equal(t, want.remaining, *out.RemainingItemCount, "page %d", i+1)
+				if c.rejected != "" {
+					require.Nil(t, out.RemainingItemCount, "page %d", i+1)
+				} else {
+					require.Equal(t, want.remaining, *out.RemainingItemCount, "page %d", i+1)
+				}
 				opts.ResourceVersion, opts.ResourceVersionMatch, opts.Predicate.Continue = "", "", out.Continue
 			}
 		})
