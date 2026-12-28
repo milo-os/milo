@@ -368,15 +368,17 @@ func (s *store) collect(ctx context.Context, src rowSource, q listQuery, res *li
 				res.items = append(res.items, obj)
 			}
 		}
-		if p.scannedTo != "" {
-			res.lastKey = p.scannedTo
-		}
 		if !p.hasMore {
 			return errs.err(s.groupResource)
 		}
 		if limit > 0 && int64(len(res.items)) >= limit {
 			res.hasMore = true
 			return errs.err(s.groupResource)
+		}
+		// The next page starts past every row this one read, including rows a
+		// batch's page leaves out.
+		if p.scannedTo != "" {
+			res.lastKey = p.scannedTo
 		}
 		start = res.lastKey + "\x00"
 		size = min(size*2, maxPageSize)
@@ -561,7 +563,24 @@ func (b batchRows) page(ctx context.Context, start string, size int64) (rowPage,
 		rows = append(rows, r)
 	}
 	p.rows = rows
-	return p, nil
+	if p.hasMore {
+		// The rows past the page may all be ones the batch created after rev.
+		p.hasMore, err = b.existsAfter(ctx, p.scannedTo)
+	}
+	return p, err
+}
+
+// existsAfter reports whether a key after key exists at rev.
+func (b batchRows) existsAfter(ctx context.Context, key string) (bool, error) {
+	for k := range b.liveBefore {
+		if k > key {
+			return true, nil
+		}
+	}
+	var exists bool
+	err := b.q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM objects WHERE project = $1 AND key > $2 AND key < $3 AND NOT deleted AND rv <= $4)`,
+		b.project, key, b.end, b.rev).Scan(&exists)
+	return exists, err
 }
 
 func (b batchRows) count(ctx context.Context, start string) (int64, error) {
