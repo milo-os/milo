@@ -59,10 +59,11 @@ const (
 // in the EmailDomainsVerified condition, and removes pending offers for
 // domains that are no longer listed or verified.
 //
-// Nobody is offered membership twice: a person who already has any
-// invitation to the organization, including a declined one, or who is already
-// a member, is skipped. Someone who leaves or is removed has no invitation
-// left, so they are offered membership again.
+// Nobody is offered membership twice: a person who already has a live or
+// declined invitation to the organization, or who is already a member, is
+// skipped. An expired invitation can't be accepted, so it doesn't count.
+// Someone who leaves or is removed has no invitation left, so they are offered
+// membership again.
 type EmailDomainJoiningController struct {
 	Client   client.Client
 	Verifier *emaildomain.Verifier
@@ -123,7 +124,9 @@ func (r *EmailDomainJoiningController) Reconcile(ctx context.Context, req ctrl.R
 			log.Info("Deleted email domain offer", "userInvitation", ui.Name, "domain", ui.Labels[emaildomain.EmailDomainLabel])
 			continue
 		}
-		invited[strings.ToLower(ui.Spec.Email)] = true
+		if blocksEmailDomainOffer(ui) {
+			invited[strings.ToLower(ui.Spec.Email)] = true
+		}
 	}
 
 	if len(usable) > 0 {
@@ -158,6 +161,15 @@ func (r *EmailDomainJoiningController) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, nil
 	}
 	return ctrl.Result{RequeueAfter: wait.Jitter(r.recheckInterval(), emailDomainRecheckJitter)}, nil
+}
+
+// blocksEmailDomainOffer reports whether an existing invitation stops its
+// invitee from being offered membership. A declined invitation always does,
+// even past its expiration date, because the person already said no. Any other
+// invitation stops counting once it expires, since it can no longer grant
+// membership.
+func blocksEmailDomainOffer(ui *iamv1alpha1.UserInvitation) bool {
+	return isUserInvitationDeclined(ui) || !ui.IsExpired()
 }
 
 // reconcileCondition checks the organization's Domains, records the result in
