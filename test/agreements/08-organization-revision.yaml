@@ -1,0 +1,23 @@
+# Lists only Organization, so organizations owe it and users don't.
+apiVersion: agreements.miloapis.com/v1alpha1
+kind: DocumentRevision
+metadata:
+  name: e2e-org-terms-v1-0-0
+spec:
+  documentRef:
+    name: e2e-org-terms
+  version: v1.0.0
+  effectiveDate: "2025-01-01T00:00:00Z"
+  changesSummary: First version.
+  content:
+    format: Markdown
+    data: |
+      # E2E Organization Terms
+
+      Version 1.
+  expectedSubjectKinds:
+    - apiGroup: resourcemanager.miloapis.com
+      kind: Organization
+  expectedAccepterKinds:
+    - apiGroup: iam.miloapis.com
+      kind: User

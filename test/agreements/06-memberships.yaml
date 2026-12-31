@@ -1,0 +1,26 @@
+# test-user owns this organization.
+apiVersion: resourcemanager.miloapis.com/v1alpha1
+kind: OrganizationMembership
+metadata:
+  name: agreements-e2e-owner
+  namespace: organization-agreements-e2e-owned
+spec:
+  organizationRef:
+    name: agreements-e2e-owned
+  userRef:
+    name: test-user
+  roles:
+    - name: resourcemanager.miloapis.com-organizationowner
+      namespace: milo-system
+---
+# test-user belongs to this organization but holds no role on it.
+apiVersion: resourcemanager.miloapis.com/v1alpha1
+kind: OrganizationMembership
+metadata:
+  name: agreements-e2e-member
+  namespace: organization-agreements-e2e-joined
+spec:
+  organizationRef:
+    name: agreements-e2e-joined
+  userRef:
+    name: test-user

@@ -22,7 +22,16 @@ spec:
       - reading the document and its revision in the user context;
       - refusing a duplicate acceptance, an outdated revision, an acceptance
         for another user, a wrong name, a wrong content hash, and a document
-        that sets appliesTo.
+        that sets appliesTo;
+      - refusing a misnamed revision, generateName, a version that isn't
+        v<major>.<minor>.<patch>, a second publish of one version, and a
+        revision delete;
+      - TermsAccepted on organizations: False once a document lists
+        Organization, True once an owner accepts, with a member who isn't an
+        owner and a user who isn't a member refused, and a platform-context
+        caller exempt from the owner check;
+      - TermsAccepted leaving the other conditions of users and organizations
+        in place.
 
     Revisions and acceptances can never be deleted, so the test deletes
     nothing (skipDelete). CI runs this suite alone, in the agreements
@@ -42,10 +51,20 @@ spec:
 
   steps:
     - name: setup
-      description: A second user, and RBAC letting test-user read documents and create acceptances.
+      description: A second user, three organizations, the owner role, and RBAC letting test-user read documents and create acceptances.
       try:
         - apply:
             file: 01-setup.yaml
+        - script:
+            timeout: 30s
+            content: |
+              set -e
+              # A condition no controller sets, so one that TermsAccepted
+              # writes removed would stay missing. The user controller would
+              # put Ready back.
+              kubectl --kubeconfig=kubeconfig-root patch users.iam.miloapis.com test-user \
+                --subresource=status --type=merge \
+                -p '{"status":{"conditions":[{"type":"E2EMarker","status":"True","reason":"SetByTest","message":"Set by the agreements test","lastTransitionTime":"2025-01-01T00:00:00Z"}]}}'
 
     - name: publish
       description: Staff publish a required document and its first revision in the platform context.
@@ -76,6 +95,60 @@ spec:
                   name: e2e-terms-v1-0-0
                   version: v1.0.0
 
+    - name: refuse-bad-revisions
+      description: |
+        The CRD and the webhooks refuse a misnamed revision, generateName, a
+        malformed version, a second publish of one version, and a delete.
+      try:
+        - script:
+            timeout: 60s
+            content: |
+              set -e
+              K="kubectl --kubeconfig=kubeconfig-root"
+              FILE=$(mktemp)
+              # revision <name or generateName line> <version>: a revision of e2e-terms
+              revision() {
+                cat <<YAML
+              apiVersion: agreements.miloapis.com/v1alpha1
+              kind: DocumentRevision
+              metadata:
+                $1
+              spec:
+                documentRef: {name: e2e-terms}
+                version: "$2"
+                effectiveDate: "2025-01-01T00:00:00Z"
+                content: {format: Markdown, data: "Never stored."}
+                expectedSubjectKinds: [{apiGroup: iam.miloapis.com, kind: User}]
+                expectedAccepterKinds: [{apiGroup: iam.miloapis.com, kind: User}]
+              YAML
+              }
+              # refused <message substring> <what> <kubectl args...>
+              refused() {
+                msg=$1; what=$2; shift 2
+                if OUT=$($K "$@" 2>&1); then echo "FAIL: $what was allowed"; exit 1; fi
+                echo "$OUT" | grep -qF -- "$msg" || { echo "FAIL: $what: response lacks \"$msg\": $OUT"; exit 1; }
+                echo "ok: $what refused"
+              }
+
+              revision "name: e2e-terms-latest" v9.0.0 > "$FILE"
+              refused "metadata.name must be" "a misnamed revision" create -f "$FILE"
+              revision "generateName: e2e-terms-" v9.0.0 > "$FILE"
+              refused "metadata.name must be" "generateName" create -f "$FILE"
+
+              # Each of these names is valid, so the version pattern is what refuses them.
+              for v in v9.0.0-rc.1 v9.0.0+build v09.0.0; do
+                revision "name: e2e-terms-v9-0-0" "$v" > "$FILE"
+                refused "spec.version in body should match" "version $v" create -f "$FILE"
+              done
+
+              refused "must be higher than v1.0.0" "a second publish of v1.0.0" create -f 03-revision-v1.yaml
+              refused "revisions are permanent records" "deleting a revision" \
+                delete documentrevisions.agreements.miloapis.com e2e-terms-v1-0-0
+
+              NAMES=$($K get documentrevisions.agreements.miloapis.com -o jsonpath='{.items[*].metadata.name}')
+              [ "$NAMES" = "e2e-terms-v1-0-0" ] || { echo "FAIL: stored revisions are \"$NAMES\", want only e2e-terms-v1-0-0"; exit 1; }
+              echo "PASS: bad revisions refused"
+
     - name: terms-pending
       description: test-user owes the new document, so TermsAccepted is False.
       try:
@@ -90,6 +163,9 @@ spec:
                 (conditions[?type == 'TermsAccepted']):
                   - status: "False"
                     reason: AcceptancePending
+                (conditions[?type == 'E2EMarker']):
+                  - status: "True"
+                    reason: SetByTest
 
     - name: read-from-user-context
       description: test-user reads the document and its revision in its own user context.
@@ -216,6 +292,9 @@ spec:
                 (conditions[?type == 'TermsAccepted']):
                   - status: "True"
                     reason: AllAccepted
+                (conditions[?type == 'E2EMarker']):
+                  - status: "True"
+                    reason: SetByTest
 
     - name: refuse-applies-to
       description: A document limited to some customers through appliesTo is refused.
@@ -258,6 +337,9 @@ spec:
                 (conditions[?type == 'TermsAccepted']):
                   - status: "False"
                     reason: NewRevisionPending
+                (conditions[?type == 'E2EMarker']):
+                  - status: "True"
+                    reason: SetByTest
 
     - name: refuse-outdated-revision
       description: The second user can't accept the first revision now that the second is in effect.
@@ -278,3 +360,146 @@ spec:
               [ "$got" = "422" ] || { echo "FAIL: outdated revision: got $got, want 422"; cat "$OUT"; exit 1; }
               grep -qF "is outdated" "$OUT" || { echo "FAIL: response doesn't say the revision is outdated"; cat "$OUT"; exit 1; }
               echo "PASS: outdated revision refused ($got)"
+
+    - name: organization-terms-pending
+      description: |
+        Staff publish a document that lists Organization, so every
+        organization owes it. A condition another writer set on the
+        organization stays in place.
+      try:
+        - apply:
+            file: 06-memberships.yaml
+        # No organization owes the user-only e2e-terms.
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: resourcemanager.miloapis.com/v1alpha1
+              kind: Organization
+              metadata:
+                name: agreements-e2e-owned
+              status:
+                (conditions[?type == 'TermsAccepted']):
+                  - status: "True"
+                    reason: NoneRequired
+        - script:
+            timeout: 30s
+            content: |
+              set -e
+              # A merge patch replaces the whole list. The controller adds
+              # TermsAccepted back beside the marker.
+              kubectl --kubeconfig=kubeconfig-root patch organizations.resourcemanager.miloapis.com agreements-e2e-owned \
+                --subresource=status --type=merge \
+                -p '{"status":{"conditions":[{"type":"E2EMarker","status":"True","reason":"SetByTest","message":"Set by the agreements test","lastTransitionTime":"2025-01-01T00:00:00Z"}]}}'
+        - apply:
+            file: 07-organization-document.yaml
+        - apply:
+            file: 08-organization-revision.yaml
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: resourcemanager.miloapis.com/v1alpha1
+              kind: Organization
+              metadata:
+                name: agreements-e2e-owned
+              status:
+                (conditions[?type == 'TermsAccepted']):
+                  - status: "False"
+                    reason: AcceptancePending
+                (conditions[?type == 'E2EMarker']):
+                  - status: "True"
+                    reason: SetByTest
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: resourcemanager.miloapis.com/v1alpha1
+              kind: Organization
+              metadata:
+                name: agreements-e2e-joined
+              status:
+                (conditions[?type == 'TermsAccepted']):
+                  - status: "False"
+                    reason: AcceptancePending
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: resourcemanager.miloapis.com/v1alpha1
+              kind: Organization
+              metadata:
+                name: agreements-e2e-onboarded
+              status:
+                (conditions[?type == 'TermsAccepted']):
+                  - status: "False"
+                    reason: AcceptancePending
+
+    - name: accept-for-organization
+      description: |
+        In its own user context, test-user accepts for the organization it
+        owns, and is refused for one it only belongs to and one it doesn't
+        belong to. A platform-context caller then records the acceptance the
+        last refusal blocked.
+      try:
+        - script:
+            timeout: 60s
+            content: |
+              set -e
+              API="https://localhost:30443/apis"
+              USER_CONTEXT="$API/iam.miloapis.com/v1alpha1/users/test-user/control-plane/apis"
+              OUT=$(mktemp)
+              # expect <code> <message substring> <what> <token> <base URL> <organization>:
+              # accept e2e-org-terms v1.0.0 for the organization, as test-user
+              expect() {
+                name="e2e-org-terms-v1-0-0-$(printf '%s' "resourcemanager.miloapis.com/Organization/$6/test-user" | sha256sum | cut -c1-10)"
+                body="{\"apiVersion\":\"agreements.miloapis.com/v1alpha1\",\"kind\":\"DocumentAcceptance\",\"metadata\":{\"name\":\"$name\"},\"spec\":{\"documentRevisionRef\":{\"name\":\"e2e-org-terms-v1-0-0\",\"version\":\"v1.0.0\"},\"subjectRef\":{\"apiGroup\":\"resourcemanager.miloapis.com\",\"kind\":\"Organization\",\"name\":\"$6\"},\"accepterRef\":{\"apiGroup\":\"iam.miloapis.com\",\"kind\":\"User\",\"name\":\"test-user\"},\"context\":{\"method\":\"Web\"},\"signature\":{\"type\":\"Checkbox\"}}}"
+                got=$(curl -sk -o "$OUT" -w '%{http_code}' -X POST -H "Authorization: Bearer $4" \
+                  -H 'Content-Type: application/json' -d "$body" "$5/agreements.miloapis.com/v1alpha1/documentacceptances")
+                [ "$got" = "$1" ] || { echo "FAIL: $3: got $got, want $1"; cat "$OUT"; exit 1; }
+                grep -qF -- "$2" "$OUT" || { echo "FAIL: $3: response lacks \"$2\""; cat "$OUT"; exit 1; }
+                echo "ok: $3 ($got)"
+              }
+
+              expect 422 "doesn't hold its owner role" "a member who isn't an owner" \
+                test-user-token "$USER_CONTEXT" agreements-e2e-joined
+              expect 422 "isn't a member of organization" "a user who isn't a member" \
+                test-user-token "$USER_CONTEXT" agreements-e2e-onboarded
+              expect 201 agreements-e2e-owned "an owner" \
+                test-user-token "$USER_CONTEXT" agreements-e2e-owned
+              expect 201 agreements-e2e-onboarded "a platform-context caller" \
+                test-admin-token "$API" agreements-e2e-onboarded
+              echo "PASS: accept for an organization"
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: resourcemanager.miloapis.com/v1alpha1
+              kind: Organization
+              metadata:
+                name: agreements-e2e-owned
+              status:
+                (conditions[?type == 'TermsAccepted']):
+                  - status: "True"
+                    reason: AllAccepted
+                (conditions[?type == 'E2EMarker']):
+                  - status: "True"
+                    reason: SetByTest
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: resourcemanager.miloapis.com/v1alpha1
+              kind: Organization
+              metadata:
+                name: agreements-e2e-onboarded
+              status:
+                (conditions[?type == 'TermsAccepted']):
+                  - status: "True"
+                    reason: AllAccepted
+        # Nobody accepted for this one.
+        - assert:
+            timeout: 60s
+            resource:
+              apiVersion: resourcemanager.miloapis.com/v1alpha1
+              kind: Organization
+              metadata:
+                name: agreements-e2e-joined
+              status:
+                (conditions[?type == 'TermsAccepted']):
+                  - status: "False"
+                    reason: AcceptancePending
