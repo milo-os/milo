@@ -17,7 +17,7 @@ This test verifies the following scenarios:
 
 | # | Name | Bindings | Try | Catch | Finally | Cleanup |
 |:-:|---|:-:|:-:|:-:|:-:|:-:|
-| 1 | [create-new-user-creates-contact](#step-create-new-user-creates-contact) | 0 | 5 | 0 | 0 | 0 |
+| 1 | [create-new-user-creates-contact](#step-create-new-user-creates-contact) | 0 | 4 | 0 | 0 | 0 |
 | 2 | [setup-newsletter-contact](#step-setup-newsletter-contact) | 0 | 2 | 0 | 0 | 0 |
 | 3 | [create-user-links-existing-contact](#step-create-user-links-existing-contact) | 0 | 5 | 0 | 0 | 0 |
 | 4 | [update-user-email-syncs-contact](#step-update-user-email-syncs-contact) | 0 | 3 | 0 | 0 | 0 |
@@ -41,8 +41,7 @@ Create a new User and verify a corresponding Contact is created
 | 1 | `apply` | 0 | 0 | *No description* |
 | 2 | `wait` | 0 | 0 | *No description* |
 | 3 | `script` | 0 | 0 | *No description* |
-| 4 | `wait` | 0 | 0 | *No description* |
-| 5 | `assert` | 0 | 0 | *No description* |
+| 4 | `assert` | 0 | 0 | *No description* |
 
 ### Step: `setup-newsletter-contact`
 
@@ -150,7 +149,7 @@ Mark the approved User's email as verified and verify its Contact is created
 | # | Operation | Bindings | Outputs | Description |
 |:-:|---|:-:|:-:|---|
 | 1 | `script` | 0 | 0 | *No description* |
-| 2 | `wait` | 0 | 0 | *No description* |
+| 2 | `assert` | 0 | 0 | *No description* |
 
 ### Step: `rejected-user-contact-is-deleted`
 

@@ -43,17 +43,9 @@ spec:
           set -e
           kubectl patch user test-contact-user --subresource=status --type=merge -p '{"status":{"emailVerification":"Verified"}}'
           kubectl apply -f 01-new-user-access.yaml
-    - wait:
-        apiVersion: notification.miloapis.com/v1alpha1
-        kind: Contact
-        name: user-test-contact-user
-        namespace: milo-system
-        timeout: 30s
-        for:
-          jsonPath:
-            path: '{.spec.subject.name}'
-            value: test-contact-user
+    # The Contact may not exist yet, and a wait fails at once on a missing object. An assert retries
     - assert:
+        timeout: 30s
         resource:
           apiVersion: notification.miloapis.com/v1alpha1
           kind: Contact
@@ -301,16 +293,18 @@ spec:
         timeout: 30s
         content: |
           kubectl patch user pending-contact-user --subresource=status --type=merge -p '{"status":{"emailVerification":"Verified"}}'
-    - wait:
-        apiVersion: notification.miloapis.com/v1alpha1
-        kind: Contact
-        name: user-pending-contact-user
-        namespace: milo-system
+    # The Contact may not exist yet, and a wait fails at once on a missing object. An assert retries
+    - assert:
         timeout: 30s
-        for:
-          jsonPath:
-            path: '{.spec.subject.name}'
-            value: pending-contact-user
+        resource:
+          apiVersion: notification.miloapis.com/v1alpha1
+          kind: Contact
+          metadata:
+            name: user-pending-contact-user
+            namespace: milo-system
+          spec:
+            subject:
+              name: pending-contact-user
 
   # Scenario 7: Rejecting an approved User deletes its Contact
   - name: rejected-user-contact-is-deleted
