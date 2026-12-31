@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -80,8 +81,14 @@ func TestTermsAcceptedEndToEnd(t *testing.T) {
 	// A user with a condition another controller owns.
 	user := &iamv1alpha1.User{ObjectMeta: metav1.ObjectMeta{Name: "alice"}, Spec: iamv1alpha1.UserSpec{Email: "alice@example.com"}}
 	require.NoError(t, c.Create(ctx, user))
-	meta.SetStatusCondition(&user.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled"})
-	require.NoError(t, c.Status().Update(ctx, user))
+	// The controllers already run, so TermsAccepted may land on the user first.
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(user), user); err != nil {
+			return err
+		}
+		meta.SetStatusCondition(&user.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled"})
+		return c.Status().Update(ctx, user)
+	}))
 
 	org := &resourcemanagerv1alpha1.Organization{ObjectMeta: metav1.ObjectMeta{Name: "acme"}, Spec: resourcemanagerv1alpha1.OrganizationSpec{Type: "Standard"}}
 	require.NoError(t, c.Create(ctx, org))
