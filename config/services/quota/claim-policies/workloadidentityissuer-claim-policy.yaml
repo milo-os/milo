@@ -1,0 +1,26 @@
+apiVersion: quota.miloapis.com/v1alpha1
+kind: ClaimCreationPolicy
+metadata:
+  name: project-workloadidentityissuer-claim-policy
+  labels:
+    app.kubernetes.io/name: milo
+    app.kubernetes.io/component: quota-system
+spec:
+  trigger:
+    resource:
+      apiVersion: iam.miloapis.com/v1alpha1
+      kind: WorkloadIdentityIssuer
+  target:
+    resourceClaimTemplate:
+      metadata:
+        generateName: "workloadidentityissuer-"
+        namespace: "{{requestInfo.namespace}}"
+        labels:
+          app.kubernetes.io/name: milo
+          app.kubernetes.io/component: quota-system
+        annotations:
+          kubernetes.io/description: "Automatic quota claim for WorkloadIdentityIssuer creation"
+      spec:
+        requests:
+          - resourceType: iam.miloapis.com/workloadidentityissuers
+            amount: 1
