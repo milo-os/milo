@@ -9,3 +9,4 @@ resources:
   - configmap-claim-policy.yaml
   - note-claim-policy.yaml
   - secret-claim-policy.yaml
+  - workloadidentityissuer-claim-policy.yaml
