@@ -36,3 +36,40 @@ subjects:
   - kind: User
     name: test-user
     apiGroup: rbac.authorization.k8s.io
+---
+# The organization owner role, which the acceptance webhook looks for on a
+# membership. This environment doesn't install Milo's own roles.
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: resourcemanager.miloapis.com-organizationowner
+  namespace: milo-system
+spec:
+  launchStage: Beta
+  includedPermissions:
+    - resourcemanager.miloapis.com/organizations.get
+    - resourcemanager.miloapis.com/organizations.update
+    - resourcemanager.miloapis.com/organizations.delete
+---
+# test-user owns the first organization, is a member of the second without the
+# owner role, and isn't a member of the third.
+apiVersion: resourcemanager.miloapis.com/v1alpha1
+kind: Organization
+metadata:
+  name: agreements-e2e-owned
+spec:
+  type: Standard
+---
+apiVersion: resourcemanager.miloapis.com/v1alpha1
+kind: Organization
+metadata:
+  name: agreements-e2e-joined
+spec:
+  type: Standard
+---
+apiVersion: resourcemanager.miloapis.com/v1alpha1
+kind: Organization
+metadata:
+  name: agreements-e2e-onboarded
+spec:
+  type: Standard

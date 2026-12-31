@@ -16,7 +16,16 @@ Covers:
   - reading the document and its revision in the user context;
   - refusing a duplicate acceptance, an outdated revision, an acceptance
     for another user, a wrong name, a wrong content hash, and a document
-    that sets appliesTo.
+    that sets appliesTo;
+  - refusing a misnamed revision, generateName, a version that isn't
+    v<major>.<minor>.<patch>, a second publish of one version, and a
+    revision delete;
+  - TermsAccepted on organizations: False once a document lists
+    Organization, True once an owner accepts, with a member who isn't an
+    owner and a user who isn't a member refused, and a platform-context
+    caller exempt from the owner check;
+  - TermsAccepted leaving the other conditions of users and organizations
+    in place.
 
 Revisions and acceptances can never be deleted, so the test deletes
 nothing (skipDelete). CI runs this suite alone, in the agreements
@@ -28,25 +37,29 @@ down afterwards. Don't run it against a cluster you keep.
 
 | # | Name | Bindings | Try | Catch | Finally | Cleanup |
 |:-:|---|:-:|:-:|:-:|:-:|:-:|
-| 1 | [setup](#step-setup) | 0 | 1 | 0 | 0 | 0 |
+| 1 | [setup](#step-setup) | 0 | 2 | 0 | 0 | 0 |
 | 2 | [publish](#step-publish) | 0 | 4 | 0 | 0 | 0 |
-| 3 | [terms-pending](#step-terms-pending) | 0 | 1 | 0 | 0 | 0 |
-| 4 | [read-from-user-context](#step-read-from-user-context) | 0 | 1 | 0 | 0 | 0 |
-| 5 | [refuse-bad-acceptances](#step-refuse-bad-acceptances) | 0 | 2 | 0 | 0 | 0 |
-| 6 | [accept](#step-accept) | 0 | 2 | 0 | 0 | 0 |
-| 7 | [refuse-applies-to](#step-refuse-applies-to) | 0 | 1 | 0 | 0 | 0 |
-| 8 | [new-revision](#step-new-revision) | 0 | 3 | 0 | 0 | 0 |
-| 9 | [refuse-outdated-revision](#step-refuse-outdated-revision) | 0 | 1 | 0 | 0 | 0 |
+| 3 | [refuse-bad-revisions](#step-refuse-bad-revisions) | 0 | 1 | 0 | 0 | 0 |
+| 4 | [terms-pending](#step-terms-pending) | 0 | 1 | 0 | 0 | 0 |
+| 5 | [read-from-user-context](#step-read-from-user-context) | 0 | 1 | 0 | 0 | 0 |
+| 6 | [refuse-bad-acceptances](#step-refuse-bad-acceptances) | 0 | 2 | 0 | 0 | 0 |
+| 7 | [accept](#step-accept) | 0 | 2 | 0 | 0 | 0 |
+| 8 | [refuse-applies-to](#step-refuse-applies-to) | 0 | 1 | 0 | 0 | 0 |
+| 9 | [new-revision](#step-new-revision) | 0 | 3 | 0 | 0 | 0 |
+| 10 | [refuse-outdated-revision](#step-refuse-outdated-revision) | 0 | 1 | 0 | 0 | 0 |
+| 11 | [organization-terms-pending](#step-organization-terms-pending) | 0 | 8 | 0 | 0 | 0 |
+| 12 | [accept-for-organization](#step-accept-for-organization) | 0 | 4 | 0 | 0 | 0 |
 
 ### Step: `setup`
 
-A second user, and RBAC letting test-user read documents and create acceptances.
+A second user, three organizations, the owner role, and RBAC letting test-user read documents and create acceptances.
 
 #### Try
 
 | # | Operation | Bindings | Outputs | Description |
 |:-:|---|:-:|:-:|---|
 | 1 | `apply` | 0 | 0 | *No description* |
+| 2 | `script` | 0 | 0 | *No description* |
 
 ### Step: `publish`
 
@@ -60,6 +73,18 @@ Staff publish a required document and its first revision in the platform context
 | 2 | `apply` | 0 | 0 | *No description* |
 | 3 | `assert` | 0 | 0 | *No description* |
 | 4 | `assert` | 0 | 0 | *No description* |
+
+### Step: `refuse-bad-revisions`
+
+The CRD and the webhooks refuse a misnamed revision, generateName, a
+malformed version, a second publish of one version, and a delete.
+
+
+#### Try
+
+| # | Operation | Bindings | Outputs | Description |
+|:-:|---|:-:|:-:|---|
+| 1 | `script` | 0 | 0 | *No description* |
 
 ### Step: `terms-pending`
 
@@ -136,6 +161,43 @@ The second user can't accept the first revision now that the second is in effect
 | # | Operation | Bindings | Outputs | Description |
 |:-:|---|:-:|:-:|---|
 | 1 | `script` | 0 | 0 | *No description* |
+
+### Step: `organization-terms-pending`
+
+Staff publish a document that lists Organization, so every
+organization owes it. A condition another writer set on the
+organization stays in place.
+
+
+#### Try
+
+| # | Operation | Bindings | Outputs | Description |
+|:-:|---|:-:|:-:|---|
+| 1 | `apply` | 0 | 0 | *No description* |
+| 2 | `assert` | 0 | 0 | *No description* |
+| 3 | `script` | 0 | 0 | *No description* |
+| 4 | `apply` | 0 | 0 | *No description* |
+| 5 | `apply` | 0 | 0 | *No description* |
+| 6 | `assert` | 0 | 0 | *No description* |
+| 7 | `assert` | 0 | 0 | *No description* |
+| 8 | `assert` | 0 | 0 | *No description* |
+
+### Step: `accept-for-organization`
+
+In its own user context, test-user accepts for the organization it
+owns, and is refused for one it only belongs to and one it doesn't
+belong to. A platform-context caller then records the acceptance the
+last refusal blocked.
+
+
+#### Try
+
+| # | Operation | Bindings | Outputs | Description |
+|:-:|---|:-:|:-:|---|
+| 1 | `script` | 0 | 0 | *No description* |
+| 2 | `assert` | 0 | 0 | *No description* |
+| 3 | `assert` | 0 | 0 | *No description* |
+| 4 | `assert` | 0 | 0 | *No description* |
 
 ---
 

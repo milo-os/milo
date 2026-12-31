@@ -13,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,14 +26,12 @@ import (
 	resourcemanagerv1alpha1 "go.miloapis.com/milo/pkg/apis/resourcemanager/v1alpha1"
 )
 
-// TestTermsAcceptedEndToEnd runs the agreements controllers in a manager
-// against an API server with Milo's agreements, iam, and resourcemanager
-// CRDs. No admission webhook runs, so the test fills in the fields the
-// webhooks would. It covers the lifecycle the design asks of TermsAccepted:
-// a new subject gets the condition before accepting anything, accepting
-// turns it True, a newer revision turns it False when it takes effect, and
-// the subject's other conditions survive every write.
-func TestTermsAcceptedEndToEnd(t *testing.T) {
+// startAgreements runs the agreements controllers in a manager against an API
+// server with Milo's agreements, iam, and resourcemanager CRDs, and returns a
+// client that reads from the API server. No admission webhook runs, so tests
+// fill in the fields the webhooks would.
+func startAgreements(t *testing.T) (context.Context, client.Client) {
+	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		if os.Getenv("CI") != "" {
 			t.Fatal("KUBEBUILDER_ASSETS must be set in CI; this test needs an envtest API server")
@@ -76,12 +75,27 @@ func TestTermsAcceptedEndToEnd(t *testing.T) {
 
 	c, err := client.New(cfg, client.Options{Scheme: scheme})
 	require.NoError(t, err)
+	return ctx, c
+}
+
+// TestTermsAcceptedEndToEnd covers the lifecycle the design asks of
+// TermsAccepted: a new subject gets the condition before accepting anything,
+// accepting turns it True, a newer revision turns it False when it takes
+// effect, and the subject's other conditions survive every write.
+func TestTermsAcceptedEndToEnd(t *testing.T) {
+	ctx, c := startAgreements(t)
 
 	// A user with a condition another controller owns.
 	user := &iamv1alpha1.User{ObjectMeta: metav1.ObjectMeta{Name: "alice"}, Spec: iamv1alpha1.UserSpec{Email: "alice@example.com"}}
 	require.NoError(t, c.Create(ctx, user))
-	meta.SetStatusCondition(&user.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled"})
-	require.NoError(t, c.Status().Update(ctx, user))
+	// The controllers already run, so TermsAccepted may land on the user first.
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(user), user); err != nil {
+			return err
+		}
+		meta.SetStatusCondition(&user.Status.Conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled"})
+		return c.Status().Update(ctx, user)
+	}))
 
 	org := &resourcemanagerv1alpha1.Organization{ObjectMeta: metav1.ObjectMeta{Name: "acme"}, Spec: resourcemanagerv1alpha1.OrganizationSpec{Type: "Standard"}}
 	require.NoError(t, c.Create(ctx, org))
@@ -121,6 +135,40 @@ func TestTermsAcceptedEndToEnd(t *testing.T) {
 	final := &iamv1alpha1.User{}
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Name: "alice"}, final))
 	require.NotNil(t, meta.FindStatusCondition(final.Status.Conditions, "Ready"), "the user's Ready condition was replaced")
+}
+
+// TestTermsAcceptedDroppedSubjectKind checks that a subject stops owing a
+// document when a newer revision no longer lists the subject's kind. Nothing
+// about the subject changes, so only the document's move to that revision can
+// recompute its condition.
+func TestTermsAcceptedDroppedSubjectKind(t *testing.T) {
+	ctx, c := startAgreements(t)
+
+	user := &iamv1alpha1.User{ObjectMeta: metav1.ObjectMeta{Name: "alice"}, Spec: iamv1alpha1.UserSpec{Email: "alice@example.com"}}
+	require.NoError(t, c.Create(ctx, user))
+	org := &resourcemanagerv1alpha1.Organization{ObjectMeta: metav1.ObjectMeta{Name: "acme"}, Spec: resourcemanagerv1alpha1.OrganizationSpec{Type: "Standard"}}
+	require.NoError(t, c.Create(ctx, org))
+
+	accepters := []agreementsv1alpha1.AccepterKind{{APIGroup: "iam.miloapis.com", Kind: "User"}}
+	publish := func(version agreementsv1alpha1.DocumentVersion, kinds ...agreementsv1alpha1.SubjectKind) {
+		t.Helper()
+		rev := revision("terms-of-service", version, time.Now().Add(-time.Hour), kinds...)
+		rev.Spec.ExpectedAccepterKinds = accepters
+		require.NoError(t, c.Create(ctx, rev))
+	}
+
+	require.NoError(t, c.Create(ctx, document("terms-of-service")))
+	publish("v1.0.0", userKind, orgKind)
+	waitFor(t, ctx, c, user, "v1 lists User", metav1.ConditionFalse, agreementsv1alpha1.TermsAcceptedReasonAcceptancePending)
+	waitFor(t, ctx, c, org, "v1 lists Organization", metav1.ConditionFalse, agreementsv1alpha1.TermsAcceptedReasonAcceptancePending)
+
+	publish("v2.0.0", orgKind)
+	waitFor(t, ctx, c, user, "v2 drops User", metav1.ConditionTrue, agreementsv1alpha1.TermsAcceptedReasonNoneRequired)
+	waitFor(t, ctx, c, org, "v2 still lists Organization", metav1.ConditionFalse, agreementsv1alpha1.TermsAcceptedReasonAcceptancePending)
+
+	publish("v3.0.0", userKind)
+	waitFor(t, ctx, c, org, "v3 drops Organization", metav1.ConditionTrue, agreementsv1alpha1.TermsAcceptedReasonNoneRequired)
+	waitFor(t, ctx, c, user, "v3 lists User again", metav1.ConditionFalse, agreementsv1alpha1.TermsAcceptedReasonAcceptancePending)
 }
 
 // userAcceptance builds an acceptance with every field the webhooks would

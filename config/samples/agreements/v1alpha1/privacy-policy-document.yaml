@@ -1,0 +1,14 @@
+# A sample Privacy Policy document, which each user accepts for themselves.
+# Milo ships samples only; load your platform's real documents in your
+# deployment configuration.
+apiVersion: agreements.miloapis.com/v1alpha1
+kind: Document
+metadata:
+  name: privacy-policy
+spec:
+  title: Privacy Policy
+  description: How the platform collects, uses, and protects personal data.
+  documentType: PrivacyPolicy
+  category: Legal
+  jurisdiction: US
+  requiresAcceptance: true

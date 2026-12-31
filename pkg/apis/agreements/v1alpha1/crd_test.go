@@ -12,6 +12,7 @@ import (
 	crdvalidation "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/validation"
 	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
 	"k8s.io/apiextensions-apiserver/pkg/apiserver/schema/cel"
+	"k8s.io/apiextensions-apiserver/pkg/apiserver/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	celconfig "k8s.io/apiserver/pkg/apis/cel"
@@ -96,11 +97,11 @@ func newCELValidator(t *testing.T, resource string) celValidator {
 	t.Helper()
 	crd := internalCRD(t, shippedCRD(t, resource))
 	// Converting a single-version CRD moves its schema to spec.validation.
-	validation := crd.Spec.Validation
-	if validation == nil {
-		validation = crd.Spec.Versions[0].Schema
+	crdSchema := crd.Spec.Validation
+	if crdSchema == nil {
+		crdSchema = crd.Spec.Versions[0].Schema
 	}
-	s, err := structuralschema.NewStructural(validation.OpenAPIV3Schema)
+	s, err := structuralschema.NewStructural(crdSchema.OpenAPIV3Schema)
 	if err != nil {
 		t.Fatalf("structural schema for %s: %v", resource, err)
 	}
@@ -259,6 +260,56 @@ func TestDocumentRevisionRules(t *testing.T) {
 	withStatus := revision()
 	withStatus.Status.ContentHash = agreementsv1alpha1.ContentHash(withStatus.Spec.Content.Data)
 	v.expect(t, "status-only change", withStatus, revision(), "")
+}
+
+// TestDocumentRevisionVersionFormat checks the version pattern through the
+// CRD's schema, which the CEL validator above doesn't run. Revision names and
+// the order of versions both rely on v<major>.<minor>.<patch> alone.
+func TestDocumentRevisionVersionFormat(t *testing.T) {
+	crd := internalCRD(t, shippedCRD(t, "documentrevisions"))
+	crdSchema := crd.Spec.Validation
+	if crdSchema == nil {
+		crdSchema = crd.Spec.Versions[0].Schema
+	}
+	validator, _, err := validation.NewSchemaValidator(crdSchema.OpenAPIV3Schema)
+	if err != nil {
+		t.Fatalf("schema validator: %v", err)
+	}
+
+	tests := map[agreementsv1alpha1.DocumentVersion]bool{
+		"v0.1.0":            true,
+		"v1.0.0":            true,
+		"v10.20.30":         true,
+		"v1.0.0-rc.1":       false,
+		"v1.0.0-1":          false,
+		"v1.0.0+build":      false,
+		"v1.0.0-rc.1+build": false,
+		"v01.0.0":           false,
+		"v1.01.0":           false,
+		"v1.0.01":           false,
+		"1.0.0":             false,
+		"v1.0":              false,
+	}
+	for version, valid := range tests {
+		t.Run(string(version), func(t *testing.T) {
+			rev := revision()
+			rev.Spec.Version = version
+			rev.Name = agreementsv1alpha1.RevisionName(rev.Spec.DocumentRef.Name, version)
+			obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(rev)
+			if err != nil {
+				t.Fatalf("convert: %v", err)
+			}
+			errs := validation.ValidateCustomResource(nil, obj, validator)
+			switch {
+			case valid && len(errs) > 0:
+				t.Errorf("refused: %v", errs.ToAggregate())
+			case !valid && len(errs) == 0:
+				t.Error("accepted, want it refused")
+			case !valid && (len(errs) != 1 || errs[0].Field != "spec.version" || !strings.Contains(errs[0].Error(), "should match")):
+				t.Errorf("got %v, want only the spec.version pattern error", errs.ToAggregate())
+			}
+		})
+	}
 }
 
 func acceptance() *agreementsv1alpha1.DocumentAcceptance {

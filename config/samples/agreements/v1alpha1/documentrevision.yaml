@@ -18,9 +18,9 @@ spec:
 
       These sample terms show the shape of a revision. Replace them with your
       platform's real terms in your deployment configuration.
+  # The Terms bind the customer, so only organizations owe them. Listing User
+  # too would make every user owe the Terms as well.
   expectedSubjectKinds:
-    - apiGroup: iam.miloapis.com
-      kind: User
     - apiGroup: resourcemanager.miloapis.com
       kind: Organization
   expectedAccepterKinds:
