@@ -19,9 +19,11 @@ import (
 
 // UserWaitlistController watches User resources and ensures waitlist emails are sent exactly once per approval state.
 type UserWaitlistController struct {
-	Client                    client.Client
-	SystemNamespace           string
-	PendingEmailTemplateName  string
+	Client                   client.Client
+	SystemNamespace          string
+	PendingEmailTemplateName string
+	// ApprovedEmailTemplateName is the template for the approved (welcome)
+	// email. Empty turns that email off.
 	ApprovedEmailTemplateName string
 	RejectedEmailTemplateName string
 }
@@ -57,6 +59,17 @@ func (r *UserWaitlistController) Reconcile(ctx context.Context, req ctrl.Request
 	if meta.IsStatusConditionTrue(user.Status.Conditions, string(statusCondition)) {
 		log.Info("Waitlist email already sent, skipping")
 		return ctrl.Result{}, nil
+	}
+	if waitlistEmailTurnedOff(user, statusCondition) {
+		log.Info("Waitlist email was turned off when it was due, skipping")
+		return ctrl.Result{}, nil
+	}
+
+	// This comes before the email verification check so that someone approved but
+	// not yet verified is settled too. Otherwise, turning the email back on would
+	// send it to them once they verify.
+	if statusCondition == iamv1alpha1.UserWaitlistApprovedEmailSentCondition && r.ApprovedEmailTemplateName == "" {
+		return ctrl.Result{}, r.settleApprovedEmailTurnedOff(ctx, user)
 	}
 
 	// C11 (passkey Phase C): every mail this controller sends waits until zitadel-provider has
@@ -115,6 +128,46 @@ func (r *UserWaitlistController) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	return ctrl.Result{}, nil
+}
+
+// waitlistEmailTurnedOff reports whether the condition records that the email was
+// turned off when it was due.
+func waitlistEmailTurnedOff(user *iamv1alpha1.User, conditionType iamv1alpha1.UserWaitlistEmailSentCondition) bool {
+	condition := meta.FindStatusCondition(user.Status.Conditions, string(conditionType))
+	return condition != nil && condition.Reason == iamv1alpha1.UserWaitlistEmailTurnedOffReason
+}
+
+// settleApprovedEmailTurnedOff records on the User that the approved email is
+// turned off, so that turning it back on doesn't send it to them. An Email
+// created before it was turned off may still be delivered, so the condition then
+// says it was sent.
+//
+// The condition keeps its usual type because resend-provider takes its presence,
+// whatever the status, as proof that the user was approved.
+func (r *UserWaitlistController) settleApprovedEmailTurnedOff(ctx context.Context, user *iamv1alpha1.User) error {
+	conditionType := iamv1alpha1.UserWaitlistApprovedEmailSentCondition
+	condition := metav1.Condition{
+		Type:    string(conditionType),
+		Status:  metav1.ConditionFalse,
+		Reason:  iamv1alpha1.UserWaitlistEmailTurnedOffReason,
+		Message: "Milo did not send this email because it is turned off",
+	}
+
+	emailKey := types.NamespacedName{Name: getDeterministicWaitlistEmailName(user, conditionType), Namespace: r.SystemNamespace}
+	if err := r.Client.Get(ctx, emailKey, &notificationv1alpha1.Email{}); err == nil {
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = iamv1alpha1.UserWaitlistEmailSentReason
+		condition.Message = "Waitlist email sent successfully"
+	} else if !errors.IsNotFound(err) {
+		return fmt.Errorf("failed to check existing Email: %w", err)
+	}
+
+	log.FromContext(ctx).Info("Approved email is turned off, recording it on the User", "user", user.Name, "reason", condition.Reason)
+	meta.SetStatusCondition(&user.Status.Conditions, condition)
+	if err := r.Client.Status().Update(ctx, user); err != nil {
+		return fmt.Errorf("failed to update User status: %w", err)
+	}
+	return nil
 }
 
 // SetupWithManager wires the controller into the manager.

@@ -157,3 +157,106 @@ func Test_UserWaitlist_Rejected_FollowsTheSameRule(t *testing.T) {
 		t.Fatalf("template = %q, want tmpl-rejected", got)
 	}
 }
+
+func approvedCondition(t *testing.T, c client.Client, name string) *metav1.Condition {
+	t.Helper()
+	got := &iamv1alpha1.User{}
+	if err := c.Get(context.TODO(), types.NamespacedName{Name: name}, got); err != nil {
+		t.Fatalf("get user: %v", err)
+	}
+	return meta.FindStatusCondition(got.Status.Conditions, string(iamv1alpha1.UserWaitlistApprovedEmailSentCondition))
+}
+
+func Test_UserWaitlist_ApprovedEmailOff_NeverSendsEvenOnceBackOn(t *testing.T) {
+	failedBefore := waitlistTestUser("failed-before", iamv1alpha1.PlatformAccessStateApproved, boolPtr(true))
+	meta.SetStatusCondition(&failedBefore.Status.Conditions, metav1.Condition{
+		Type:    string(iamv1alpha1.UserWaitlistApprovedEmailSentCondition),
+		Status:  metav1.ConditionFalse,
+		Reason:  iamv1alpha1.UserWaitlistEmailSentReason,
+		Message: "failed to create Email resource",
+	})
+	for name, u := range map[string]*iamv1alpha1.User{
+		"verified":                      waitlistTestUser("verified", iamv1alpha1.PlatformAccessStateApproved, boolPtr(true)),
+		"unverified":                    waitlistTestUser("unverified", iamv1alpha1.PlatformAccessStateApproved, boolPtr(false)),
+		"verification not synced":       waitlistTestUser("unsynced", iamv1alpha1.PlatformAccessStateApproved, nil),
+		"creating the email had failed": failedBefore,
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, c := newWaitlistController(u)
+			r.ApprovedEmailTemplateName = ""
+
+			reconcileUser(t, r, u.Name)
+			reconcileUser(t, r, u.Name)
+
+			if n := countEmails(t, c); n != 0 {
+				t.Fatalf("off: expected 0 emails, got %d", n)
+			}
+			cond := approvedCondition(t, c, u.Name)
+			if cond == nil || cond.Status != metav1.ConditionFalse || cond.Reason != iamv1alpha1.UserWaitlistEmailTurnedOffReason {
+				t.Fatalf("condition = %+v, want False with reason %s", cond, iamv1alpha1.UserWaitlistEmailTurnedOffReason)
+			}
+
+			// Turn it back on, with the address verified by now.
+			r.ApprovedEmailTemplateName = "tmpl-approved"
+			got := &iamv1alpha1.User{}
+			_ = c.Get(context.TODO(), types.NamespacedName{Name: u.Name}, got)
+			got.Status.EmailVerification = iamv1alpha1.EmailVerificationStateVerified
+			if err := c.Status().Update(context.TODO(), got); err != nil {
+				t.Fatalf("status update: %v", err)
+			}
+			reconcileUser(t, r, u.Name)
+
+			if n := countEmails(t, c); n != 0 {
+				t.Fatalf("back on: expected 0 emails, got %d", n)
+			}
+		})
+	}
+}
+
+func Test_UserWaitlist_ApprovedEmailOff_KeepsAnEmailAlreadyCreated(t *testing.T) {
+	// The Email was created before the switch, but the User status update was lost.
+	u := waitlistTestUser("u6", iamv1alpha1.PlatformAccessStateApproved, boolPtr(true))
+	r, c := newWaitlistController(u, &notificationv1alpha1.Email{ObjectMeta: metav1.ObjectMeta{
+		Name:      getDeterministicWaitlistEmailName(u, iamv1alpha1.UserWaitlistApprovedEmailSentCondition),
+		Namespace: waitlistTestNamespace,
+	}})
+	r.ApprovedEmailTemplateName = ""
+
+	reconcileUser(t, r, "u6")
+
+	if n := countEmails(t, c); n != 1 {
+		t.Fatalf("expected the existing email to be kept, got %d emails", n)
+	}
+	cond := approvedCondition(t, c, "u6")
+	if cond == nil || cond.Status != metav1.ConditionTrue || cond.Reason != iamv1alpha1.UserWaitlistEmailSentReason {
+		t.Fatalf("condition = %+v, want True with reason %s", cond, iamv1alpha1.UserWaitlistEmailSentReason)
+	}
+}
+
+func Test_UserWaitlist_ApprovedEmailOff_LeavesSentConditionAlone(t *testing.T) {
+	u := waitlistTestUser("u7", iamv1alpha1.PlatformAccessStateApproved, boolPtr(true))
+	r, c := newWaitlistController(u)
+	reconcileUser(t, r, "u7")
+
+	r.ApprovedEmailTemplateName = ""
+	reconcileUser(t, r, "u7")
+
+	if cond := approvedCondition(t, c, "u7"); cond == nil || cond.Status != metav1.ConditionTrue {
+		t.Fatalf("condition = %+v, want it to stay True", cond)
+	}
+}
+
+func Test_UserWaitlist_ApprovedEmailOff_StillSendsRejected(t *testing.T) {
+	u := waitlistTestUser("u8", iamv1alpha1.PlatformAccessStateRejected, boolPtr(true))
+	r, c := newWaitlistController(u)
+	r.ApprovedEmailTemplateName = ""
+
+	reconcileUser(t, r, "u8")
+	reconcileUser(t, r, "u8")
+
+	list := &notificationv1alpha1.EmailList{}
+	_ = c.List(context.TODO(), list, client.InNamespace(waitlistTestNamespace))
+	if len(list.Items) != 1 || list.Items[0].Spec.TemplateRef.Name != "tmpl-rejected" {
+		t.Fatalf("expected exactly 1 rejected email, got %+v", list.Items)
+	}
+}

@@ -19,6 +19,10 @@ const (
 const (
 	// UserWaitlistEmailSentReason is the condition reason used when a waitlist email was sent successfully.
 	UserWaitlistEmailSentReason = "EmailSent"
+	// UserWaitlistEmailTurnedOffReason is the reason on a False condition when Milo
+	// was set not to send the email. The condition is final: the email is not sent
+	// later, even if it is turned back on.
+	UserWaitlistEmailTurnedOffReason = "EmailTurnedOff"
 )
 
 const (

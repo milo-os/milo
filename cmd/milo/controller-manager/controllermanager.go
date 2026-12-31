@@ -160,7 +160,7 @@ var (
 
 	// UserWaitlistPendingEmailTemplate is the template for the waitlist pending email.
 	UserWaitlistPendingEmailTemplate string
-	// UserWaitlistApprovedEmailTemplate is the template for the waitlist approved email.
+	// UserWaitlistApprovedEmailTemplate is the template for the waitlist approved email. Empty sends none.
 	UserWaitlistApprovedEmailTemplate string
 	// UserWaitlistRejectedEmailTemplate is the template for the waitlist rejected email.
 	UserWaitlistRejectedEmailTemplate string
@@ -368,7 +368,7 @@ func NewCommand() *cobra.Command {
 	fs.IntVar(&EmailDomainJoiningMaxConcurrentReconciles, "email-domain-joining-max-concurrent-reconciles", iamcontroller.DefaultEmailDomainJoiningMaxConcurrentReconciles, "How many organizations the email domain joining controller reconciles at once. Only used when the EmailDomainJoining feature gate is enabled.")
 	fs.StringVar(&OrganizationMemberJoinedEmailTemplate, "organization-member-joined-email-template", "emailtemplates.notification.miloapis.com-organizationmemberjoinedemailtemplate", "The name of the template that will be used to tell organization owners that someone joined. Only used when the MemberJoinedEmails feature gate is enabled; set to an empty string to send no such emails.")
 	fs.StringVar(&UserWaitlistPendingEmailTemplate, "user-waitlist-pending-email-template", "emailtemplates.notification.miloapis.com-userwaitlistemailtemplate", "The name of the template that will be used to send the waitlist pending email.")
-	fs.StringVar(&UserWaitlistApprovedEmailTemplate, "user-waitlist-approved-email-template", "emailtemplates.notification.miloapis.com-userwelcomeemailtemplate", "The name of the template that will be used to send the waitlist approved email.")
+	fs.StringVar(&UserWaitlistApprovedEmailTemplate, "user-waitlist-approved-email-template", "emailtemplates.notification.miloapis.com-userwelcomeemailtemplate", "The name of the template that will be used to send the waitlist approved email, which welcomes a user once they are approved. Set to an empty string to send no such emails. While it is empty, every approved user who has not been sent one yet is marked as never to get one, including users approved earlier who have not verified their email address. Setting a template again later does not send it to them.")
 	fs.StringVar(&UserWaitlistRejectedEmailTemplate, "user-waitlist-rejected-email-template", "emailtemplates.notification.miloapis.com-userrejectedemailtemplate", "The name of the template that will be used to send the waitlist rejected email.")
 	fs.StringVar(&PlatformInvitationEmailTemplate, "platform-invitation-email-template", "emailtemplates.notification.miloapis.com-platforminvitationemailtemplate", "The name of the template that will be used to send the platform invitation email.")
 	fs.IntVar(&ProjectSuspensionRetentionWindowDays, "project-suspension-retention-window-days", 30, "How many days a project may remain suspended before it is automatically deleted.")
