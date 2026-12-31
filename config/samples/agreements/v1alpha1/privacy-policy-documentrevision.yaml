@@ -1,0 +1,27 @@
+# A sample revision of the Privacy Policy. Its spec can't change after
+# creation, and it can't be deleted, so create a revision only when its text
+# is final.
+apiVersion: agreements.miloapis.com/v1alpha1
+kind: DocumentRevision
+metadata:
+  name: privacy-policy-v1-0-0
+spec:
+  documentRef:
+    name: privacy-policy
+  version: v1.0.0
+  effectiveDate: "2026-12-01T00:00:00Z"
+  changesSummary: First version.
+  content:
+    format: Markdown
+    data: |
+      # Privacy Policy
+
+      This sample policy shows the shape of a revision. Replace it with your
+      platform's real policy in your deployment configuration.
+  # The policy concerns each person, so only users owe it.
+  expectedSubjectKinds:
+    - apiGroup: iam.miloapis.com
+      kind: User
+  expectedAccepterKinds:
+    - apiGroup: iam.miloapis.com
+      kind: User
