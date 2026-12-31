@@ -108,7 +108,7 @@ spec:
               BASE="https://localhost:30443/apis/resourcemanager.miloapis.com/v1alpha1/projects/test-suspension-lifecycle-project/control-plane"
               BODY='{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"suspension-lifecycle-write-check"}}'
 
-              HTTP_CODE=$(curl -sk -o /tmp/create-denied-resp.json -w '%{http_code}' \
+              HTTP_CODE=$(curl -sk -o /tmp/suspension-lifecycle-create-denied-resp.json -w '%{http_code}' \
                 -X POST \
                 -H "Authorization: Bearer test-user-token" \
                 -H "Content-Type: application/json" \
@@ -116,20 +116,20 @@ spec:
                 "${BASE}/api/v1/namespaces")
 
               echo "HTTP status: ${HTTP_CODE}"
-              cat /tmp/create-denied-resp.json
+              cat /tmp/suspension-lifecycle-create-denied-resp.json
 
               if [ "${HTTP_CODE}" != "403" ]; then
                 echo "FAIL: expected 403 Forbidden while project is suspended, got ${HTTP_CODE}"
                 exit 1
               fi
 
-              REASON=$(jq -r '.reason' /tmp/create-denied-resp.json)
+              REASON=$(jq -r '.reason' /tmp/suspension-lifecycle-create-denied-resp.json)
               if [ "${REASON}" != "Forbidden" ]; then
                 echo "FAIL: expected status.reason Forbidden, got ${REASON}"
                 exit 1
               fi
 
-              CAUSE_TYPES=$(jq -r '.details.causes[]?.reason' /tmp/create-denied-resp.json)
+              CAUSE_TYPES=$(jq -r '.details.causes[]?.reason' /tmp/suspension-lifecycle-create-denied-resp.json)
               echo "Causes: ${CAUSE_TYPES}"
               echo "${CAUSE_TYPES}" | grep -qx "ProjectSuspended" \
                 || { echo "FAIL: ProjectSuspended cause not found in Details.Causes"; exit 1; }
